@@ -1,0 +1,13 @@
+/* Palladium theme: compact, flat tabs with a steel-blue accent. */
+:root {
+  --palladium-accent: #5b7c99;
+  --tab-selected-bgcolor: #e8eef3;
+}
+.tabbrowser-tab[selected] .tab-background {
+  border-top: 2px solid var(--palladium-accent) !important;
+}
+#urlbar[focused] > #urlbar-background {
+  border-color: var(--palladium-accent) !important;
+}
+.tabbrowser-tab .tab-close-button { opacity: .6; }
+.tabbrowser-tab:hover .tab-close-button { opacity: 1; }
