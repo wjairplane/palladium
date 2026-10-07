@@ -1,0 +1,147 @@
+package app.palladium.engine.dom
+
+abstract class Node {
+    var parent: Node? = null
+    val children = ArrayList<Node>()
+    var document: Document? = null
+    /** Opaque slot for host bindings (JS wrappers, layout boxes). */
+    var userData: Any? = null
+
+    abstract val nodeName: String
+    abstract val nodeType: Int
+
+    open fun appendChild(c: Node): Node {
+        c.parent?.removeChild(c)
+        c.parent = this
+        children.add(c)
+        adopt(c)
+        document?.mutated(this)
+        return c
+    }
+
+    fun insertBefore(c: Node, ref: Node?): Node {
+        if (ref == null) return appendChild(c)
+        c.parent?.removeChild(c)
+        val i = children.indexOf(ref).let { if (it < 0) children.size else it }
+        c.parent = this
+        children.add(i, c)
+        adopt(c)
+        document?.mutated(this)
+        return c
+    }
+
+    fun removeChild(c: Node): Node {
+        if (children.remove(c)) { c.parent = null; document?.mutated(this) }
+        return c
+    }
+
+    fun replaceChild(n: Node, old: Node): Node { insertBefore(n, old); removeChild(old); return old }
+
+    private fun adopt(c: Node) {
+        val d = if (this is Document) this else document
+        fun go(n: Node) { n.document = d; n.children.forEach(::go) }
+        go(c)
+    }
+
+    val firstChild get() = children.firstOrNull()
+    val lastChild get() = children.lastOrNull()
+    val nextSibling: Node? get() { val p = parent ?: return null; val i = p.children.indexOf(this); return p.children.getOrNull(i + 1) }
+    val previousSibling: Node? get() { val p = parent ?: return null; val i = p.children.indexOf(this); return p.children.getOrNull(i - 1) }
+
+    open val textContent: String
+        get() = StringBuilder().also { sb -> collectText(this, sb) }.toString()
+
+    private fun collectText(n: Node, sb: StringBuilder) {
+        when (n) { is Text -> sb.append(n.data); is Element, is Document, is DocumentFragment -> n.children.forEach { collectText(it, sb) }; else -> {} }
+    }
+
+    fun contains(o: Node?): Boolean { var x = o; while (x != null) { if (x === this) return true; x = x.parent }; return false }
+
+    open fun cloneNode(deep: Boolean): Node = throw UnsupportedOperationException()
+    protected fun <T : Node> cloneKids(to: T, deep: Boolean): T { if (deep) children.forEach { to.appendChild(it.cloneNode(true)) }; return to }
+}
+
+class Text(var data: String) : Node() {
+    override val nodeName = "#text"; override val nodeType = 3
+    override val textContent get() = data
+    override fun cloneNode(deep: Boolean) = Text(data)
+}
+
+class Comment(var data: String) : Node() {
+    override val nodeName = "#comment"; override val nodeType = 8
+    override fun cloneNode(deep: Boolean) = Comment(data)
+}
+
+class DocumentType(val name: String) : Node() {
+    override val nodeName get() = name; override val nodeType = 10
+    override fun cloneNode(deep: Boolean) = DocumentType(name)
+}
+
+class DocumentFragment : Node() {
+    override val nodeName = "#document-fragment"; override val nodeType = 11
+    override fun cloneNode(deep: Boolean) = cloneKids(DocumentFragment(), deep)
+}
+
+class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
+    val attrs = LinkedHashMap<String, String>()
+    override val nodeType = 1
+    override val nodeName get() = if (namespace == HTML_NS) localName.uppercase() else localName
+    val tagName get() = nodeName
+
+    var id: String get() = attrs["id"] ?: ""; set(v) { setAttribute("id", v) }
+    val className: String get() = attrs["class"] ?: ""
+    val classList: List<String> get() = className.split(' ', '\t', '\n', '\r', '\u000c').filter { it.isNotEmpty() }
+
+    fun getAttribute(n: String): String? = attrs[n.lowercase()]
+    fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
+    fun setAttribute(n: String, v: String) { attrs[if (namespace == HTML_NS) n.lowercase() else n] = v; document?.attributeChanged(this, n) }
+    fun removeAttribute(n: String) { attrs.remove(n.lowercase()); document?.attributeChanged(this, n) }
+
+    val childElements: List<Element> get() = children.filterIsInstance<Element>()
+
+    fun isHtml(vararg names: String) = namespace == HTML_NS && localName in names
+
+    override fun cloneNode(deep: Boolean): Node {
+        val e = Element(localName, namespace); e.attrs.putAll(attrs); return cloneKids(e, deep)
+    }
+
+    fun descendants(): Sequence<Element> = sequence {
+        for (c in children) if (c is Element) { yield(c); yieldAll(c.descendants()) }
+    }
+
+    /** Pending form/input state owned by the engine. */
+    var formValue: String? = null
+    var checked: Boolean? = null
+
+    override fun toString() = "<$localName>"
+    companion object { const val HTML_NS = "http://www.w3.org/1999/xhtml"; const val SVG_NS = "http://www.w3.org/2000/svg" }
+}
+
+class Document : Node() {
+    override val nodeName = "#document"; override val nodeType = 9
+    var url: String = "about:blank"
+    var quirks = false
+    var title: String? = null
+    var mutationListener: ((Node) -> Unit)? = null
+    var attributeListener: ((Element, String) -> Unit)? = null
+    var version = 0
+
+    init { document = this }
+
+    fun mutated(n: Node) { version++; mutationListener?.invoke(n) }
+    fun attributeChanged(e: Element, name: String) { version++; attributeListener?.invoke(e, name) }
+
+    val documentElement: Element? get() = children.firstOrNull { it is Element } as Element?
+    val head: Element? get() = documentElement?.childElements?.firstOrNull { it.localName == "head" }
+    val body: Element? get() = documentElement?.childElements?.firstOrNull { it.localName == "body" || it.localName == "frameset" }
+
+    fun createElement(name: String) = Element(name.lowercase()).also { it.document = this }
+    fun createTextNode(s: String) = Text(s).also { it.document = this }
+
+    fun getElementById(id: String): Element? = documentElement?.let { r -> if (r.id == id) r else r.descendants().firstOrNull { it.id == id } }
+    fun getElementsByTagName(n: String): List<Element> {
+        val l = n.lowercase(); val r = documentElement ?: return emptyList()
+        return (sequenceOf(r) + r.descendants()).filter { l == "*" || it.localName == l }.toList()
+    }
+    override fun cloneNode(deep: Boolean): Node = cloneKids(Document(), deep)
+}
