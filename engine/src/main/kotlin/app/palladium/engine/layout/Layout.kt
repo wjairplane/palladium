@@ -121,7 +121,8 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         bw = max(bw, extraH)
         // auto margins / over-constrained
         val rem = cbW - bw - box.ml - box.mr
-        if (!box.isFloat && !box.inlineLevel && !box.isOutOfFlow && fixedW == null || (fixedW != null && (box.autoML || box.autoMR) && box.parent.let { (it as? BlockBox)?.kind != Kind.FLEX })) {
+        val inFlexOrGrid = (box.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID }
+        if (!inFlexOrGrid && (!box.isFloat && !box.inlineLevel && !box.isOutOfFlow && fixedW == null || (fixedW != null && (box.autoML || box.autoMR)))) {
             if (box.autoML && box.autoMR) { val half = max(0.0, rem) / 2; box.ml = half; box.mr = half }
             else if (box.autoML) box.ml = max(0.0, rem)
             else if (box.autoMR) box.mr = max(0.0, rem)
