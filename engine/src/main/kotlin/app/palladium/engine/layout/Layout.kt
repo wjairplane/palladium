@@ -139,11 +139,15 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val pushedCb = box.style.isPositioned || box.style.transform.isNotEmpty() || box.parent == null || s.filter != "none" || s.contain.contains("paint") || s.contain.contains("layout")
         if (pushedCb) cbStack.add(box)
 
+        val hSpec = s.height
+        val explicitH: Double? = if (fixedH != null) borderToContentH(box, fixedH) else
+            if (hSpec is Len.Auto || hSpec is Len.Keyword || (hSpec.hasPct && !percentHeightResolvable(box))) null
+            else (hSpec.resolve(percentBaseHeight(box))).let { if (s.borderBoxSizing) it - (box.pt + box.pb + box.bt + box.bb) else it }
         // ---- content
         var contentH = 0.0
         when (box.kind) {
-            Kind.FLEX -> contentH = layoutFlex(box, contentW, fixedH?.let { borderToContentH(box, it) })
-            Kind.GRID -> contentH = layoutGrid(box, contentW, fixedH?.let { borderToContentH(box, it) })
+            Kind.FLEX -> contentH = layoutFlex(box, contentW, explicitH)
+            Kind.GRID -> contentH = layoutGrid(box, contentW, explicitH)
             Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.TABLE_COLUMN, Kind.RUBY, Kind.TABLE -> {
                 contentH = if (box.inlineContent) layoutInlineContent(box, contentW, myBfc, myBfcX, myBfcY, ownBfc)
                 else layoutBlockFlow(box, contentW, myBfc, myBfcX, myBfcY, ownBfc)
@@ -154,10 +158,6 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
 
         // ---- height
         var bh: Double
-        val hSpec = s.height
-        val explicitH: Double? = if (fixedH != null) borderToContentH(box, fixedH) else
-            if (hSpec is Len.Auto || hSpec is Len.Keyword || (hSpec.hasPct && !percentHeightResolvable(box))) null
-            else (hSpec.resolve(percentBaseHeight(box))).let { if (s.borderBoxSizing) it - (box.pt + box.pb + box.bt + box.bb) else it }
         var ch = explicitH ?: contentH
         if (ownBfc && explicitH == null) ch = max(ch, myBfc.bottom() - 0.0).let { if (box.kind == Kind.BLOCK || box.kind == Kind.FLOW_ROOT || box.kind == Kind.TABLE_CELL) it else ch }
         if (explicitH == null && s.aspectRatio != null && s.width !is Len.Auto) ch = max(ch, contentW / s.aspectRatio!!)
