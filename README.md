@@ -26,3 +26,9 @@ Windows installer path is built by CI and has not been run locally.
 
 Firefox and the Firefox logo are Mozilla trademarks; rebrand before public redistribution.
 Licensed MPL 2.0 (config files here are yours to relicense).
+
+## Android
+
+`android/` is a GeckoView (Gecko) app with tabs, omnibox, bookmarks, history, downloads and find-in-page.
+Build: `cd android && ./gradlew assembleDebug` (needs the Android SDK). **Not yet built or run**: the
+first attempt hit a Maven Central rate limit (HTTP 429), so the code is uncompiled and may need fixes.
