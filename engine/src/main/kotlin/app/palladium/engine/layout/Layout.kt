@@ -59,9 +59,11 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         b.ml = if (b.autoML) 0.0 else s.marginLeft.resolve(base); b.mr = if (b.autoMR) 0.0 else s.marginRight.resolve(base)
         b.mt = if (b.autoMT) 0.0 else s.marginTop.resolve(base); b.mb = if (b.autoMB) 0.0 else s.marginBottom.resolve(base)
         b.pl = max(0.0, s.paddingLeft.resolve(base)); b.pr = max(0.0, s.paddingRight.resolve(base))
-        b.pt = max(0.0, s.paddingTop.resolve(base)); b.pb = max(0.0, s.paddingBottom.resolve(base))
+        b.pt = max(0.0, s.paddingTop.resolve(base)) + b.padExtraTop; b.pb = max(0.0, s.paddingBottom.resolve(base))
         b.bl = s.borderLeftWidth; b.br = s.borderRightWidth; b.bt = s.borderTopWidth; b.bb = s.borderBottomWidth
+        if (b is BlockBox && b.kind == Kind.TABLE_CELL && b.collapseOverride) { b.bl = b.collapsedL / 2; b.br = b.collapsedR / 2; b.bt = b.collapsedT / 2; b.bb = b.collapsedB / 2 }
     }
+    fun applyRelativePublic(box: Box, cbW: Double) = applyRelative(box, cbW)
 
     private fun establishesBfc(b: BlockBox): Boolean {
         val s = b.style

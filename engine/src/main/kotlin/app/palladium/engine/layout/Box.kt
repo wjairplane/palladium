@@ -37,6 +37,8 @@ abstract class Box(val style: ComputedStyle, val node: Node?) {
     var staticX = 0.0; var staticY = 0.0
     var containingBlock: Box? = null
     var isFixedPos = false
+    /** Extra top padding used for table-cell vertical alignment. */
+    var padExtraTop = 0.0
     val element: Element? get() = node as? Element
 
     val contentW get() = (w - pl - pr - bl - br).coerceAtLeast(0.0)
@@ -72,6 +74,8 @@ open class BlockBox(style: ComputedStyle, node: Node?, var kind: Kind = Kind.BLO
     var colspan = 1; var rowspan = 1
     var baselineOffset: Double? = null // first baseline relative to border-box top
     var lastBaselineOffset: Double? = null
+    var collapsedL = 0.0; var collapsedR = 0.0; var collapsedT = 0.0; var collapsedB = 0.0
+    var collapseOverride = false
 }
 
 class InlineBox(style: ComputedStyle, node: Node?) : Box(style, node) {
