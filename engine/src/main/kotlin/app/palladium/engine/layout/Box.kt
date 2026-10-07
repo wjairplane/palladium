@@ -36,6 +36,7 @@ abstract class Box(val style: ComputedStyle, val node: Node?) {
     /** Static position for out-of-flow boxes, relative to the parent's content box. */
     var staticX = 0.0; var staticY = 0.0
     var containingBlock: Box? = null
+    var inlineCb: InlineBox? = null
     var isFixedPos = false
     /** Extra top padding used for table-cell vertical alignment. */
     var padExtraTop = 0.0

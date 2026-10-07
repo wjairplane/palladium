@@ -10,6 +10,16 @@ object Shorthands {
     private val SHORT = setOf("margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-style", "border-color", "border-radius", "background", "font", "flex", "flex-flow", "gap", "grid-gap", "grid-template", "grid-area", "grid-column", "grid-row", "list-style", "outline", "text-decoration", "overflow", "inset", "transition", "animation", "columns", "place-items", "place-content", "place-self", "border-block", "border-inline", "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline", "grid", "border-spacing", "mask", "-webkit-box-flex", "white-space", "word-wrap", "text-wrap", "overscroll-behavior", "border-top-left-radius")
 
     private val ALIAS = mapOf(
+        "margin-block-start" to "margin-top", "margin-block-end" to "margin-bottom", "margin-inline-start" to "margin-left", "margin-inline-end" to "margin-right",
+        "padding-block-start" to "padding-top", "padding-block-end" to "padding-bottom", "padding-inline-start" to "padding-left", "padding-inline-end" to "padding-right",
+        "inset-block-start" to "top", "inset-block-end" to "bottom", "inset-inline-start" to "left", "inset-inline-end" to "right",
+        "inline-size" to "width", "block-size" to "height", "min-inline-size" to "min-width", "max-inline-size" to "max-width", "min-block-size" to "min-height", "max-block-size" to "max-height",
+        "border-block-start" to "border-top", "border-block-end" to "border-bottom", "border-inline-start" to "border-left", "border-inline-end" to "border-right",
+        "border-block-start-width" to "border-top-width", "border-block-end-width" to "border-bottom-width", "border-inline-start-width" to "border-left-width", "border-inline-end-width" to "border-right-width",
+        "border-block-start-color" to "border-top-color", "border-block-end-color" to "border-bottom-color", "border-inline-start-color" to "border-left-color", "border-inline-end-color" to "border-right-color",
+        "border-block-start-style" to "border-top-style", "border-block-end-style" to "border-bottom-style", "border-inline-start-style" to "border-left-style", "border-inline-end-style" to "border-right-style",
+        "border-start-start-radius" to "border-top-left-radius", "border-start-end-radius" to "border-top-right-radius", "border-end-start-radius" to "border-bottom-left-radius", "border-end-end-radius" to "border-bottom-right-radius",
+        "border-block-width" to "border-block-width", "overflow-block" to "overflow-y", "overflow-inline" to "overflow-x", "contain-intrinsic-size" to "contain-intrinsic-size",
         "-webkit-box-sizing" to "box-sizing", "-moz-box-sizing" to "box-sizing", "-webkit-border-radius" to "border-radius", "-moz-border-radius" to "border-radius",
         "-webkit-transform" to "transform", "-ms-transform" to "transform", "-webkit-transition" to "transition", "-webkit-animation" to "animation", "-webkit-box-shadow" to "box-shadow",
         "-webkit-flex" to "flex", "-webkit-flex-direction" to "flex-direction", "-webkit-flex-wrap" to "flex-wrap", "-webkit-align-items" to "align-items", "-webkit-justify-content" to "justify-content",

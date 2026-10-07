@@ -6,4 +6,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = "palladium"
-include(":engine", ":app")
+include(":engine", ":app", ":desktop")
