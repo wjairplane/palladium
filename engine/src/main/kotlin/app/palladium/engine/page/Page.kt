@@ -1,0 +1,247 @@
+package app.palladium.engine.page
+
+import app.palladium.engine.css.*
+import app.palladium.engine.dom.*
+import app.palladium.engine.html.Html
+import app.palladium.engine.layout.*
+import app.palladium.engine.net.*
+import app.palladium.engine.paint.*
+import java.util.concurrent.*
+
+/** Platform services the engine needs from its host (Android / desktop). */
+interface Platform {
+    val measurer: TextMeasurer
+    /** Decode image bytes; handle is passed back to Gfx.drawImage. */
+    fun decodeImage(bytes: ByteArray, mime: String): ImageInfo?
+    fun log(msg: String) {}
+}
+
+class Page(val platform: Platform, val http: HttpClient) : Resources {
+    var url: String = "about:blank"
+    var doc: Document = Html.parse("", "about:blank")
+    var title: String = ""
+    val sheets = ArrayList<Pair<Stylesheet, String>>()      // author sheets in document order (sheet, media)
+    val images = ConcurrentHashMap<String, Any>()          // url -> ImageInfo or MISSING
+    val svgDocs = ConcurrentHashMap<String, Any>()
+    var tree: RenderTree? = null
+    var layoutWidth = 980.0; var layoutHeight = 1600.0
+    var deviceWidth = 400.0; var deviceHeight = 800.0
+    var initialScale = 1.0
+    var darkMode = false
+    var onInvalidate: (() -> Unit)? = null
+    var dirty = true
+    private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
+    private object MISSING
+
+    // ------------------------------------------------------------------ loading
+    fun load(target: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, referrer: String? = null): Response {
+        val headers = HashMap<String, String>()
+        if (contentType != null) headers["Content-Type"] = contentType
+        val resp = http.fetch(Request(target, method, headers, body, referrer))
+        loadResponse(resp)
+        return resp
+    }
+
+    fun loadResponse(resp: Response) {
+        url = resp.url
+        val mt = resp.mimeType
+        val html = when {
+            mt.startsWith("image/") -> "<!doctype html><html><head><meta name=viewport content='width=device-width'><title>${resp.url.substringAfterLast('/')}</title></head><body style='margin:0;background:#0e0e0e;display:flex;align-items:center;justify-content:center;min-height:100vh'><img src=\"${resp.url}\" style='max-width:100%'></body></html>"
+            mt == "text/plain" || mt == "application/json" || mt.endsWith("javascript") || mt == "text/css" -> "<!doctype html><html><head><meta name=viewport content='width=device-width'></head><body><pre style='white-space:pre-wrap;word-wrap:break-word'>" + escape(resp.text()) + "</pre></body></html>"
+            else -> resp.text()
+        }
+        loadHtml(html, resp.url)
+    }
+
+    fun loadHtml(html: String, baseUrl: String) {
+        url = baseUrl
+        doc = Html.parse(html, baseUrl)
+        afterParse()
+    }
+
+    /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
+    fun afterParse() {
+        baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
+        title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+        collectStylesheets()
+        prefetchImages()
+        dirty = true
+    }
+
+    private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
+
+    fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    /** Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. */
+    fun collectStylesheets() {
+        sheets.clear()
+        val root = doc.documentElement ?: return
+        val entries = ArrayList<Future<Pair<Stylesheet, String>?>>()
+        for (e in sequenceOf(root) + root.descendants()) {
+            if (e.isHtml("style")) {
+                val media = e.getAttribute("media") ?: ""
+                val text = e.textContent
+                entries.add(CompletableFuture.completedFuture(CssParser.parse(text) to media))
+            } else if (e.isHtml("link")) {
+                val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
+                if ("stylesheet" !in rel || "alternate" in rel) continue
+                if (e.hasAttribute("disabled")) continue
+                val href = e.getAttribute("href") ?: continue
+                val abs = UrlUtil.resolve(doc.url, href.trim())
+                val media = e.getAttribute("media") ?: ""
+                entries.add(pool.submit<Pair<Stylesheet, String>?> { fetchCss(abs, 0)?.let { it to media } })
+            }
+        }
+        for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { sheets.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+    }
+
+    private fun fetchCss(abs: String, depth: Int): Stylesheet? {
+        return try {
+            val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
+            if (!r.ok) return null
+            val text = Charsets.decode(r.body, r.contentType.ifEmpty { "text/css" })
+            val sheet = CssParser.parse(text)
+            // inline @import
+            val rules = ArrayList<Rule>()
+            for (rule in sheet.rules) {
+                if (rule is ImportRule && depth < 4) {
+                    val imp = fetchCss(UrlUtil.resolve(r.url, rule.url), depth + 1)
+                    if (imp != null) { if (rule.media.isBlank()) rules.addAll(imp.rules) else rules.add(MediaRule(rule.media, imp.rules)) }
+                } else rules.add(resolveUrls(rule, r.url))
+            }
+            Stylesheet(rules)
+        } catch (e: Exception) { platform.log("css fetch $abs: $e"); null }
+    }
+
+    /** Rewrite relative url() references in declarations to absolute ones (sheet base differs from document). */
+    private fun resolveUrls(r: Rule, base: String): Rule = when (r) {
+        is StyleRule -> if (r.decls.none { it.value.contains("url(") }) r else StyleRule(r.selectors, r.decls.map { d -> if (d.value.contains("url(")) Declaration(d.prop, absolutizeUrls(d.value, base), d.important) else d }, r.order)
+        is MediaRule -> MediaRule(r.query, r.rules.map { resolveUrls(it, base) })
+        is SupportsRule -> SupportsRule(r.cond, r.rules.map { resolveUrls(it, base) })
+        is LayerRule -> LayerRule(r.name, r.rules.map { resolveUrls(it, base) })
+        is FontFaceRule -> FontFaceRule(r.decls.map { d -> Declaration(d.prop, absolutizeUrls(d.value, base), d.important) })
+        else -> r
+    }
+    private fun absolutizeUrls(v: String, base: String): String = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)").replace(v) { m ->
+        val u = m.groupValues[2]
+        if (u.startsWith("data:") || u.startsWith("#")) m.value else "url(\"" + UrlUtil.resolve(base, u) + "\")"
+    }
+
+    /** Fetch <img> sources in parallel so layout has intrinsic sizes. */
+    fun prefetchImages(timeoutMs: Long = 15000) {
+        val urls = LinkedHashSet<String>()
+        val root = doc.documentElement ?: return
+        for (e in root.descendants()) {
+            if (e.isHtml("img") || (e.isHtml("input") && e.getAttribute("type")?.lowercase() == "image")) {
+                val src = pickSrc(e) ?: continue
+                urls.add(UrlUtil.resolve(doc.url, src))
+            }
+        }
+        val futures = urls.filter { !images.containsKey(it) }.take(150).map { u -> pool.submit { loadImage(u) } }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+    }
+
+    /** Choose an image source honoring srcset / lazy-loading data attributes. */
+    fun pickSrc(e: Element): String? {
+        val srcset = e.getAttribute("srcset") ?: e.getAttribute("data-srcset")
+        var src = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("data:image/gif;base64,R0lGOD") && !it.startsWith("data:image/svg+xml;base64,PHN2Zy") && it != "#" }
+        if (src == null) src = e.getAttribute("data-src") ?: e.getAttribute("data-lazy-src") ?: e.getAttribute("data-original")
+        if (srcset != null) {
+            val cands = srcset.split(Regex(",\\s+")).mapNotNull { c -> val p = c.trim().split(Regex("\\s+")); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
+            val dpr = 2.0
+            val target = deviceWidth * dpr
+            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleOrNull() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleOrNull() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
+                ?: cands.firstOrNull { it.second == "2x" } ?: cands.firstOrNull()
+            if (pick != null && (src == null || e.getAttribute("src").isNullOrBlank() || pick.second.endsWith("w"))) src = pick.first
+        }
+        if (src != null && e.getAttribute("src") != src && e.isHtml("img")) e.attrs["src"] = src
+        return src
+    }
+
+    fun loadImage(u: String): ImageInfo? {
+        val cur = images[u]
+        if (cur is ImageInfo) return cur
+        if (cur === MISSING) return null
+        return try {
+            val r = http.fetch(Request(u, headers = mapOf("Accept" to "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"), referrer = url))
+            val mime = r.mimeType.ifEmpty { guessMime(u) }
+            if (mime.contains("svg") || u.lowercase().substringBefore('?').endsWith(".svg") || r.body.take(256).toByteArray().toString(kotlin.text.Charsets.UTF_8).trimStart().let { it.startsWith("<svg") || it.startsWith("<?xml") && it.contains("<svg") }) {
+                val svgDoc = Html.parse(Charsets.decode(r.body, "text/xml"), u)
+                val svg = svgDoc.documentElement?.descendants()?.firstOrNull { it.localName == "svg" }
+                if (svg != null) {
+                    svgDocs[u] = svg
+                    val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
+                    val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 300.0
+                    val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 150.0
+                    val info = ImageInfo(w, h, svg); images[u] = info; return info
+                }
+            }
+            val info = if (r.ok) platform.decodeImage(r.body, mime) else null
+            images[u] = info ?: MISSING
+            info
+        } catch (e: Exception) { images[u] = MISSING; null }
+    }
+    private fun guessMime(u: String) = when (u.substringBefore('?').substringAfterLast('.').lowercase()) { "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"; "webp" -> "image/webp"; "svg" -> "image/svg+xml"; else -> "" }
+
+    // ------------------------------------------------------------------ Resources / PaintHost
+    override fun image(url: String): ImageInfo? {
+        val v = images[url]
+        if (v == null) { pool.submit { if (loadImage(url) != null) { dirty = true; onInvalidate?.invoke() } }; images.putIfAbsent(url, MISSING_PENDING) }
+        return v as? ImageInfo
+    }
+    private object MISSING_PENDING
+
+
+    // PaintHost.image returns a drawable handle
+    private val paintHost = object : PaintHost {
+        override fun image(url: String): Any? = (images[url] as? ImageInfo)?.handle?.takeIf { it !is Element } ?: run { this@Page.image(url); null }
+        override fun svgImage(url: String): Element? = svgDocs[url] as? Element
+        override fun canvas(e: Element): Any? = canvasProvider?.invoke(e)
+        override fun paintFrame(e: Element, g: Gfx, w: Double, h: Double) { frameProvider?.invoke(e, g, w, h) }
+    }
+    var canvasProvider: ((Element) -> Any?)? = null
+    var frameProvider: ((Element, Gfx, Double, Double) -> Unit)? = null
+
+    // ------------------------------------------------------------------ viewport
+    fun computeViewport() {
+        val meta = doc.head?.childElements?.lastOrNull { it.isHtml("meta") && it.getAttribute("name")?.lowercase() == "viewport" }?.getAttribute("content")?.lowercase()
+        var w: Double? = null; var scale: Double? = null
+        if (meta != null) {
+            for (part in meta.split(',', ';')) {
+                val k = part.substringBefore('=').trim(); val v = part.substringAfter('=', "").trim()
+                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleOrNull(); "initial-scale" -> scale = v.toDoubleOrNull() }
+            }
+            if (w == null && scale != null) w = deviceWidth / scale!!
+        }
+        layoutWidth = (w ?: 980.0).coerceIn(200.0, 4000.0)
+        initialScale = deviceWidth / layoutWidth
+        layoutHeight = deviceHeight / initialScale
+    }
+
+    // ------------------------------------------------------------------ layout & paint
+    @Synchronized fun layout(): RenderTree {
+        computeViewport()
+        val env = Env(layoutWidth, layoutHeight, darkMode, 2.0)
+        val t = Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false)
+        tree = t
+        dirty = false
+        return t
+    }
+
+    fun ensureLayout(): RenderTree = if (dirty || tree == null) layout() else tree!!
+
+    fun painter(opts: PaintOptions): Painter = Painter(ensureLayout(), platform.measurer, paintHost, opts)
+
+    fun paint(g: Gfx, opts: PaintOptions) { painter(opts).paint(g) }
+
+    fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
+        val t = ensureLayout()
+        return HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts) }, x, y)
+    }
+
+    val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
+    val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
+
+    fun shutdown() = pool.shutdownNow()
+}

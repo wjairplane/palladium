@@ -161,7 +161,7 @@ class BoxBuilder(
         // children of tmp were assembled; if tmp.inlineContent they're all inline. If it's mixed, the assembler wrapped runs into anonymous blocks.
         for (ch in tmp.children) {
             val isBlockish = ch is BlockBox && !ch.inlineLevel && ch.parent != null
-            val block = ch is BlockBox && !ch.inlineLevel || ch is ReplacedBox && !ch.inlineLevel
+            val block = (ch is BlockBox && !ch.inlineLevel || ch is ReplacedBox && !ch.inlineLevel) && !ch.isOutOfFlow && !ch.isFloat
             if (block && !(ch is BlockBox && ch.anonymous && ch.inlineContent && false)) {
                 if (ch is BlockBox && ch.anonymous && ch.inlineContent) {
                     // anonymous wrapper of inline run inside inline: unwrap back into inline content
@@ -261,7 +261,7 @@ class BoxBuilder(
     }
     private fun hasOutOfFlowOnly(b: InlineBox) = false
     private fun isCollapsibleWs(t: String, ws: String) = !TextUtil.preservesSpaces(ws) && t.all { it == ' ' || it == '\n' || it == '\t' || it == '\r' || it == '\u000c' }
-    private fun isBlockLevelBox(b: Box) = (b is BlockBox && !b.inlineLevel) || (b is ReplacedBox && !b.inlineLevel)
+    private fun isBlockLevelBox(b: Box) = ((b is BlockBox && !b.inlineLevel) || (b is ReplacedBox && !b.inlineLevel)) && !b.isOutOfFlow && !b.isFloat
 
     private fun addBlockChild(container: BlockBox, b: Box) {
         // out-of-flow boxes are registered with their containing block at layout time; keep them in tree for static position

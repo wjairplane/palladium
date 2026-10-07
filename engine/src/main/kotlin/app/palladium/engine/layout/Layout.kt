@@ -69,7 +69,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val s = b.style
         return b.parent == null || b.isFloat || b.isOutOfFlow || b.inlineLevel || s.clipsOverflow || b.kind != Kind.BLOCK && b.kind != Kind.FLOW_ROOT && b.kind != Kind.TABLE_ROW && b.kind != Kind.TABLE_ROW_GROUP ||
             b.kind == Kind.FLOW_ROOT || s.display == "flow-root" || (b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } || s.contain.contains("layout") || s.contain.contains("paint") || s.contain == "strict" || s.contain == "content" ||
-            (b.element?.parent === b.element?.document) || s.columnCount != null || s.columnWidth !is Len.Auto
+            (b.element != null && b.element?.parent === b.element?.document) || s.columnCount != null || s.columnWidth !is Len.Auto
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -379,9 +379,18 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     // Absolute positioning
     // ------------------------------------------------------------------------------------------------
 
+    /** Inline boxes' line-span rectangles (relative to their block container content origin). */
+    val inlineRects = java.util.IdentityHashMap<InlineBox, DoubleArray>()
+    val inlineContainer = java.util.IdentityHashMap<InlineBox, BlockBox>()
+
     fun registerAbs(parent: Box, c: Box, sx: Double, sy: Double) {
         c.staticX = sx; c.staticY = sy
         c.isFixedPos = c.style.position == "fixed"
+        if (!c.isFixedPos) {
+            // nearest positioned inline ancestor (inside the current block container) acts as containing block
+            var p: Box? = c.parent
+            while (p != null && p is InlineBox) { if (p.style.isPositioned || p.style.transform.isNotEmpty()) { c.inlineCb = p; break }; p = p.parent }
+        }
         val cb = if (c.isFixedPos) rootBox else cbStack.lastOrNull() ?: rootBox
         c.containingBlock = cb
         if (c.parent == null) c.parent = parent
@@ -407,10 +416,18 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val (cbDocX, cbDocY) = docPos(cb)
         // containing block = padding box of cb (viewport for fixed / root)
         val isIcb = fixed || cb.parent == null
-        val cbX = if (isIcb) 0.0 else cbDocX + cb.bl
-        val cbY = if (isIcb) 0.0 else cbDocY + cb.bt
-        val cbW = if (isIcb) vw else cb.w - cb.bl - cb.br
-        val cbH = if (isIcb) vh else cb.h - cb.bt - cb.bb
+        var cbX = if (isIcb) 0.0 else cbDocX + cb.bl
+        var cbY = if (isIcb) 0.0 else cbDocY + cb.bt
+        var cbW = if (isIcb) vw else cb.w - cb.bl - cb.br
+        var cbH = if (isIcb) vh else cb.h - cb.bt - cb.bb
+        val icb = a.inlineCb
+        val rect = icb?.let { inlineRects[it] }
+        val container = icb?.let { inlineContainer[it] }
+        if (icb != null && rect != null && container != null) {
+            val (bx, by) = docPos(container)
+            cbX = bx + container.childOffsetX + rect[0] + icb.bl; cbY = by + container.childOffsetY + rect[1] + icb.bt
+            cbW = max(0.0, rect[2] - rect[0] - icb.bl - icb.br); cbH = max(0.0, rect[3] - rect[1] - icb.bt - icb.bb)
+        }
         resolveBox(a, cbW)
         val parent = a.parent!!
         val (pdx, pdy) = docPos(parent)

@@ -112,6 +112,9 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     /** Pending form/input state owned by the engine. */
     var formValue: String? = null
     var checked: Boolean? = null
+    var selectedIndex: Int? = null
+    var scrollTop = 0.0
+    var scrollLeft = 0.0
 
     override fun toString() = "<$localName>"
     companion object { const val HTML_NS = "http://www.w3.org/1999/xhtml"; const val SVG_NS = "http://www.w3.org/2000/svg" }

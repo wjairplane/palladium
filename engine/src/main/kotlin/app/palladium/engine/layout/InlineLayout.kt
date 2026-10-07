@@ -128,6 +128,7 @@ private fun LayoutEngine.outerMaxOrMin(b: Box): Double = outerMax(b)
 internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, bfc: FloatCtx, bfcX: Double, bfcY: Double, ownBfc: Boolean): Double {
     val s = box.style
     val toks = tokenize(box, contentW, true)
+    for (t in toks) if (t.kind == T_OPEN && t.box!!.style.isPositioned) inlineContainer[t.box as InlineBox] = box
     val lines = ArrayList<LineBox>()
     box.lines = lines
     var y = 0.0
@@ -538,6 +539,13 @@ private fun LayoutEngine.shiftOfBox(b: InlineBox, parentShift: Double): Double {
 
 private fun LayoutEngine.emitEdge(line: LineBox, b: InlineBox, sx: Double, ex: Double, first: Boolean, last: Boolean, y: Double, baseline: Double, shift: Double) {
     val st = b.style
+    if (st.isPositioned) {
+        val f0 = fontOf(st); val asc = measurer.ascent(f0); val desc = measurer.descent(f0)
+        val top = y + baseline + shift - asc - b.pt - b.bt; val bot = y + baseline + shift + desc + b.pb + b.bb
+        val r = inlineRects[b]
+        if (r == null || first) inlineRects[b] = doubleArrayOf(sx + (if (first) b.ml else 0.0), top, ex - (if (last) b.mr else 0.0), bot)
+        else { r[2] = maxOf(r[2], ex); r[3] = maxOf(r[3], bot) }
+    }
     val needs = st.backgroundColor != Color.TRANSPARENT || st.backgrounds.isNotEmpty() || st.borderTopWidth > 0 || st.borderBottomWidth > 0 || st.borderLeftWidth > 0 || st.borderRightWidth > 0 || st.boxShadow.isNotEmpty() || st.outlineWidth > 0
     if (!needs) return
     val f = fontOf(st); val a = measurer.ascent(f); val d = measurer.descent(f)
