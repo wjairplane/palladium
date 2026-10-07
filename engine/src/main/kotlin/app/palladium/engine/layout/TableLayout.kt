@@ -182,7 +182,8 @@ internal fun LayoutEngine.layoutTableBox(box: BlockBox, cbW: Double, bfc: FloatC
         } else if (fixedByPct < contentTarget && tableW != null) { val d = (contentTarget - fixedByPct) / n; for (i in 0 until n) colW[i] += d }
     }
     val gridW = colW.sum() + spacingTotal
-    box.w = if (tableW != null) max(tableW, gridW + extraH) else gridW + extraH
+    val captionMin = g.captions.maxOfOrNull { minContent(it) + cellExtra(it) + it.ml + it.mr } ?: 0.0
+    box.w = if (tableW != null) max(tableW, gridW + extraH) else max(gridW, min(captionMin, availOuter - extraH)) + extraH
     box.x = box.ml
     // auto margins for centering
     if (tableW != null || true) {

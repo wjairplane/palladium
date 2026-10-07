@@ -78,6 +78,23 @@ class AwtGfx(private var g: Graphics2D, private val w: Int, private val h: Int) 
         stack.add(Layer(img, lg, g, alpha, colorMatrix, blur))
         g = lg
     }
+    private class MaskLayer(val img: BufferedImage, val prev: Graphics2D)
+    private val maskStack = ArrayList<MaskLayer>()
+    override fun setMaskMode(on: Boolean) {
+        if (on) {
+            val img = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            val mg = img.createGraphics(); setup(mg); mg.transform = g.transform; mg.clip = g.clip
+            maskStack.add(MaskLayer(img, g)); g = mg
+        } else {
+            val m = maskStack.removeLastOrNull() ?: return
+            g.dispose(); g = m.prev
+            val t = g.transform; val clip = g.clip; val c = g.composite
+            g.transform = AffineTransform(); g.clip = null
+            g.composite = AlphaComposite.DstIn
+            g.drawImage(m.img, 0, 0, null)
+            g.composite = c; g.transform = t; g.clip = clip
+        }
+    }
     override fun translate(dx: Double, dy: Double) = g.translate(dx, dy)
     override fun concat(a: Double, b: Double, c: Double, d: Double, e: Double, f: Double) = g.transform(AffineTransform(a, b, c, d, e, f))
     override fun clipRect(x: Double, y: Double, w: Double, h: Double) = g.clip(Rectangle2D.Double(x, y, w, h))

@@ -7,7 +7,7 @@ object Shorthands {
     private val GLOBAL = setOf("inherit", "initial", "unset", "revert", "revert-layer")
 
     fun isShorthand(p: String) = p in SHORT
-    private val SHORT = setOf("margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-style", "border-color", "border-radius", "background", "font", "flex", "flex-flow", "gap", "grid-gap", "grid-template", "grid-area", "grid-column", "grid-row", "list-style", "outline", "text-decoration", "overflow", "inset", "transition", "animation", "columns", "place-items", "place-content", "place-self", "border-block", "border-inline", "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline", "grid", "border-spacing", "mask", "-webkit-box-flex", "white-space", "word-wrap", "text-wrap", "overscroll-behavior", "border-top-left-radius")
+    private val SHORT = setOf("margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-style", "border-color", "border-radius", "background", "font", "flex", "flex-flow", "gap", "grid-gap", "grid-template", "grid-area", "grid-column", "grid-row", "list-style", "outline", "text-decoration", "overflow", "inset", "transition", "animation", "columns", "place-items", "place-content", "place-self", "border-block", "border-inline", "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline", "grid", "border-spacing", "mask", "-webkit-box-flex", "-webkit-mask", "white-space", "word-wrap", "text-wrap", "overscroll-behavior", "border-top-left-radius")
 
     private val ALIAS = mapOf(
         "margin-block-start" to "margin-top", "margin-block-end" to "margin-bottom", "margin-inline-start" to "margin-left", "margin-inline-end" to "margin-right",
@@ -23,6 +23,7 @@ object Shorthands {
         "-webkit-box-sizing" to "box-sizing", "-moz-box-sizing" to "box-sizing", "-webkit-border-radius" to "border-radius", "-moz-border-radius" to "border-radius",
         "-webkit-transform" to "transform", "-ms-transform" to "transform", "-webkit-transition" to "transition", "-webkit-animation" to "animation", "-webkit-box-shadow" to "box-shadow",
         "-webkit-flex" to "flex", "-webkit-flex-direction" to "flex-direction", "-webkit-flex-wrap" to "flex-wrap", "-webkit-align-items" to "align-items", "-webkit-justify-content" to "justify-content",
+        "-webkit-mask-image" to "mask-image", "-webkit-mask-size" to "mask-size", "-webkit-mask-position" to "mask-position", "-webkit-mask-repeat" to "mask-repeat", "-webkit-mask-origin" to "mask-origin", "-webkit-mask-clip" to "mask-clip",
         "-webkit-user-select" to "user-select", "-moz-user-select" to "user-select", "-webkit-appearance" to "appearance", "-moz-appearance" to "appearance", "word-wrap" to "overflow-wrap",
         "grid-column-gap" to "column-gap", "grid-row-gap" to "row-gap", "-webkit-text-size-adjust" to "text-size-adjust", "-webkit-line-clamp" to "line-clamp", "-webkit-background-clip" to "background-clip",
         "-webkit-transform-origin" to "transform-origin", "-webkit-opacity" to "opacity", "-webkit-filter" to "filter", "-webkit-backdrop-filter" to "backdrop-filter",
@@ -112,7 +113,10 @@ object Shorthands {
                 out["grid-$k-start"] = seg[0]; out["grid-$k-end"] = seg.getOrElse(1) { if (seg[0].matches(Regex("-?\\d+")) || seg[0].startsWith("span")) "auto" else seg[0] }
             }
             "grid-template", "grid" -> gridTemplate(v, out)
-            "mask" -> {}
+            "mask", "-webkit-mask" -> {
+                val tmp = LinkedHashMap<String, String>(); background(v, tmp)
+                for ((k, vv) in tmp) if (k != "background-color" && k != "background-attachment") out["mask-" + k.removePrefix("background-")] = vv
+            }
         }
     }
 

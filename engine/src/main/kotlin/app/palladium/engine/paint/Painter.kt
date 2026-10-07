@@ -51,7 +51,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     // ------------------------------------------------------------------ stacking
     private fun createsSC(b: Box): Boolean {
         val s = b.style
-        return (s.position != "static" && s.zIndex != null) || s.position == "fixed" || s.position == "sticky" || s.opacity < 1.0 || s.transform.isNotEmpty() || s.translate.isNotEmpty() || s.filter != "none" ||
+        return (s.position != "static" && s.zIndex != null) || s.position == "fixed" || s.masks.isNotEmpty() || s.position == "sticky" || s.opacity < 1.0 || s.transform.isNotEmpty() || s.translate.isNotEmpty() || s.filter != "none" ||
             s.isolation == "isolate" || s.mixBlendMode != "normal" || s.clipPath != "none" || s.willChange.contains("transform") || s.willChange.contains("opacity") ||
             ((b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } && s.zIndex != null)
     }
@@ -133,7 +133,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val cm = filterMatrix(s.filter)
         val blur = filterBlur(s.filter)
         val alpha = s.opacity * filterOpacity(s.filter)
-        if (alpha < 1.0 || cm != null || blur > 0) { g.saveLayer(alpha, cm, blur); layer = true }
+        if (alpha < 1.0 || cm != null || blur > 0 || s.masks.isNotEmpty()) { g.saveLayer(alpha, cm, blur); layer = true }
         val layers = collectLayers(b)
         val neg = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) < 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
         val zero = layers.filter { !(createsSC(it.box) && (it.box.style.zIndex ?: 0) != 0) }.sortedBy { it.order }
@@ -144,8 +144,48 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         for (l in zero) paintLayer(g, l)
         for (l in pos) paintLayer(g, l)
         paintOutline(g, b)
+        if (s.masks.isNotEmpty()) applyMasks(g, b)
         if (layer) g.restore()
         g.restore()
+    }
+
+    private fun applyMasks(g: Gfx, b: Box) {
+        val s = b.style
+        g.setMaskMode(true)
+        // mask layers are composited together; approximate with the first image layer
+        val layer = s.masks.first()
+        val img = layer.image
+        val (ox, oy, ow, oh) = when (layer.origin) { "content-box" -> R4(b.bl + b.pl, b.bt + b.pt, b.contentW, b.contentH); "padding-box" -> R4(b.bl, b.bt, b.w - b.bl - b.br, b.h - b.bt - b.bb); else -> R4(0.0, 0.0, b.w, b.h) }
+        when (img) {
+            is BgImage.Url -> {
+                val url = UrlUtil.resolve(tree.doc.url, img.url)
+                val svg = host.svgImage(url)
+                val raster = if (svg == null) host.image(url) else null
+                val isz: Pair<Double, Double>? = when { svg != null -> svgSize(svg); raster != null -> g.imageSize(raster); else -> null }
+                if (isz == null) { (tree.layout.res as? Resources)?.image(url); g.fillRect(-1e5, -1e5, 2e5, 2e5, 0); g.setMaskMode(false); return }
+                val (tw, th) = tileSize(layer, ow, oh, isz)
+                val tx = ox + layer.posX.resolve(ow - tw); val ty = oy + layer.posY.resolve(oh - th)
+                if (layer.repeatX == "no-repeat" && layer.repeatY == "no-repeat") {
+                    // clear everything outside the mask tile
+                    val outside = PathData().rect(-1e5, -1e5, 2e5, 2e5); outside.ops.addAll(PathData().rect(tx, ty, tw, th).ops); outside.evenOdd = true
+                    g.fillPath(outside, Paint.Solid(0))
+                }
+                tile(0.0, 0.0, b.w, b.h, tx, ty, tw, th, layer) { x, y ->
+                    if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th)
+                    else g.drawImage(raster!!, 0.0, 0.0, isz.first, isz.second, x, y, tw, th)
+                }
+            }
+            is BgImage.Grad -> { gradientPaint(img.g, ox, oy, ow, oh)?.let { g.fillPath(PathData().rect(-1e5, -1e5, 2e5, 2e5), it) } }
+            null -> {}
+        }
+        g.setMaskMode(false)
+    }
+
+    private fun svgSize(svg: Element): Pair<Double, Double> {
+        val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
+        val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 24.0
+        val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 24.0
+        return w to h
     }
 
     private fun paintLayer(g: Gfx, l: Layer) {
