@@ -1,0 +1,203 @@
+package app.palladium.browser
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.widget.OverScroller
+import app.palladium.engine.browser.Tab
+import app.palladium.engine.dom.Element
+import app.palladium.engine.dom.Node
+import app.palladium.engine.layout.BlockBox
+import app.palladium.engine.layout.RenderTree
+import app.palladium.engine.paint.Highlight
+import app.palladium.engine.paint.PaintOptions
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+
+/** Renders a Tab's page and handles scrolling, zooming and taps. Coordinates: CSS px of the layout viewport. */
+class PageView(context: Context, private val measurer: AndroidMeasurer) : View(context) {
+    var tab: Tab? = null
+        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; requestLayoutAsync(); invalidate() }
+    var scrollXc = 0.0; var scrollYc = 0.0
+    var userZoom = 1.0
+    var highlights: List<Highlight> = emptyList()
+    var onLongPressNode: ((Node?, Float, Float) -> Unit)? = null
+    var onScrollChanged: ((Double) -> Unit)? = null
+    var caretOn = true
+
+    private val density = resources.displayMetrics.density.toDouble()
+    private val scroller = OverScroller(context)
+    private val main = Handler(Looper.getMainLooper())
+    private val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1 } }
+    @Volatile private var tree: RenderTree? = null
+    @Volatile private var layoutPending = false
+
+    /** Scale from CSS px to device px. */
+    val scale: Double get() = density * (tab?.page?.initialScale ?: 1.0) * userZoom
+    val viewportWc get() = width / scale
+    val viewportHc get() = height / scale
+
+    init {
+        isFocusable = true; isFocusableInTouchMode = true
+        setBackgroundColor(Color.WHITE)
+        setWillNotDraw(false)
+    }
+
+    fun deviceCssWidth() = width / density
+    fun deviceCssHeight() = height / density
+
+    fun requestLayoutAsync() {
+        val t = tab ?: return
+        val page = t.page
+        if (layoutPending) return
+        if (!page.dirty && page.tree != null) { tree = page.tree; return }
+        layoutPending = true
+        layoutExec.submit {
+            try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e) }
+            layoutPending = false
+            main.post { clampScroll(); invalidate(); if (page.dirty) requestLayoutAsync() }
+        }
+    }
+
+    fun contentHeight() = tab?.page?.contentHeight ?: 0.0
+    fun contentWidth() = max(tab?.page?.contentWidth ?: 0.0, tab?.page?.layoutWidth ?: 0.0)
+
+    fun clampScroll() {
+        val maxY = max(0.0, contentHeight() - viewportHc)
+        val maxX = max(0.0, contentWidth() - viewportWc)
+        scrollYc = scrollYc.coerceIn(0.0, maxY); scrollXc = scrollXc.coerceIn(0.0, maxX)
+        tab?.lastScrollY = scrollYc
+    }
+
+    fun scrollToY(y: Double) { scroller.forceFinished(true); scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
+
+    private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false)
+
+    override fun onDraw(canvas: Canvas) {
+        val t = tab ?: return
+        val page = t.page
+        if (page.dirty || tree == null || tree?.doc !== page.doc) requestLayoutAsync()
+        val tr = tree?.takeIf { it.doc === page.doc } ?: page.tree ?: return
+        canvas.save()
+        val s = scale.toFloat()
+        canvas.scale(s, s)
+        try { page.paintTree(tr, AndroidGfx(canvas, measurer), opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e) }
+        canvas.restore()
+        // scroll indicator
+        val ch = contentHeight()
+        if (ch > viewportHc + 1) {
+            val vh = height.toFloat()
+            val th = max(24f * density.toFloat(), (vh * viewportHc / ch).toFloat())
+            val ty = ((vh - th) * (scrollYc / (ch - viewportHc))).toFloat()
+            indicator.color = 0x55000000
+            canvas.drawRoundRect(width - 4f * density.toFloat(), ty, width - 1f * density.toFloat(), ty + th, 2f, 2f, indicator)
+        }
+    }
+    private val indicator = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            scrollXc = scroller.currX / scale; scrollYc = scroller.currY / scale
+            clampScroll(); onScrollChanged?.invoke(scrollYc)
+            postInvalidateOnAnimation()
+        }
+    }
+
+    // ------------------------------------------------------------------ gestures
+    private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); return true }
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (scrollInnerContainer(e2.x, e2.y, dx / scale, dy / scale)) { invalidate(); return true }
+            scrollXc += dx / scale; scrollYc += dy / scale
+            clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate(); return true
+        }
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            val maxY = (max(0.0, contentHeight() - viewportHc) * scale).toInt()
+            val maxX = (max(0.0, contentWidth() - viewportWc) * scale).toInt()
+            scroller.fling((scrollXc * scale).toInt(), (scrollYc * scale).toInt(), -vx.toInt(), -vy.toInt(), 0, maxX, 0, maxY)
+            postInvalidateOnAnimation(); return true
+        }
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            val t = tab ?: return false
+            val node = hit(e.x, e.y)
+            if (!t.click(node)) { if (t.focused != null) t.focus(null) }
+            invalidate(); return true
+        }
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            val target = if (userZoom > 1.05) 1.0 else 2.0
+            zoomAround(e.x, e.y, target / userZoom); return true
+        }
+        override fun onLongPress(e: MotionEvent) { onLongPressNode?.invoke(hit(e.x, e.y), e.x, e.y) }
+    })
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean { zoomAround(d.focusX, d.focusY, d.scaleFactor.toDouble()); return true }
+    })
+
+    fun zoomAround(fx: Float, fy: Float, factor: Double) {
+        val before = scale
+        val cx = scrollXc + fx / before; val cy = scrollYc + fy / before
+        userZoom = (userZoom * factor).coerceIn(0.5, 6.0)
+        val after = scale
+        scrollXc = cx - fx / after; scrollYc = cy - fy / after
+        clampScroll(); invalidate()
+    }
+
+    fun hit(x: Float, y: Float): Node? {
+        val t = tab ?: return null
+        val tr = tree ?: return null
+        return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { null }
+    }
+
+    /** Scroll an overflow:auto/scroll element under the finger first; returns true if it consumed the delta. */
+    private fun scrollInnerContainer(x: Float, y: Float, dx: Double, dy: Double): Boolean {
+        val tr = tree ?: return false
+        var n: Node? = hit(x, y)
+        while (n != null) {
+            if (n is Element) {
+                val box = tr.boxes[n] as? BlockBox
+                val st = box?.style
+                if (box != null && st != null && (st.overflowY == "auto" || st.overflowY == "scroll" || st.overflowX == "auto" || st.overflowX == "scroll") && n !== tr.doc.documentElement && n !== tr.doc.body) {
+                    val maxY = max(0.0, box.scrollH - (box.h - box.bt - box.bb)); val maxX = max(0.0, box.scrollW - (box.w - box.bl - box.br))
+                    val ny = (n.scrollTop + dy).coerceIn(0.0, maxY); val nx = (n.scrollLeft + dx).coerceIn(0.0, maxX)
+                    if (ny != n.scrollTop || nx != n.scrollLeft) { n.scrollTop = ny; n.scrollLeft = nx; return true }
+                }
+            }
+            n = n.parent
+        }
+        return false
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (!scaleDetector.isInProgress) gestures.onTouchEvent(event)
+        return true
+    }
+
+    /** Screen rect (px) of an element's border box, or null. */
+    fun screenRectOf(e: Element): FloatArray? {
+        val tr = tree ?: return null
+        val box = tr.boxes[e] ?: return null
+        val (x, y) = tr.layout.docPos(box)
+        val s = scale
+        return floatArrayOf(((x - scrollXc) * s).toFloat(), ((y - scrollYc) * s).toFloat(), (box.w * s).toFloat(), (box.h * s).toFloat())
+    }
+
+    fun ensureVisible(e: Element) {
+        val tr = tree ?: return
+        val box = tr.boxes[e] ?: return
+        val (_, y) = tr.layout.docPos(box)
+        if (y < scrollYc || y + box.h > scrollYc + viewportHc * 0.6) scrollToY(y - viewportHc * 0.3)
+    }
+
+    fun docPosOf(e: Element): Double? { val tr = tree ?: return null; val box = tr.boxes[e] ?: return null; return tr.layout.docPos(box).second }
+}

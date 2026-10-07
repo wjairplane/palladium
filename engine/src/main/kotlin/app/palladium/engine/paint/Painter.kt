@@ -25,6 +25,15 @@ interface PaintHost {
 
 class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, private val host: PaintHost, val opts: PaintOptions) {
     private val decoCache = java.util.IdentityHashMap<TextBox, List<Pair<String, Int>>>()
+    // viewport culling: accumulated translation (document space) and transform nesting depth
+    private var offX = 0.0; private var offY = 0.0; private var noCull = 0
+    var cullMargin = 400.0
+    private fun visibleY(top: Double, bottom: Double): Boolean {
+        if (noCull > 0) return true
+        val vt = opts.scrollY - cullMargin; val vb = opts.scrollY + opts.viewportH + cullMargin
+        return bottom >= vt && top <= vb
+    }
+    private inline fun <T> shifted(dx: Double, dy: Double, f: () -> T): T { offX += dx; offY += dy; try { return f() } finally { offX -= dx; offY -= dy } }
     private var rootBgFromBody = false
 
     fun paint(g: Gfx) {
@@ -125,9 +134,15 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val s = b.style
         if (s.visibility == "collapse") return
         g.save()
+        val fixedDx = if (b.isFixedPos) opts.scrollX else 0.0; val fixedDy = if (b.isFixedPos) opts.scrollY else 0.0
         if (b.isFixedPos) g.translate(opts.scrollX, opts.scrollY)
-        g.translate(b.x + b.relX, b.y + b.relY + stickyOffset(b))
+        val sdy = stickyOffset(b)
+        g.translate(b.x + b.relX, b.y + b.relY + sdy)
+        val dX = fixedDx + b.x + b.relX; val dY = fixedDy + b.y + b.relY + sdy
+        offX += dX; offY += dY
         var layer = false
+        val transformed = b.style.transform.isNotEmpty() || b.style.translate.isNotEmpty()
+        if (transformed) noCull++
         applyTransform(g, b)
         if (s.clipPath != "none") clipPathFor(b)?.let { g.clipPath(it) }
         val cm = filterMatrix(s.filter)
@@ -147,6 +162,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (s.masks.isNotEmpty()) applyMasks(g, b)
         if (layer) g.restore()
         g.restore()
+        if (transformed) noCull--
+        offX -= dX; offY -= dY
     }
 
     private fun applyMasks(g: Gfx, b: Box) {
@@ -192,16 +209,21 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         g.save()
         for (c in l.clips) g.clipRect(c[0], c[1], c[2], c[3])
         g.translate(l.ox, l.oy)
-        if (createsSC(l.box)) paintStackingContext(g, l.box)
-        else {
-            // positioned, z-index auto: paint like a stacking context but its positioned descendants live in the parent context
-            g.save()
-            if (l.box.isFixedPos) g.translate(opts.scrollX, opts.scrollY)
-            g.translate(l.box.x + l.box.relX, l.box.y + l.box.relY)
-            paintDecorations(g, l.box, false)
-            paintContents(g, l.box)
-            paintOutline(g, l.box)
-            g.restore()
+        shifted(l.ox, l.oy) {
+            if (createsSC(l.box)) paintStackingContext(g, l.box)
+            else {
+                // positioned, z-index auto: paint like a stacking context but its positioned descendants live in the parent context
+                g.save()
+                val fx = if (l.box.isFixedPos) opts.scrollX else 0.0; val fy = if (l.box.isFixedPos) opts.scrollY else 0.0
+                if (l.box.isFixedPos) g.translate(opts.scrollX, opts.scrollY)
+                g.translate(l.box.x + l.box.relX, l.box.y + l.box.relY)
+                shifted(fx + l.box.x + l.box.relX, fy + l.box.y + l.box.relY) {
+                    paintDecorations(g, l.box, false)
+                    paintContents(g, l.box)
+                    paintOutline(g, l.box)
+                }
+                g.restore()
+            }
         }
         g.restore()
     }
@@ -211,6 +233,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (b is ReplacedBox) { paintReplaced(g, b); return }
         if (b !is BlockBox) return
         val s = b.style
+        var scrolledBy: Element? = null
         g.save()
         if (s.clipsOverflow) {
             val rr = innerRadii(b)
@@ -219,9 +242,10 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             else if (s.overflowX != "visible") g.clipRect(b.bl, -1e6, b.w - b.bl - b.br, 2e6)
             else g.clipRect(-1e6, b.bt, 2e6, b.h - b.bt - b.bb)
             val el = b.element
-            if (el != null) g.translate(-el.scrollLeft, -el.scrollTop)
+            if (el != null) { g.translate(-el.scrollLeft, -el.scrollTop); offX -= el.scrollLeft; offY -= el.scrollTop; scrolledBy = el }
         }
         g.translate(b.childOffsetX, b.childOffsetY)
+        offX += b.childOffsetX; offY += b.childOffsetY
         b.marker?.let { paintMarker(g, b, it) }
         if (b.inlineContent || b.lines.isNotEmpty()) paintLines(g, b)
         // floats & blocks
@@ -238,6 +262,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         // floats nested in inline content
         if (b.inlineContent) for (c in floatsInInline(b)) if (!isLayer(c)) paintAtomic(g, c)
         g.restore()
+        offX -= b.childOffsetX; offY -= b.childOffsetY
+        scrolledBy?.let { offX += it.scrollLeft; offY += it.scrollTop }
         paintScrollbars(g, b)
     }
 
@@ -249,21 +275,33 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     }
 
     private fun paintBlock(g: Gfx, c: Box) {
+        val top = offY + c.y + c.relY
+        val extent = max(c.h, (c as? BlockBox)?.scrollH ?: 0.0)
+        if (!visibleY(top - 200, top + extent + 200) && !(c is BlockBox && hasOverflowingDescendants(c))) return
         g.save()
         g.translate(c.x + c.relX, c.y + c.relY)
-        paintDecorations(g, c, false)
-        paintContents(g, c)
-        paintOutline(g, c)
+        shifted(c.x + c.relX, c.y + c.relY) {
+            paintDecorations(g, c, false)
+            paintContents(g, c)
+            paintOutline(g, c)
+        }
         g.restore()
     }
 
+    /** Conservative check for content escaping the box vertically (floats/negative margins are rare; check direct children only). */
+    private fun hasOverflowingDescendants(b: BlockBox): Boolean = b.children.any { it.isFloat && (it.y + it.h > b.h || it.y < 0) || it.y < -50 }
+
     /** Floats and inline-blocks: painted atomically (as if a stacking context, positioned descendants excepted). */
     private fun paintAtomic(g: Gfx, c: Box) {
+        val top = offY + c.y + c.relY
+        if (!visibleY(top - 100, top + max(c.h, (c as? BlockBox)?.scrollH ?: 0.0) + 100)) return
         g.save()
         g.translate(c.x + c.relX, c.y + c.relY)
-        paintDecorations(g, c, false)
-        paintContents(g, c)
-        paintOutline(g, c)
+        shifted(c.x + c.relX, c.y + c.relY) {
+            paintDecorations(g, c, false)
+            paintContents(g, c)
+            paintOutline(g, c)
+        }
         g.restore()
     }
 
@@ -271,6 +309,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     private fun paintLines(g: Gfx, b: BlockBox) {
         val clipTop = opts.scrollY - 2000; val clipBottom = opts.scrollY + opts.viewportH + 2000
         for (line in b.lines) {
+            if (!visibleY(offY + line.y - 50, offY + line.y + line.height + 50)) continue
             for (f in line.fragments) {
                 when (f) {
                     is InlineEdgeFragment -> paintInlineEdge(g, f)

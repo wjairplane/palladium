@@ -1,0 +1,509 @@
+package app.palladium.browser
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.*
+import app.palladium.engine.browser.Forms
+import app.palladium.engine.browser.Tab
+import app.palladium.engine.browser.TabListener
+import app.palladium.engine.dom.Element
+import app.palladium.engine.dom.Node
+import app.palladium.engine.dom.Text
+import app.palladium.engine.layout.UrlUtil
+import app.palladium.engine.net.Cookie
+import app.palladium.engine.net.CookieJar
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.paint.Highlight
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MainActivity : Activity(), TabListener {
+    private lateinit var store: Store
+    private val platform by lazy { AndroidPlatform() }
+    private val cookies = CookieJar()
+    private val http by lazy { HttpClient(cookies) }
+    private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false } }
+    private val main = Handler(Looper.getMainLooper())
+
+    private val tabs = ArrayList<Tab>()
+    private var current: Tab? = null
+
+    private lateinit var pageView: PageView
+    private lateinit var urlBar: EditText
+    private lateinit var progress: ProgressBar
+    private lateinit var backBtn: TextView
+    private lateinit var fwdBtn: TextView
+    private lateinit var reloadBtn: TextView
+    private lateinit var tabsBtn: TextView
+    private lateinit var content: FrameLayout
+    private lateinit var findBar: LinearLayout
+    private lateinit var findText: EditText
+    private lateinit var findCount: TextView
+    private var editor: EditText? = null
+    private var editing: Element? = null
+
+    private val dp get() = resources.displayMetrics.density
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = Store(this)
+        restoreCookies()
+        cookies.persist = { list -> main.post { persistCookies(list) } }
+        buildUi()
+        val saved = store.savedTabs()
+        val initial = intentUrl(intent)
+        if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
+        if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intentUrl(intent)?.let { newTab(it) }
+    }
+
+    private fun intentUrl(i: Intent?): String? = when (i?.action) {
+        Intent.ACTION_VIEW -> i.dataString
+        Intent.ACTION_WEB_SEARCH -> i.getStringExtra("query")?.let { q -> store.searchEngine.replace("%s", java.net.URLEncoder.encode(q, "UTF-8")) }
+        Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.let { t -> Regex("https?://\\S+").find(t)?.value ?: t }
+        else -> null
+    }
+
+    override fun onPause() {
+        super.onPause()
+        store.saveTabs(tabs.filter { !it.private }.map { it.url })
+    }
+
+    // ------------------------------------------------------------------ UI
+    private fun btn(label: String, desc: String, onClick: (View) -> Unit): TextView = TextView(this).apply {
+        text = label; contentDescription = desc
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+        gravity = Gravity.CENTER
+        setTextColor(0xFF3C4043.toInt())
+        val p = (8 * dp).toInt(); setPadding(p, 0, p, 0)
+        minWidth = (40 * dp).toInt()
+        setOnClickListener(onClick)
+        background = selectableBg()
+    }
+    private fun selectableBg() = TypedValue().let { tv -> theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true); getDrawable(tv.resourceId) }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFFF1F3F4.toInt()) }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt()) }
+        backBtn = btn("‹", "Back") { current?.back() }
+        fwdBtn = btn("›", "Forward") { current?.forward() }
+        urlBar = EditText(this).apply {
+            setSingleLine(); setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            hint = "Search or type URL"
+            background = GradientDrawable().apply { cornerRadius = 20 * dp; setColor(Color.WHITE) }
+            val p = (12 * dp).toInt(); setPadding(p, (8 * dp).toInt(), p, (8 * dp).toInt())
+            setSelectAllOnFocus(true)
+            setOnEditorActionListener { _, action, ev ->
+                if (action == EditorInfo.IME_ACTION_GO || ev?.keyCode == KeyEvent.KEYCODE_ENTER) { go(text.toString()); true } else false
+            }
+        }
+        reloadBtn = btn("⟳", "Reload") { val t = current ?: return@btn; if (t.loading) t.stop() else t.reload() }
+        tabsBtn = btn("1", "Tabs") { showTabs() }.apply { setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTypeface(typeface, Typeface.BOLD) }
+        val menuBtn = btn("⋮", "Menu") { showMenu(it) }
+        bar.addView(backBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()))
+        bar.addView(fwdBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()))
+        bar.addView(urlBar, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(reloadBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()))
+        bar.addView(tabsBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()))
+        bar.addView(menuBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (40 * dp).toInt()))
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
+        content = FrameLayout(this)
+        pageView = PageView(this, platform.measurer)
+        pageView.onLongPressNode = { n, x, y -> longPress(n) }
+        pageView.onScrollChanged = { updateEditorPosition() }
+        content.addView(pageView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        pageView.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob -> if (r - l != or - ol || b - t != ob - ot) onViewportChanged() }
+        // find bar
+        findBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(Color.WHITE); visibility = View.GONE; elevation = 4 * dp }
+        findText = EditText(this).apply { setSingleLine(); hint = "Find in page"; imeOptions = EditorInfo.IME_ACTION_SEARCH }
+        findCount = TextView(this).apply { setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0) }
+        findBar.addView(findText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        findBar.addView(findCount)
+        findBar.addView(btn("˄", "Previous") { findStep(-1) })
+        findBar.addView(btn("˅", "Next") { findStep(1) })
+        findBar.addView(btn("✕", "Close") { closeFind() })
+        findText.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { find(s.toString()) }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        content.addView(findBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        root.addView(bar)
+        root.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt()))
+        root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+    }
+
+    private fun onViewportChanged() {
+        val w = pageView.deviceCssWidth(); val h = pageView.deviceCssHeight()
+        for (t in tabs) { t.deviceWidth = if (store.desktopMode) 1024.0 else w; t.deviceHeight = h; t.page.deviceWidth = t.deviceWidth; t.page.deviceHeight = h; t.page.dirty = true }
+        pageView.requestLayoutAsync(); pageView.invalidate()
+    }
+
+    private fun go(input: String) {
+        hideKeyboard(urlBar); urlBar.clearFocus()
+        val t = current ?: newTab(null)
+        t.searchTemplate = store.searchEngine
+        t.navigate(input)
+    }
+
+    private fun hideKeyboard(v: View) { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(v.windowToken, 0) }
+
+    // ------------------------------------------------------------------ tabs
+    private fun newTab(url: String?, select: Boolean = true, private: Boolean = false): Tab {
+        val t = Tab(platform, if (private) privateHttp else http, this)
+        t.private = private
+        t.searchTemplate = store.searchEngine
+        t.darkMode = store.darkMode
+        t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
+        t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
+        if (store.desktopMode) http.userAgent = DESKTOP_UA
+        tabs.add(t)
+        if (url == null || url == "about:home") showHome(t) else t.load(t.resolveInput(url))
+        if (select) selectTab(t)
+        updateChrome()
+        return t
+    }
+
+    private fun showHome(t: Tab) {
+        val marks = store.bookmarks().take(12)
+        val items = marks.joinToString("") { "<a class=tile href=\"${t.page.escape(it.url)}\"><b>${t.page.escape(it.title.take(1).uppercase())}</b><span>${t.page.escape(it.title.ifEmpty { it.url }.take(28))}</span></a>" }
+        val html = """<!doctype html><html><head><meta name=viewport content="width=device-width"><title>New tab</title><style>
+body{font-family:sans-serif;margin:0;padding:48px 20px;background:#f8f9fa;color:#202124}
+h1{font-size:28px;font-weight:600;text-align:center;color:#0b57d0;margin:24px 0 8px}
+p.sub{text-align:center;color:#5f6368;margin:0 0 28px}
+form{display:flex;background:#fff;border:1px solid #dadce0;border-radius:24px;padding:4px 6px 4px 16px;box-shadow:0 1px 6px rgba(32,33,36,.15)}
+form input[type=text]{flex:1;border:0;background:transparent;font-size:16px;padding:10px 0}
+form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8px 16px;font-size:14px}
+.tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:32px}
+.tile{display:flex;flex-direction:column;align-items:center;text-decoration:none;color:#3c4043;font-size:12px;text-align:center}
+.tile b{width:44px;height:44px;border-radius:50%;background:#e8f0fe;color:#0b57d0;display:block;line-height:44px;font-size:18px;margin-bottom:6px}
+</style></head><body><h1>Palladium</h1><p class=sub>An independent web engine</p>
+<form action="${t.page.escape(store.searchEngine.substringBefore('?'))}" method=get><input type=text name=q placeholder="Search the web"><button>Search</button></form>
+<div class=tiles>$items</div></body></html>"""
+        t.page.loadHtml(html, "about:home")
+        t.history.add(app.palladium.engine.browser.HistoryEntry("about:home", "New tab")); t.index = t.history.size - 1
+        t.page.dirty = true
+    }
+
+    private fun selectTab(t: Tab) {
+        current = t
+        pageView.tab = t
+        commitEditor()
+        updateChrome()
+        pageView.scrollToY(t.lastScrollY)
+    }
+
+    private fun closeTab(t: Tab) {
+        val i = tabs.indexOf(t)
+        tabs.remove(t); t.close()
+        if (tabs.isEmpty()) newTab(store.homePage)
+        else if (current === t) selectTab(tabs[minOf(i, tabs.size - 1)])
+        updateChrome()
+    }
+
+    private fun showTabs() {
+        val labels = tabs.map { (if (it.private) "🕶 " else "") + it.title.take(60) }.toTypedArray()
+        val list = ListView(this)
+        val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels.toMutableList()) {}
+        list.adapter = adapter
+        val d = AlertDialog.Builder(this).setTitle("Tabs (${tabs.size})").setView(list)
+            .setPositiveButton("New tab") { _, _ -> newTab(store.homePage) }
+            .setNeutralButton("Close current") { _, _ -> current?.let { closeTab(it) } }
+            .setNegativeButton("Private tab") { _, _ -> newTab(store.homePage, private = true) }
+            .create()
+        list.setOnItemClickListener { _, _, pos, _ -> selectTab(tabs[pos]); d.dismiss() }
+        list.setOnItemLongClickListener { _, _, pos, _ -> closeTab(tabs[pos]); d.dismiss(); true }
+        d.show()
+    }
+
+    // ------------------------------------------------------------------ menu
+    private fun showMenu(anchor: View) {
+        val m = PopupMenu(this, anchor)
+        val t = current
+        m.menu.add(0, 1, 0, "New tab"); m.menu.add(0, 2, 0, "New private tab")
+        m.menu.add(0, 3, 0, if (t != null && store.isBookmarked(t.url)) "Remove bookmark" else "Add bookmark")
+        m.menu.add(0, 4, 0, "Bookmarks"); m.menu.add(0, 5, 0, "History")
+        m.menu.add(0, 6, 0, "Find in page"); m.menu.add(0, 7, 0, "Share")
+        m.menu.add(0, 8, 0, "Desktop site").apply { isCheckable = true; isChecked = store.desktopMode }
+        m.menu.add(0, 9, 0, "Dark pages").apply { isCheckable = true; isChecked = store.darkMode }
+        m.menu.add(0, 10, 0, "View source"); m.menu.add(0, 11, 0, "Settings")
+        m.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> newTab(store.homePage)
+                2 -> newTab(store.homePage, private = true)
+                3 -> t?.let { if (store.isBookmarked(it.url)) store.removeBookmark(it.url) else store.addBookmark(it.url, it.title); toast(if (store.isBookmarked(it.url)) "Bookmarked" else "Bookmark removed") }
+                4 -> pickUrl("Bookmarks", store.bookmarks().map { it.title.ifEmpty { it.url } to it.url })
+                5 -> pickUrl("History", store.history().take(200).map { it.title.ifEmpty { it.url } to it.url }, clear = { store.clearHistory() })
+                6 -> openFind()
+                7 -> t?.let { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.url).putExtra(Intent.EXTRA_SUBJECT, it.title), "Share")) }
+                8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient().userAgent; onViewportChanged(); t?.reload() }
+                9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
+                10 -> t?.let { val u = it.url; newTab(null).also { nt -> nt.load("data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(it), "UTF-8").replace("+", "%20")) } }
+                11 -> showSettings()
+            }
+            true
+        }
+        m.show()
+    }
+
+    private fun sourceOf(t: Tab): String {
+        fun ser(n: Node): String = when (n) {
+            is Text -> n.data
+            is Element -> "<${n.localName}" + n.attrs.entries.joinToString("") { " ${it.key}=\"${it.value}\"" } + ">" + n.children.joinToString("") { ser(it) } + "</${n.localName}>"
+            else -> n.children.joinToString("") { ser(it) }
+        }
+        return t.page.doc.documentElement?.let { ser(it) } ?: ""
+    }
+
+    private fun pickUrl(title: String, items: List<Pair<String, String>>, clear: (() -> Unit)? = null) {
+        if (items.isEmpty()) { toast("Nothing here yet"); return }
+        val b = AlertDialog.Builder(this).setTitle(title).setItems(items.map { it.first }.toTypedArray()) { _, i -> current?.load(items[i].second) }
+        if (clear != null) b.setNeutralButton("Clear") { _, _ -> clear() }
+        b.show()
+    }
+
+    private fun showSettings() {
+        val engines = listOf("DuckDuckGo (HTML)" to "https://html.duckduckgo.com/html/?q=%s", "DuckDuckGo Lite" to "https://lite.duckduckgo.com/lite/?q=%s", "Google" to "https://www.google.com/search?q=%s", "Bing" to "https://www.bing.com/search?q=%s", "Wikipedia" to "https://en.m.wikipedia.org/w/index.php?search=%s", "Startpage" to "https://www.startpage.com/do/search?q=%s")
+        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "About")
+        AlertDialog.Builder(this).setTitle("Settings").setItems(opts) { _, i ->
+            when {
+                i < engines.size -> { store.searchEngine = engines[i].second; for (t in tabs) t.searchTemplate = store.searchEngine; toast("Search engine: ${engines[i].first}") }
+                i == engines.size -> current?.let { store.homePage = it.url; toast("Home page set") }
+                i == engines.size + 1 -> { cookies.clear(); toast("Cookies cleared") }
+                i == engines.size + 2 -> { http.clearCache(); toast("Cache cleared") }
+                else -> AlertDialog.Builder(this).setTitle("Palladium").setMessage("A web browser with its own engine written from scratch: HTML parser, CSS cascade, layout (block, inline, float, flex, grid, table), painting and SVG. No Chromium, Gecko or WebKit.").setPositiveButton("OK", null).show()
+            }
+        }.show()
+    }
+
+    // ------------------------------------------------------------------ long press / downloads
+    private fun longPress(n: Node?) {
+        var link: Element? = null; var img: Element? = null
+        var x = n
+        while (x != null) { if (x is Element) { if (link == null && x.isHtml("a") && x.hasAttribute("href")) link = x; if (img == null && x.isHtml("img")) img = x }; x = x.parent }
+        val t = current ?: return
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        link?.let { l ->
+            val u = UrlUtil.resolve(t.page.doc.url, l.getAttribute("href")!!)
+            items.add("Open in new tab" to { newTab(u, select = false); toast("Opened in background") })
+            items.add("Open in private tab" to { newTab(u, private = true) })
+            items.add("Copy link" to { copy(u) })
+            items.add("Share link" to { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, u), "Share")) })
+            items.add("Download link" to { download(u, "", null) })
+        }
+        img?.let { i ->
+            val u = UrlUtil.resolve(t.page.doc.url, i.getAttribute("src") ?: return@let)
+            items.add("Open image" to { newTab(u) })
+            items.add("Download image" to { download(u, "", null) })
+            items.add("Copy image link" to { copy(u) })
+        }
+        // copy text of the paragraph under the finger
+        val textBlock = generateSequence(n) { it.parent }.firstOrNull { it is Element && it.isHtml("p", "li", "td", "h1", "h2", "h3", "h4", "pre", "blockquote", "div", "span", "a") } as? Element
+        if (textBlock != null) items.add("Copy text" to { copy(textBlock.textContent.trim().replace(Regex("\\s+"), " ")) })
+        if (items.isEmpty()) return
+        AlertDialog.Builder(this).setTitle(link?.let { UrlUtil.resolve(t.page.doc.url, it.getAttribute("href")!!) }?.take(120)).setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }.show()
+    }
+
+    private fun copy(s: String) { (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("text", s)); toast("Copied") }
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    private fun download(url: String, mime: String, disposition: String?) {
+        try {
+            val name = disposition?.let { Regex("filename\\*?=(?:UTF-8'')?\"?([^\";]+)").find(it)?.groupValues?.get(1) } ?: url.substringBefore('?').substringAfterLast('/').ifEmpty { "download" }
+            val req = DownloadManager.Request(Uri.parse(url))
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, java.net.URLDecoder.decode(name, "UTF-8"))
+                .addRequestHeader("User-Agent", http.userAgent)
+            cookies.header(url)?.let { req.addRequestHeader("Cookie", it) }
+            if (mime.isNotEmpty()) req.setMimeType(mime)
+            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            toast("Downloading $name")
+        } catch (e: Exception) { toast("Download failed: ${e.message}") }
+    }
+
+    // ------------------------------------------------------------------ find in page
+    private var findMatches: List<Highlight> = emptyList()
+    private var findIndex = 0
+    private fun openFind() { findBar.visibility = View.VISIBLE; findText.requestFocus(); (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findText, 0) }
+    private fun closeFind() { findBar.visibility = View.GONE; hideKeyboard(findText); pageView.highlights = emptyList(); pageView.invalidate() }
+    private fun find(q: String) {
+        val t = current ?: return
+        val out = ArrayList<Highlight>()
+        if (q.length >= 1) {
+            val root = t.page.doc.documentElement
+            fun walk(n: Node) {
+                if (n is Element && n.isHtml("script", "style", "head", "noscript", "template")) return
+                if (n is Text) { var i = n.data.indexOf(q, ignoreCase = true); while (i >= 0 && out.size < 1000) { out.add(Highlight(n, i, i + q.length, 0x88FFEB3B.toInt())); i = n.data.indexOf(q, i + q.length, ignoreCase = true) } }
+                for (c in n.children) walk(c)
+            }
+            root?.let { walk(it) }
+        }
+        findMatches = out; findIndex = 0
+        findStep(0)
+    }
+    private fun findStep(d: Int) {
+        if (findMatches.isEmpty()) { findCount.text = "0/0"; pageView.highlights = emptyList(); pageView.invalidate(); return }
+        findIndex = (findIndex + d + findMatches.size) % findMatches.size
+        val h = findMatches[findIndex]
+        pageView.highlights = findMatches.mapIndexed { i, x -> if (i == findIndex) Highlight(x.node, x.start, x.end, 0xFFFF9632.toInt()) else x }
+        findCount.text = "${findIndex + 1}/${findMatches.size}"
+        (h.node.parent as? Element)?.let { el -> pageView.docPosOf(el)?.let { y -> pageView.scrollToY(y - pageView.viewportHc / 3) } }
+        pageView.invalidate()
+    }
+
+    // ------------------------------------------------------------------ text input overlay
+    private fun startEditing(e: Element) {
+        commitEditor()
+        val t = current ?: return
+        val isArea = e.isHtml("textarea")
+        val type = Forms.inputType(e)
+        val ed = EditText(this)
+        ed.setText(Forms.value(e))
+        ed.setTextSize(TypedValue.COMPLEX_UNIT_PX, (13.333 * pageView.scale).toFloat().coerceAtLeast(12 * dp))
+        ed.setPadding((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
+        ed.background = GradientDrawable().apply { setColor(Color.WHITE); setStroke((2 * dp).toInt(), 0xFF1A73E8.toInt()); cornerRadius = 4 * dp }
+        ed.inputType = when {
+            isArea -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            type == "password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            type == "email" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            type == "number" -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            type == "tel" -> InputType.TYPE_CLASS_PHONE
+            type == "url" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            else -> InputType.TYPE_CLASS_TEXT
+        }
+        if (!isArea) { ed.setSingleLine(); ed.imeOptions = (if (type == "search") EditorInfo.IME_ACTION_SEARCH else EditorInfo.IME_ACTION_GO) or EditorInfo.IME_FLAG_NO_EXTRACT_UI }
+        e.getAttribute("placeholder")?.let { ed.hint = it }
+        ed.setOnEditorActionListener { _, action, ev ->
+            if (!isArea && (action != EditorInfo.IME_ACTION_NONE || ev?.keyCode == KeyEvent.KEYCODE_ENTER)) {
+                t.setValue(e, ed.text.toString()); val el = e; commitEditor(); hideKeyboard(pageView); t.submitFrom(el); true
+            } else false
+        }
+        ed.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { e.formValue = s.toString() }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        editor = ed; editing = e
+        content.addView(ed, FrameLayout.LayoutParams(100, 100))
+        pageView.ensureVisible(e)
+        updateEditorPosition()
+        ed.requestFocus()
+        ed.setSelection(ed.text.length)
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(ed, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun updateEditorPosition() {
+        val ed = editor ?: return; val e = editing ?: return
+        val r = pageView.screenRectOf(e) ?: return
+        val lp = ed.layoutParams as FrameLayout.LayoutParams
+        lp.leftMargin = r[0].toInt(); lp.topMargin = r[1].toInt(); lp.width = maxOf((40 * dp).toInt(), r[2].toInt()); lp.height = maxOf((36 * dp).toInt(), r[3].toInt())
+        ed.layoutParams = lp
+    }
+
+    private fun commitEditor() {
+        val ed = editor ?: return
+        editing?.let { it.formValue = ed.text.toString() }
+        content.removeView(ed)
+        editor = null; editing = null
+        current?.relayout()
+    }
+
+    // ------------------------------------------------------------------ chrome state
+    private fun updateChrome() {
+        val t = current ?: return
+        if (!urlBar.hasFocus()) urlBar.setText(if (t.url == "about:home") "" else t.url)
+        backBtn.alpha = if (t.canGoBack) 1f else 0.35f
+        fwdBtn.alpha = if (t.canGoForward) 1f else 0.35f
+        reloadBtn.text = if (t.loading) "✕" else "⟳"
+        tabsBtn.text = tabs.size.toString()
+        progress.visibility = if (t.loading) View.VISIBLE else View.GONE
+        progress.progress = t.progress
+        urlBar.setTextColor(if (t.private) 0xFF7B1FA2.toInt() else Color.BLACK)
+    }
+
+    override fun onBackPressed() {
+        val t = current
+        when {
+            findBar.visibility == View.VISIBLE -> closeFind()
+            editor != null -> { commitEditor(); hideKeyboard(pageView) }
+            t != null && t.canGoBack -> t.back()
+            t != null && tabs.size > 1 -> closeTab(t)
+            else -> super.onBackPressed()
+        }
+    }
+
+    // ------------------------------------------------------------------ TabListener (called from worker threads)
+    override fun onLoadStarted(tab: Tab, url: String) = ui { if (tab === current) { commitEditor(); closeFindQuiet(); updateChrome(); if (!urlBar.hasFocus()) urlBar.setText(url) } }
+    override fun onLoadFinished(tab: Tab) = ui {
+        if (!tab.private) store.addVisit(tab.url, tab.title)
+        if (tab === current) { updateChrome(); pageView.requestLayoutAsync(); pageView.invalidate(); if (tab.lastScrollY == 0.0) pageView.scrollToY(0.0) }
+    }
+    override fun onLoadFailed(tab: Tab, url: String, error: String) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
+    override fun onInvalidate(tab: Tab) = ui { if (tab === current) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    override fun onOpenInNewTab(tab: Tab, url: String) = ui { newTab(url, private = tab.private) }
+    override fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) = ui { download(url, mime, disposition) }
+    override fun onExternalUrl(tab: Tab, url: String) = ui {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)) } catch (e: Exception) { toast("No app can open this link") }
+    }
+    override fun onFocusInput(tab: Tab, e: Element?) = ui { if (tab === current) { if (e != null) startEditing(e) else { commitEditor(); hideKeyboard(pageView) } } }
+    override fun onSelectRequested(tab: Tab, e: Element) = ui {
+        val opts = Forms.options(e)
+        val cur = Forms.selectedOptions(e).firstOrNull()?.let { opts.indexOf(it) } ?: 0
+        AlertDialog.Builder(this).setSingleChoiceItems(opts.map { it.textContent.trim().replace(Regex("\\s+"), " ") }.toTypedArray(), cur) { d, i -> tab.selectOption(e, i); d.dismiss() }.show()
+    }
+    override fun onScrollTo(tab: Tab, y: Double) = ui { if (tab === current) pageView.scrollToY(y) }
+
+    private fun closeFindQuiet() { if (findBar.visibility == View.VISIBLE) closeFind() }
+    private fun ui(f: () -> Unit) { main.post(f) }
+
+    // ------------------------------------------------------------------ cookies persistence
+    private fun persistCookies(list: List<Cookie>) {
+        val a = JSONArray()
+        for (c in list) if (c.expires != null) a.put(JSONObject().put("n", c.name).put("v", c.value).put("d", c.domain).put("h", c.hostOnly).put("p", c.path).put("e", c.expires).put("s", c.secure).put("o", c.httpOnly).put("ss", c.sameSite))
+        store.saveCookies(a.toString())
+    }
+    private fun restoreCookies() {
+        val s = store.cookies() ?: return
+        try {
+            val a = JSONArray(s)
+            cookies.load((0 until a.length()).map { a.getJSONObject(it) }.map { Cookie(it.getString("n"), it.getString("v"), it.getString("d"), it.getBoolean("h"), it.getString("p"), it.optLong("e"), it.getBoolean("s"), it.getBoolean("o"), it.optString("ss", "lax")) })
+        } catch (e: Exception) {}
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); onViewportChanged() }
+
+    companion object {
+        const val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Safari/537.36"
+    }
+}
