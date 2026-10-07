@@ -1,0 +1,3 @@
+@-moz-document url-prefix("about:") {
+  :root { --in-content-accent-color: #5b7c99; }
+}
