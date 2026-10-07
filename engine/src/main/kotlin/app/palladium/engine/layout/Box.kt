@@ -1,0 +1,133 @@
+package app.palladium.engine.layout
+
+import app.palladium.engine.css.*
+import app.palladium.engine.dom.*
+
+data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false)
+
+interface TextMeasurer {
+    fun width(text: String, font: FontSpec): Double
+    fun ascent(font: FontSpec): Double
+    fun descent(font: FontSpec): Double
+    fun xHeight(font: FontSpec): Double = font.size * 0.5
+}
+
+class ImageInfo(val width: Double, val height: Double, val handle: Any?)
+
+interface Resources {
+    fun image(url: String): ImageInfo?
+}
+
+object NoResources : Resources { override fun image(url: String): ImageInfo? = null }
+
+enum class Kind { BLOCK, FLEX, GRID, TABLE, TABLE_ROW_GROUP, TABLE_ROW, TABLE_CELL, TABLE_CAPTION, TABLE_COLUMN, FLOW_ROOT, RUBY }
+
+abstract class Box(val style: ComputedStyle, val node: Node?) {
+    var parent: Box? = null
+    val children = ArrayList<Box>()
+    /** Border-box position relative to the parent's content-box origin, and border-box size. */
+    var x = 0.0; var y = 0.0; var w = 0.0; var h = 0.0
+    var mt = 0.0; var mr = 0.0; var mb = 0.0; var ml = 0.0
+    var pt = 0.0; var pr = 0.0; var pb = 0.0; var pl = 0.0
+    var bt = 0.0; var br = 0.0; var bb = 0.0; var bl = 0.0
+    /** Relative-positioning offset applied at paint time. */
+    var relX = 0.0; var relY = 0.0
+    var autoML = false; var autoMR = false; var autoMT = false; var autoMB = false
+    /** Static position for out-of-flow boxes, relative to the parent's content box. */
+    var staticX = 0.0; var staticY = 0.0
+    var containingBlock: Box? = null
+    var isFixedPos = false
+    val element: Element? get() = node as? Element
+
+    val contentW get() = (w - pl - pr - bl - br).coerceAtLeast(0.0)
+    val contentH get() = (h - pt - pb - bt - bb).coerceAtLeast(0.0)
+    val contentX get() = bl + pl
+    val contentY get() = bt + pt
+    /** Offset of the origin in which children are positioned (inline boxes are not geometric). */
+    open val childOffsetX: Double get() = contentX
+    open val childOffsetY: Double get() = contentY
+
+    fun add(c: Box) { c.parent = this; children.add(c) }
+    open val isInlineLevel: Boolean get() = false
+    val isBlockLevel get() = !isInlineLevel
+    val isOutOfFlow get() = style.position == "absolute" || style.position == "fixed"
+    val isFloat get() = style.float != "none" && !isOutOfFlow
+}
+
+/** Block container / formatting context box. */
+open class BlockBox(style: ComputedStyle, node: Node?, var kind: Kind = Kind.BLOCK) : Box(style, node) {
+    var inlineLevel = false
+    override val isInlineLevel get() = inlineLevel
+    /** True when children are all inline-level and laid out as lines. */
+    var inlineContent = false
+    var lines: List<LineBox> = emptyList()
+    var marker: MarkerBox? = null
+    /** Out-of-flow descendants whose containing block is this box (laid out after size is known). */
+    val abspos = ArrayList<Box>()
+    var anonymous = false
+    /** Scroll extents for overflow containers (content size). */
+    var scrollW = 0.0; var scrollH = 0.0
+    // table data
+    var tableInfo: TableInfo? = null
+    var colspan = 1; var rowspan = 1
+    var baselineOffset: Double? = null // first baseline relative to border-box top
+    var lastBaselineOffset: Double? = null
+}
+
+class InlineBox(style: ComputedStyle, node: Node?) : Box(style, node) {
+    override val isInlineLevel get() = true
+    override val childOffsetX: Double get() = 0.0
+    override val childOffsetY: Double get() = 0.0
+    /** Set when this box is a continuation fragment (no start edge) / has no end edge. */
+    var openStart = false; var openEnd = false
+}
+
+class TextBox(style: ComputedStyle, node: Node?, var text: String) : Box(style, node) {
+    override val isInlineLevel get() = true
+}
+
+class BreakBox(style: ComputedStyle, node: Node?) : Box(style, node) {
+    override val isInlineLevel get() = true
+}
+
+enum class ReplacedKind { IMAGE, CANVAS, VIDEO, SVG, IFRAME, INPUT, TEXTAREA, SELECT, PROGRESS, METER, OBJECT, AUDIO }
+
+class ReplacedBox(style: ComputedStyle, node: Node?, val kind: ReplacedKind) : Box(style, node) {
+    var inlineLevel = true
+    override val isInlineLevel get() = inlineLevel
+    var intrinsicW: Double? = null; var intrinsicH: Double? = null
+    var image: ImageInfo? = null
+    var alt: String? = null
+    var baselineOffset: Double? = null
+}
+
+class MarkerBox(style: ComputedStyle, val text: String?, val imageUrl: String?, val inside: Boolean, val bullet: String?) : Box(style, null) {
+    override val isInlineLevel get() = true
+    var markerW = 0.0; var markerH = 0.0
+}
+
+/** ::before/::after generated text, built as normal text boxes; this holds nothing extra. */
+
+class TableInfo {
+    var columns = 0
+    var rows = 0
+    var colWidths = DoubleArray(0)
+    var rowHeights = DoubleArray(0)
+    var rowY = DoubleArray(0)
+    var colX = DoubleArray(0)
+    val cells = ArrayList<BlockBox>()
+    var captions = ArrayList<BlockBox>()
+    var collapsed = false
+    var spacingH = 0.0; var spacingV = 0.0
+}
+
+// ---- line layout results
+
+abstract class Fragment { var x = 0.0; var y = 0.0; var w = 0.0; var h = 0.0 }
+class TextFragment(val text: String, val box: TextBox, val style: ComputedStyle, val ascent: Double) : Fragment() { var node: Node? = null }
+class InlineEdgeFragment(val box: InlineBox, val first: Boolean, val last: Boolean) : Fragment() // background / border area of an inline box on one line
+class AtomicFragment(val box: Box) : Fragment()
+class LineBox(val y: Double, val height: Double, val baseline: Double) {
+    val fragments = ArrayList<Fragment>()
+    var x = 0.0; var width = 0.0
+}
