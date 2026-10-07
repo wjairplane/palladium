@@ -105,6 +105,8 @@ interface Gfx {
     fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean = true)
     /** Blurred shadow of a rounded rect (outer). */
     fun drawShadow(p: PathData, color: Int, blur: Double)
+    /** While enabled, drawing multiplies the destination alpha by the source alpha (CSS mask / DST_IN). */
+    fun setMaskMode(on: Boolean) {}
     /** Hit-testing hook: the painter announces the area of [box] being painted. No-op for drawing backends. */
     fun hitArea(x: Double, y: Double, w: Double, h: Double, target: Any?) {}
     /** Image intrinsic size for handles. */

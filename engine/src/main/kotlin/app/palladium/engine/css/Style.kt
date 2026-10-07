@@ -48,6 +48,7 @@ class ComputedStyle {
 
     var color = Color.BLACK; var backgroundColor = Color.TRANSPARENT
     var backgrounds: List<BgLayer> = emptyList()
+    var masks: List<BgLayer> = emptyList()
     var fontFamily: List<String> = listOf("serif"); var fontSize = 16.0; var fontWeight = 400; var fontStyle = "normal"; var fontVariant = "normal"
     var lineHeight: Double? = null     // px; null = normal
     var lineHeightNum: Double? = null  // multiplier if unitless

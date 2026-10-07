@@ -201,7 +201,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
             if (p.kind == Kind.FLEX || p.kind == Kind.GRID) return null
             return null
         }
-        if (h.hasPct) { val pp = p.parent as? BlockBox ?: return vh * h.resolve(1.0) / 100; return explicitHeightOf(pp)?.let { h.resolve(it) } }
+        if (h.hasPct) { val pp = p.parent as? BlockBox ?: return h.resolve(vh); return explicitHeightOf(pp)?.let { h.resolve(it) } }
         return h.resolve(0.0).let { if (p.style.borderBoxSizing) it - p.pt - p.pb - p.bt - p.bb else it }
     }
     private fun percentBaseHeight(box: Box): Double {

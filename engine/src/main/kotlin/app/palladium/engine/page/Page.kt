@@ -229,6 +229,19 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         return t
     }
 
+    /** Fetch images referenced from computed styles (backgrounds, masks, list markers) - blocking with timeout. */
+    fun prefetchCssImages(timeoutMs: Long = 10000) {
+        val t = tree ?: return
+        val urls = LinkedHashSet<String>()
+        for ((_, cs) in t.styles) {
+            for (l in cs.backgrounds + cs.masks) (l.image as? BgImage.Url)?.let { urls.add(UrlUtil.resolve(doc.url, it.url)) }
+            cs.listStyleImage?.let { if (it.startsWith("url(")) urls.add(UrlUtil.resolve(doc.url, StyleBuilder.unurl(it))) }
+        }
+        val futures = urls.filter { images[it] !is ImageInfo && images[it] !== MISSING }.take(200).map { u -> pool.submit { images.remove(u, MISSING_PENDING); loadImage(u) } }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+    }
+
     fun ensureLayout(): RenderTree = if (dirty || tree == null) layout() else tree!!
 
     fun painter(opts: PaintOptions): Painter = Painter(ensureLayout(), platform.measurer, paintHost, opts)

@@ -91,6 +91,9 @@ input:focus, textarea:focus, select:focus, button:focus { outline-offset: 0 }
 ::placeholder { color: darkgray }
 """.trimIndent()
 
+    /** Extra rules applied in quirks mode (documents without a standards doctype). */
+    val quirksSheet: Stylesheet by lazy { CssParser.parse("table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium; font-variant: normal; font-style: normal; text-align: start } body { margin: 8px } img { vertical-align: baseline }") }
+
     val sheet: Stylesheet by lazy {
         // `buttonborder`/`-webkit-focus-ring-color` aren't named colours; patch to concrete values.
         CssParser.parse(CSS.replace("buttonborder", "#767676").replace("-webkit-focus-ring-color", "#4d90fe").replace("font: -webkit-small-control;", ""))

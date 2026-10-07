@@ -37,6 +37,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 
     private fun finish() {
         ensureHtml(); ensureHead(); ensureBody()
+        if (doc.children.none { it is DocumentType }) doc.quirks = true
         // flatten (stack stays; nothing else needed)
     }
 

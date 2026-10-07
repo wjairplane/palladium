@@ -48,6 +48,8 @@ object StyleBuilder {
         cs.visibility = str("visibility", "visible")
         cs.overflowX = str("overflow-x", "visible").let { if (it == "clip") "hidden" else it }
         cs.overflowY = str("overflow-y", "visible").let { if (it == "clip") "hidden" else it }
+        if (cs.overflowX == "visible" && cs.overflowY != "visible") cs.overflowX = "auto"
+        if (cs.overflowY == "visible" && cs.overflowX != "visible") cs.overflowY = "auto"
         cs.boxSizing = str("box-sizing", "content-box")
         cs.width = len("width", Len.Auto); cs.height = len("height", Len.Auto)
         cs.minWidth = len("min-width", Len.Auto); cs.minHeight = len("min-height", Len.Auto)
@@ -76,6 +78,7 @@ object StyleBuilder {
         cs.zIndex = m["z-index"]?.trim()?.toIntOrNull()
         cs.backgroundColor = color("background-color", Color.TRANSPARENT).let { if (it == Color.CURRENT) cs.color else it }
         cs.backgrounds = backgrounds(m, u, cs.color)
+        if (m.containsKey("mask-image")) cs.masks = backgrounds(m, u, cs.color, "mask")
 
         // fonts
         cs.fontFamily = m["font-family"]?.let { families(it) } ?: parent?.fontFamily ?: listOf("serif")
@@ -212,10 +215,10 @@ object StyleBuilder {
         else -> LenParser.parse(t, u) ?: Len.Abs(0.0, 50.0)
     }
 
-    private fun backgrounds(m: Map<String, String>, u: UnitCtx, color: Int): List<BgLayer> {
-        val imgs = TopLevel.splitComma(m["background-image"] ?: "none")
+    private fun backgrounds(m: Map<String, String>, u: UnitCtx, color: Int, prefix: String = "background"): List<BgLayer> {
+        val imgs = TopLevel.splitComma(m["$prefix-image"] ?: "none")
         if (imgs.size == 1 && imgs[0] == "none") return emptyList()
-        fun list(p: String, def: String): List<String> = TopLevel.splitComma(m[p] ?: def).ifEmpty { listOf(def) }
+        fun list(p0: String, def: String): List<String> { val p = if (prefix == "background") p0 else p0.replace("background-", "$prefix-"); return TopLevel.splitComma(m[p] ?: def).ifEmpty { listOf(def) } }
         val pos = list("background-position", "0% 0%"); val size = list("background-size", "auto"); val rep = list("background-repeat", "repeat")
         val att = list("background-attachment", "scroll"); val org = list("background-origin", "padding-box"); val clip = list("background-clip", "border-box")
         val out = ArrayList<BgLayer>()

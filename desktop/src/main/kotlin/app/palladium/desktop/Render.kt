@@ -28,6 +28,8 @@ fun main(args: Array<String>) {
     val t0 = System.currentTimeMillis()
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)
     val t1 = System.currentTimeMillis()
+    page.layout()
+    page.prefetchCssImages()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()
     val scale = page.initialScale

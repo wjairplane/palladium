@@ -20,14 +20,27 @@ object Pipeline {
 
     fun layout(doc: Document, vw: Double, vh: Double, measurer: TextMeasurer, res: Resources = NoResources, env: Env = Env(vw, vh), extraSheets: List<Pair<Stylesheet, String>> = emptyList(), useEmbedded: Boolean = true): RenderTree {
         val se = StyleEngine(env)
+        if (doc.quirks) se.add(UserAgent.quirksSheet, 0)
         if (useEmbedded) embeddedStyles(doc, se)
         for ((s, m) in extraSheets) se.add(s, 1, m)
         val styles = se.computeTree(doc)
+        propagateOverflow(doc, styles)
         val builder = BoxBuilder(doc, styles, se, res)
         val root = builder.build()
         val le = LayoutEngine(measurer, res, vw, vh)
         if (root != null) le.layout(root)
         return RenderTree(doc, styles, root, se, le, builder.boxOf)
+    }
+
+    /** CSS Overflow 3: body's overflow propagates to the viewport when the root's is visible. */
+    fun propagateOverflow(doc: Document, styles: Map<Element, ComputedStyle>) {
+        val root = doc.documentElement ?: return
+        val rs = styles[root] ?: return
+        val body = doc.body?.let { styles[it] }
+        if (rs.overflowX == "visible" && rs.overflowY == "visible") {
+            if (body != null) { body.overflowX = "visible"; body.overflowY = "visible" }
+        }
+        rs.overflowX = "visible"; rs.overflowY = "visible"
     }
 
     fun layoutHtml(html: String, vw: Double = 800.0, vh: Double = 600.0, measurer: TextMeasurer = FixedMeasurer): RenderTree = layout(Html.parse(html), vw, vh, measurer)
