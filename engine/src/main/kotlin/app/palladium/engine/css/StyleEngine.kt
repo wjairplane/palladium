@@ -1,0 +1,281 @@
+package app.palladium.engine.css
+
+import app.palladium.engine.dom.*
+
+object MediaEval {
+    fun matches(query: String, env: Env): Boolean {
+        val q = query.trim().lowercase()
+        if (q.isEmpty() || q == "all") return true
+        return TopLevel.splitComma(q).any { single(it.trim(), env) }
+    }
+
+    private fun single(q0: String, env: Env): Boolean {
+        var q = q0
+        var neg = false
+        if (q.startsWith("not ")) { neg = true; q = q.substring(4).trim() }
+        if (q.startsWith("only ")) q = q.substring(5).trim()
+        var type = true
+        val conds = ArrayList<String>()
+        var rest = q
+        val m = Regex("^([a-z-]+)\\s*").find(rest)
+        if (m != null && m.groupValues[1] !in setOf("and", "or", "not")) {
+            type = when (m.groupValues[1]) { "screen", "all" -> true; "print", "speech", "tty", "tv", "projection", "handheld", "braille", "embossed", "aural" -> false; else -> false }
+            rest = rest.substring(m.range.last + 1).trim()
+            if (rest.startsWith("and ")) rest = rest.substring(4)
+        }
+        var ok = type
+        if (rest.isNotEmpty()) {
+            // split on top-level " and " / " or "
+            val items = splitLogic(rest)
+            ok = ok && evalItems(items, env)
+        }
+        return ok != neg
+    }
+
+    private fun splitLogic(s: String): List<String> {
+        val out = ArrayList<String>(); var depth = 0; var st = 0; var i = 0
+        while (i < s.length) {
+            if (s[i] == '(') depth++ else if (s[i] == ')') depth--
+            else if (depth == 0 && s.startsWith(" and ", i)) { out.add(s.substring(st, i).trim()); out.add("and"); i += 4; st = i + 1 }
+            else if (depth == 0 && s.startsWith(" or ", i)) { out.add(s.substring(st, i).trim()); out.add("or"); i += 3; st = i + 1 }
+            i++
+        }
+        out.add(s.substring(minOf(st, s.length)).trim())
+        return out
+    }
+
+    private fun evalItems(items: List<String>, env: Env): Boolean {
+        var result = cond(items[0], env)
+        var i = 1
+        while (i + 1 < items.size) {
+            val op = items[i]; val v = cond(items[i + 1], env)
+            result = if (op == "and") result && v else result || v
+            i += 2
+        }
+        return result
+    }
+
+    private fun cond(c0: String, env: Env): Boolean {
+        var c = c0.trim()
+        if (c.startsWith("not ")) return !cond(c.substring(4), env)
+        if (!c.startsWith("(")) return false
+        c = c.substring(1, c.lastIndexOf(')')).trim()
+        if (c.startsWith("(") || c.startsWith("not ")) return evalItems(splitLogic(c), env)
+        // range syntax: width >= 600px, 400px <= width <= 800px
+        val range = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$").find(c)
+        if (range != null && (range.groupValues[1].isNotEmpty() || range.groupValues[5].isNotEmpty())) {
+            val feat = range.groupValues[3]
+            val cur = featureValue(feat, env)
+            var ok = true
+            if (range.groupValues[1].isNotEmpty()) ok = ok && cmp(parseNum(range.groupValues[1], env), cur, flip(range.groupValues[2]))
+            if (range.groupValues[5].isNotEmpty()) ok = ok && cmp(cur, parseNum(range.groupValues[5], env), range.groupValues[4])
+            return ok
+        }
+        val name = c.substringBefore(':').trim()
+        val value = if (c.contains(':')) c.substringAfter(':').trim() else null
+        return when (name) {
+            "width" -> value?.let { env.vw == parseNum(it, env) } ?: true
+            "min-width" -> env.vw >= parseNum(value!!, env)
+            "max-width" -> env.vw <= parseNum(value!!, env)
+            "height" -> value?.let { env.vh == parseNum(it, env) } ?: true
+            "min-height" -> env.vh >= parseNum(value!!, env)
+            "max-height" -> env.vh <= parseNum(value!!, env)
+            "min-aspect-ratio" -> env.vw / env.vh >= ratio(value!!)
+            "max-aspect-ratio" -> env.vw / env.vh <= ratio(value!!)
+            "aspect-ratio" -> value?.let { Math.abs(env.vw / env.vh - ratio(it)) < 0.01 } ?: true
+            "orientation" -> if (value == "portrait") env.vh >= env.vw else env.vw > env.vh
+            "prefers-color-scheme" -> value == (if (env.darkMode) "dark" else "light")
+            "prefers-reduced-motion" -> value == "no-preference"
+            "prefers-contrast" -> value == "no-preference"
+            "prefers-reduced-transparency" -> value == "no-preference"
+            "hover", "any-hover" -> value == null || value == "none"
+            "pointer", "any-pointer" -> value == null || value == "coarse"
+            "min-resolution", "-webkit-min-device-pixel-ratio", "min--moz-device-pixel-ratio" -> env.resolution >= resNum(value!!)
+            "max-resolution", "-webkit-max-device-pixel-ratio" -> env.resolution <= resNum(value!!)
+            "resolution" -> value?.let { env.resolution == resNum(it) } ?: true
+            "color" -> true
+            "min-color" -> true
+            "color-gamut" -> value == "srgb"
+            "display-mode" -> value == "browser"
+            "forced-colors", "inverted-colors", "scripting" -> value == "none" || value == "enabled" && name == "scripting"
+            "update" -> value == "fast"
+            "grid" -> value == "0"
+            "monochrome" -> value == "0" || value == null && false
+            else -> false
+        }
+    }
+    private fun flip(op: String) = when (op) { "<" -> ">"; ">" -> "<"; "<=" -> ">="; ">=" -> "<="; else -> op }
+    private fun cmp(a: Double, b: Double, op: String) = when (op) { "<" -> a < b; ">" -> a > b; "<=" -> a <= b; ">=" -> a >= b; else -> a == b }
+    private fun featureValue(f: String, env: Env) = when (f) { "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; else -> env.resolution }
+    private fun ratio(s: String): Double { val p = s.split('/'); return p[0].trim().toDouble() / (p.getOrNull(1)?.trim()?.toDouble() ?: 1.0) }
+    private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleOrNull() ?: 1.0 } }
+    private fun parseNum(s: String, env: Env): Double {
+        val t = s.trim()
+        if (t.contains('/')) return ratio(t)
+        return LenParser.parse(t, UnitCtx(16.0, 16.0, env.vw, env.vh), true)?.resolve(0.0) ?: t.toDoubleOrNull() ?: 0.0
+    }
+}
+
+private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int)
+
+class StyleEngine(var env: Env) {
+    private val byId = HashMap<String, ArrayList<Indexed>>()
+    private val byClass = HashMap<String, ArrayList<Indexed>>()
+    private val byTag = HashMap<String, ArrayList<Indexed>>()
+    private val universal = ArrayList<Indexed>()
+    private var seq = 0
+    val keyframes = HashMap<String, KeyframesRule>()
+    val fontFaces = ArrayList<FontFaceRule>()
+    var ctx: MatchContext = MatchContext.NONE
+    private val imports = ArrayList<ImportRule>()
+
+    init { add(UserAgent.sheet, 0) }
+
+    /** origin: 0 = UA, 1 = author. */
+    fun add(sheet: Stylesheet, origin: Int, media: String = "") {
+        if (media.isNotBlank() && !MediaEval.matches(media, env)) return
+        addRules(sheet.rules, origin)
+    }
+
+    private fun addRules(rules: List<Rule>, origin: Int) {
+        for (r in rules) when (r) {
+            is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++))
+            is MediaRule -> if (MediaEval.matches(r.query, env)) addRules(r.rules, origin)
+            is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin)
+            is LayerRule -> addRules(r.rules, origin)
+            is FontFaceRule -> fontFaces.add(r)
+            is KeyframesRule -> keyframes[r.name] = r
+            is ImportRule -> imports.add(r)
+        }
+    }
+
+    fun pendingImports(): List<ImportRule> = imports.toList().also { imports.clear() }
+
+    private fun supports(c: String): Boolean {
+        val t = c.trim().lowercase()
+        if (t.startsWith("not ")) return !supports(t.substring(4))
+        if (t.startsWith("selector(")) return true
+        val parts = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)").findAll(t).toList()
+        if (parts.isEmpty()) return false
+        val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
+        return if (t.contains(" or ")) ok.any { it } else ok.all { it }
+    }
+
+    private fun index(ix: Indexed) {
+        val last = ix.sel.compounds.last().parts
+        val id = last.filterIsInstance<Simple.Id>().firstOrNull()
+        if (id != null) { byId.getOrPut(id.id) { ArrayList() }.add(ix); return }
+        val cls = last.filterIsInstance<Simple.Class>().firstOrNull()
+        if (cls != null) { byClass.getOrPut(cls.cls) { ArrayList() }.add(ix); return }
+        val tag = last.filterIsInstance<Simple.Type>().firstOrNull()
+        if (tag != null) { byTag.getOrPut(tag.name.lowercase()) { ArrayList() }.add(ix); return }
+        universal.add(ix)
+    }
+
+    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean)
+
+    private fun collect(e: Element, pseudo: String?, inlineStyle: List<Declaration>?): List<Match> {
+        val out = ArrayList<Match>()
+        fun consider(list: List<Indexed>?) {
+            if (list == null) return
+            for (ix in list) {
+                if (ix.sel.pseudoElement != pseudo) continue
+                if (ix.sel.matches(e, ctx)) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
+            }
+        }
+        if (e.id.isNotEmpty()) consider(byId[e.id])
+        for (c in e.classList) consider(byClass[c])
+        consider(byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(byTag[e.localName.lowercase()])
+        consider(universal)
+        if (pseudo == null) {
+            for (d in PresentationalHints.declarations(e)) out.add(Match(d, 1, -1, -1, false))
+            inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
+        }
+        return out
+    }
+
+    /** Compute style for [e]; [parent] is the parent's computed style (or null for root). */
+    fun compute(e: Element, parent: ComputedStyle?, pseudo: String? = null): ComputedStyle? {
+        val inline = e.getAttribute("style")?.let { if (pseudo == null) CssParser.parseDeclarations(it) else null }
+        val matches = collect(e, pseudo, inline)
+        if (pseudo != null && matches.isEmpty()) return null
+        // sort: normal before important; within, origin then specificity then order
+        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
+        val custom = HashMap<String, String>(parent?.customProps ?: emptyMap())
+        for (m in sorted) if (m.decl.prop.startsWith("--")) custom[m.decl.prop] = m.decl.value
+        val longs = LinkedHashMap<String, String>()
+        for (m in sorted) {
+            val p = m.decl.prop
+            if (p.startsWith("--")) continue
+            var v = m.decl.value
+            if (v.contains("var(")) v = substituteVars(v, custom, 0) ?: continue
+            if (pseudo != null || true) Shorthands.expand(p, v, longs)
+        }
+        // keywords
+        val parentRaw = parent?.raw ?: emptyMap()
+        val it = longs.entries.iterator()
+        val resolved = LinkedHashMap<String, String>()
+        for ((k, v0) in longs) {
+            when (v0.trim().lowercase()) {
+                "inherit" -> parentRaw[k]?.let { resolved[k] = it }
+                "initial", "revert", "revert-layer" -> {}
+                "unset" -> if (k in StyleBuilder.INHERITED) {} else {}
+                else -> resolved[k] = v0
+            }
+        }
+        // inherit generic (untyped) inherited properties
+        for (k in INHERIT_RAW) if (k !in resolved) parentRaw[k]?.let { resolved[k] = it }
+        if (pseudo == "before" || pseudo == "after") {
+            val c = resolved["content"] ?: return null
+            if (c == "none" || c == "normal") return null
+            if (!resolved.containsKey("display")) resolved["display"] = "inline"
+        }
+        // currentcolor-aware fixups happen in StyleBuilder
+        return StyleBuilder.build(resolved, parent, env, custom)
+    }
+
+    private fun substituteVars(v: String, custom: Map<String, String>, depth: Int): String? {
+        if (depth > 16) return null
+        var s = v
+        var guard = 0
+        while (true) {
+            val i = s.indexOf("var(")
+            if (i < 0) return s
+            if (guard++ > 64) return null
+            var d = 0; var j = i + 3
+            while (j < s.length) { if (s[j] == '(') d++ else if (s[j] == ')') { d--; if (d == 0) break }; j++ }
+            if (j >= s.length) return null
+            val inner = s.substring(i + 4, j)
+            val comma = topComma(inner)
+            val name = (if (comma >= 0) inner.substring(0, comma) else inner).trim()
+            val fallback = if (comma >= 0) inner.substring(comma + 1).trim() else null
+            var rep = custom[name]
+            if (rep != null && rep.contains("var(")) rep = substituteVars(rep, custom, depth + 1)
+            if (rep == null) { rep = fallback?.let { if (it.contains("var(")) substituteVars(it, custom, depth + 1) else it } ?: return null }
+            s = s.substring(0, i) + rep.trim() + s.substring(j + 1)
+        }
+    }
+    private fun topComma(s: String): Int { var d = 0; for ((i, c) in s.withIndex()) { if (c == '(') d++ else if (c == ')') d-- else if (c == ',' && d == 0) return i }; return -1 }
+
+    /** Compute styles for an entire document tree. */
+    fun computeTree(doc: Document): MutableMap<Element, ComputedStyle> {
+        val map = java.util.IdentityHashMap<Element, ComputedStyle>()
+        fun walk(e: Element, parent: ComputedStyle?) {
+            val cs = compute(e, parent) ?: return
+            map[e] = cs
+            if (cs.display == "none" || cs.display == "contents" && false) { return }
+            for (c in e.children) if (c is Element) walk(c, cs)
+        }
+        doc.documentElement?.let { walk(it, null) }
+        return map
+    }
+
+    companion object {
+        private val INHERIT_RAW = listOf("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "clip-rule", "text-anchor", "dominant-baseline", "paint-order", "shape-rendering", "font-kerning", "text-rendering")
+        val KNOWN_PROPS = setOf("display", "position", "float", "clear", "visibility", "overflow", "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding", "border", "border-radius", "top", "right", "bottom", "left", "z-index",
+            "color", "background", "background-color", "background-image", "font", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration", "text-transform", "white-space", "opacity", "box-shadow", "transform",
+            "transition", "animation", "flex", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "align-content", "gap", "grid", "grid-template-columns", "grid-template-rows", "grid-template-areas", "grid-area", "grid-column", "grid-row", "order",
+            "aspect-ratio", "object-fit", "box-sizing", "content", "cursor", "pointer-events", "user-select", "letter-spacing", "word-spacing", "text-overflow", "overflow-wrap", "word-break", "vertical-align", "list-style", "outline", "filter", "backdrop-filter", "clip-path", "mix-blend-mode",
+            "inset", "column-count", "columns", "table-layout", "border-collapse", "border-spacing", "resize", "appearance", "scroll-behavior", "accent-color", "caret-color", "color-scheme", "will-change", "contain", "isolation", "translate", "rotate", "scale", "place-items", "place-content", "place-self", "row-gap", "column-gap", "text-wrap", "text-indent", "tab-size", "quotes", "counter-reset", "counter-increment", "-webkit-line-clamp", "line-clamp", "-webkit-appearance", "-webkit-text-fill-color", "-webkit-box-orient", "writing-mode")
+    }
+}
