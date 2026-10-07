@@ -248,6 +248,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun paint(g: Gfx, opts: PaintOptions) { painter(opts).paint(g) }
 
+    /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
+    fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, platform.measurer, paintHost, opts).paint(g) }
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y)
+
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()
         return HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts) }, x, y)
