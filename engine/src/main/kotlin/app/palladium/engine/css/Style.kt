@@ -31,6 +31,7 @@ class FontFamilies(val names: List<String>)
 class Edge(val top: Len, val right: Len, val bottom: Len, val left: Len)
 
 class ComputedStyle {
+    companion object {}
     var display = "inline"; var position = "static"; var float = "none"; var clear = "none"; var visibility = "visible"
     var overflowX = "visible"; var overflowY = "visible"; var boxSizing = "content-box"
     var width: Len = Len.Auto; var height: Len = Len.Auto
@@ -164,4 +165,19 @@ object Easing {
             }
         }
     }
+}
+
+/** Create an anonymous style that inherits inheritable properties from [p]. */
+fun ComputedStyle.Companion.inheriting(p: ComputedStyle, display: String): ComputedStyle {
+    val s = ComputedStyle()
+    s.display = display
+    s.color = p.color; s.fontFamily = p.fontFamily; s.fontSize = p.fontSize; s.fontWeight = p.fontWeight; s.fontStyle = p.fontStyle; s.fontVariant = p.fontVariant
+    s.lineHeight = p.lineHeight; s.lineHeightNum = p.lineHeightNum; s.letterSpacing = p.letterSpacing; s.wordSpacing = p.wordSpacing
+    s.textAlign = p.textAlign; s.textIndent = p.textIndent; s.textTransform = p.textTransform; s.whiteSpace = p.whiteSpace; s.visibility = p.visibility
+    s.cursor = p.cursor; s.direction = p.direction; s.listStyleType = p.listStyleType; s.listStylePosition = p.listStylePosition; s.listStyleImage = p.listStyleImage
+    s.borderCollapse = p.borderCollapse; s.borderSpacingH = p.borderSpacingH; s.borderSpacingV = p.borderSpacingV; s.captionSide = p.captionSide; s.emptyCells = p.emptyCells
+    s.tabSize = p.tabSize; s.textShadow = p.textShadow; s.overflowWrap = p.overflowWrap; s.wordBreak = p.wordBreak; s.hyphens = p.hyphens; s.pointerEvents = p.pointerEvents
+    s.userSelect = p.userSelect; s.customProps = p.customProps; s.quotes = p.quotes; s.writingMode = p.writingMode; s.textWrap = p.textWrap; s.webkitTextFillColor = p.webkitTextFillColor
+    s.accentColor = p.accentColor; s.caretColor = p.caretColor; s.colorScheme = p.colorScheme
+    return s
 }
