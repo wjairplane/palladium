@@ -37,4 +37,4 @@ CI builds the APK on every push and uploads it as an artifact.
 
 ## Status
 
-JavaScript is not supported yet; an engine is being written. Until then, pages that build their content with scripts will show only their server-rendered HTML.
+JavaScript is experimental and off by default. Turn it on from the menu (JavaScript). The engine is written from scratch (bytecode VM, Promises, Proxy, typed arrays, Intl) with DOM, events, timers, fetch/XMLHttpRequest and cookies. Known gaps: timers run on a short virtual clock, scripts get no layout geometry, `matchMedia` is always false, and a runaway script can't be interrupted.

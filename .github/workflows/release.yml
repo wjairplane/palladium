@@ -35,7 +35,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" "${{ steps.apk.outputs.file }}" \
             --title "Palladium $GITHUB_REF_NAME (debug)" \
-            --notes "Debug build from $GITHUB_SHA. Debug-signed; no JavaScript yet." --prerelease
+            --notes "Debug build from $GITHUB_SHA. Debug-signed. JavaScript is experimental and off by default (menu > JavaScript)." --prerelease
       - name: Update rolling latest release
         if: github.ref_type != 'tag'
         env:
@@ -45,4 +45,4 @@ jobs:
           gh release create latest "${{ steps.apk.outputs.file }}" \
             --target "$GITHUB_SHA" --prerelease \
             --title "Latest debug build (${{ steps.apk.outputs.short }})" \
-            --notes "Rolling debug build from $GITHUB_SHA. Debug-signed; no JavaScript yet."
+            --notes "Rolling debug build from $GITHUB_SHA. Debug-signed. JavaScript is experimental and off by default (menu > JavaScript)."
