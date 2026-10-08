@@ -509,7 +509,7 @@ class VM(val realm: Realm) {
                     // first entry: value is the iterable
                     val iterable = f.stack[--f.sp]
                     f.pc = pc
-                    f.delegate = if (isAsyncGeneratorFrame(f)) getAsyncIterator(iterable) else getIterator(iterable)
+                    f.delegate = if (isAsyncGeneratorFrame(f)) getAsyncIterator(iterable) else getIteratorObject(iterable)
                     val r = delegateStep(f, Undefined, 0)
                     if (r is Suspended) return r
                     f.push(r)
@@ -798,6 +798,13 @@ class VM(val realm: Realm) {
         if (o is JSArray && realm.arrayIterIntact() && o.proto === realm.arrayProto && o.getOwnProperty(realm.symIterator) == null) {
             val r = IterRecord(o, null); r.array = o; return r
         }
+        val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
+        val it = callValue(m, o, emptyArray())
+        if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
+        return IterRecord(it, it.get("next", it))
+    }
+    /** Like [getIterator] but never uses the array fast path (the record always has a real iterator object). */
+    fun getIteratorObject(o: Any?): IterRecord {
         val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
         val it = callValue(m, o, emptyArray())
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
