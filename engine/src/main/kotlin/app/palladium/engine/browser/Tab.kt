@@ -35,6 +35,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     var searchTemplate = "https://html.duckduckgo.com/html/?q=%s"
     var deviceWidth = 400.0; var deviceHeight = 800.0
     var darkMode = false
+    var javascriptEnabled = false
     @Volatile private var generation = 0
     private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true } }
     private var current: Future<*>? = null
@@ -78,7 +79,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         current = loader.submit {
             try {
                 val p = newPage()
-                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode
+                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 val resp: Response
                 if (scheme == "file") {
                     val f = java.io.File(java.net.URI(url))

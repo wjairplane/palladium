@@ -13,8 +13,8 @@ class Store(ctx: Context) {
 
     var homePage: String get() = prefs.getString("home", "about:home")!!; set(v) = prefs.edit().putString("home", v).apply()
     var searchEngine: String get() = prefs.getString("search", "https://html.duckduckgo.com/html/?q=%s")!!; set(v) = prefs.edit().putString("search", v).apply()
+    var javascript: Boolean get() = prefs.getBoolean("js", false); set(v) = prefs.edit().putBoolean("js", v).apply()
     var darkMode: Boolean get() = prefs.getBoolean("dark", false); set(v) = prefs.edit().putBoolean("dark", v).apply()
-    var javascript: Boolean get() = prefs.getBoolean("js", true); set(v) = prefs.edit().putBoolean("js", v).apply()
     var desktopMode: Boolean get() = prefs.getBoolean("desktop", false); set(v) = prefs.edit().putBoolean("desktop", v).apply()
 
     fun bookmarks(): List<Bookmark> = arr("bookmarks").map { Bookmark(it.getString("u"), it.optString("t")) }
