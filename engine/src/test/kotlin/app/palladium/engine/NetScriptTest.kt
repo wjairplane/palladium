@@ -1,0 +1,84 @@
+package app.palladium.engine
+
+import app.palladium.engine.layout.*
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.page.*
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import kotlin.test.*
+
+class NetScriptTest {
+    private val logs = ArrayList<String>()
+    private val platform = object : Platform {
+        override val measurer = object : TextMeasurer {
+            override fun width(text: String, font: FontSpec): Double = text.length * 8.0
+            override fun ascent(font: FontSpec) = 12.0
+            override fun descent(font: FontSpec) = 4.0
+        }
+        override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = null
+        override fun log(msg: String) { logs.add(msg) }
+    }
+    private val servers = ArrayList<HttpServer>()
+    @AfterTest fun stop() = servers.forEach { it.stop(0) }
+
+    private fun server(handler: (HttpExchange) -> Unit): String {
+        val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        s.createContext("/") { ex -> try { handler(ex) } finally { ex.close() } }
+        s.start(); servers.add(s)
+        return "http://127.0.0.1:${s.address.port}"
+    }
+    private fun HttpExchange.reply(body: String, status: Int = 200, type: String = "text/plain", vararg headers: Pair<String, String>) {
+        val b = body.toByteArray(); responseHeaders.add("Content-Type", type)
+        for ((k, v) in headers) responseHeaders.add(k, v)
+        sendResponseHeaders(status, if (b.isEmpty()) -1 else b.size.toLong()); if (b.isNotEmpty()) responseBody.write(b)
+    }
+
+    private fun title(base: String, script: String, referrer: String? = null): String {
+        val p = Page(platform, HttpClient().also { it.cacheEnabled = false }).also { it.javascriptEnabled = true; it.referrer = referrer ?: "" }
+        p.loadHtml("<head></head><body><script>$script</script></body>", "$base/index.html")
+        return p.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: "NO TITLE; logs=$logs"
+    }
+
+    @Test fun fetchTextJsonPostAndStatus() {
+        val base = server { ex ->
+            when (ex.requestURI.path) {
+                "/j" -> ex.reply("""{"a":[1,2]}""", type = "application/json", headers = arrayOf("X-Test" to "yes"))
+                "/echo" -> ex.reply(ex.requestMethod + ":" + ex.requestHeaders.getFirst("Content-Type") + ":" + String(ex.requestBody.readBytes()))
+                else -> ex.reply("nope", 404)
+            }
+        }
+        assertEquals("200|true|yes|2|POST:text/plain;charset=UTF-8:hi|404|false",
+            title(base, "fetch('/j').then(r=>Promise.all([r.status,r.ok,r.headers.get('x-test'),r.json().then(j=>j.a.length)]))" +
+                ".then(a=>fetch('/echo',{method:'POST',body:'hi'}).then(r=>r.text()).then(t=>a.concat(t)))" +
+                ".then(a=>fetch('/missing').then(r=>a.concat(r.status,r.ok))).then(a=>document.title=a.join('|'))"))
+    }
+
+    @Test fun xhrAndCookies() {
+        val base = server { ex ->
+            when (ex.requestURI.path) {
+                "/set" -> ex.reply("ok", headers = arrayOf("Set-Cookie" to "a=1; Path=/", "Set-Cookie" to "h=2; HttpOnly"))
+                "/see" -> ex.reply("cookie=" + (ex.requestHeaders.getFirst("Cookie") ?: ""))
+                else -> ex.reply("x", 404)
+            }
+        }
+        assertEquals("a=1|cookie=a=1; h=2; b=2|4|text",
+            title(base, "var x=new XMLHttpRequest(); x.open('GET','/set'); x.onload=function(){ var c=document.cookie; document.cookie='b=2';" +
+                "var y=new XMLHttpRequest(); y.open('GET','/see',false); y.send(); document.title=[c,y.responseText,y.readyState,'text'].join('|'); }; x.send();"))
+    }
+
+    @Test fun corsIsEnforced() {
+        val other = server { ex -> if (ex.requestURI.path == "/open") ex.reply("shared", headers = arrayOf("Access-Control-Allow-Origin" to "*")) else ex.reply("secret") }
+        val base = server { ex -> ex.reply("page") }
+        assertEquals("shared|blocked",
+            title(base, "fetch('$other/open').then(r=>r.text()).then(t=>fetch('$other/closed').then(()=>t+'|leaked',()=>t+'|blocked')).then(s=>document.title=s)"))
+    }
+
+    @Test fun documentExtrasAndEncoding() {
+        val base = server { ex -> ex.reply("x") }
+        assertEquals("http://ref.test/|3|hi|AbortError|2",
+            title(base, "document.write('<p id=w>w</p>'); var fr=document.createDocumentFragment(); fr.appendChild(document.createElement('i')); fr.appendChild(document.createElement('b')); document.body.appendChild(fr);" +
+                "var c=new AbortController(); c.abort(); var n=document.getElementsByTagName('p').length + document.getElementsByTagName('i').length + document.getElementsByTagName('b').length;" +
+                "document.title=[document.referrer, n, new TextDecoder().decode(new TextEncoder().encode('hi')), c.signal.reason.name, document.scripts.length+1].join('|')", referrer = "http://ref.test/"))
+    }
+}

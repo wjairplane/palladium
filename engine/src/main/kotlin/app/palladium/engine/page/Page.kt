@@ -20,6 +20,8 @@ interface Platform {
 
 class Page(val platform: Platform, val http: HttpClient) : Resources {
     var url: String = "about:blank"
+    /** URL of the page that linked here (for `document.referrer`). */
+    var referrer: String = ""
     var doc: Document = Html.parse("", "about:blank")
     var title: String = ""
     val sheets = ArrayList<Pair<Stylesheet, String>>()      // author sheets in document order (sheet, media)
@@ -44,6 +46,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun load(target: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, referrer: String? = null): Response {
         val headers = HashMap<String, String>()
         if (contentType != null) headers["Content-Type"] = contentType
+        this.referrer = referrer ?: ""
         val resp = http.fetch(Request(target, method, headers, body, referrer))
         loadResponse(resp)
         return resp
@@ -62,7 +65,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun loadHtml(html: String, baseUrl: String) {
         url = baseUrl
-        doc = Html.parse(html, baseUrl)
+        doc = Html.parse(html, baseUrl, scripting = javascriptEnabled)
         afterParse()
     }
 
@@ -84,6 +87,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. */
     fun collectStylesheets() {
         sheets.clear()
+        if (javascriptEnabled) sheets.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
         val root = doc.documentElement ?: return
         val entries = ArrayList<Future<Pair<Stylesheet, String>?>>()
         for (e in sequenceOf(root) + root.descendants()) {
