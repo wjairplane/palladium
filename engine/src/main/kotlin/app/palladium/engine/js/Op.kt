@@ -1,0 +1,54 @@
+package app.palladium.engine.js
+
+object Op {
+    const val NOP = 0
+    const val PUSH_UNDEF = 1; const val PUSH_NULL = 2; const val PUSH_TRUE = 3; const val PUSH_FALSE = 4; const val PUSH_CONST = 5; const val PUSH_TDZ = 6; const val PUSH_INT = 7
+    const val POP = 8; const val DUP = 9; const val DUP2 = 10; const val SWAP = 11; const val ROT3 = 12; const val ROT4 = 13; const val OVER = 14
+    const val LOAD_REG = 15; const val STORE_REG = 16; const val LOAD_REG_TDZ = 17; const val CHECK_REG_TDZ = 18
+    const val LOAD_SCOPE = 19; const val STORE_SCOPE = 20; const val LOAD_SCOPE_TDZ = 21; const val CHECK_SCOPE_TDZ = 22
+    const val LOAD_GLOBAL = 23; const val LOAD_GLOBAL_TYPEOF = 24; const val STORE_GLOBAL = 25; const val DECLARE_GLOBAL_VAR = 26; const val DECLARE_GLOBAL_FUNC = 27; const val DECLARE_GLOBAL_LEX = 28; const val INIT_GLOBAL_LEX = 29
+    const val LOAD_NAME = 30; const val LOAD_NAME_TYPEOF = 31; const val STORE_NAME = 32; const val DELETE_NAME = 33; const val LOAD_NAME_CALLEE = 34; const val DECLARE_NAME_VAR = 35; const val INIT_NAME = 36
+    const val PUSH_SCOPE = 37; const val POP_SCOPE = 38; const val COPY_SCOPE = 39; const val PUSH_WITH = 40
+    const val GET_PROP = 41; const val SET_PROP = 42; const val GET_ELEM = 43; const val SET_ELEM = 44; const val DELETE_PROP = 45; const val DELETE_ELEM = 46
+    const val GET_SUPER = 47; const val SET_SUPER = 48; const val GET_SUPER_ELEM = 49; const val SET_SUPER_ELEM = 50
+    const val GET_PRIVATE = 51; const val SET_PRIVATE = 52; const val HAS_PRIVATE = 53; const val NEW_PRIVATE_NAME = 54
+    const val CALL = 55; const val CALL_ARRAY = 56; const val NEW = 57; const val NEW_ARRAY = 58; const val SUPER_CALL = 59; const val SUPER_CALL_ARRAY = 60; const val CALL_EVAL = 61
+    const val RETURN = 62; const val THROW = 63; const val THROW_REF = 64; const val THROW_TYPE = 65; const val RETURN_VIA_FINALLY = 66
+    const val JUMP = 67; const val JUMP_FALSE = 68; const val JUMP_TRUE = 69; const val JUMP_FALSE_KEEP = 70; const val JUMP_TRUE_KEEP = 71; const val JUMP_NOT_NULLISH_KEEP = 72; const val JUMP_NULLISH_UNDEF = 73; const val JUMP_NOT_UNDEF = 74; const val JUMP_NULLISH = 75
+    const val ADD = 76; const val SUB = 77; const val MUL = 78; const val DIV = 79; const val MOD = 80; const val EXP = 81
+    const val BAND = 82; const val BOR = 83; const val BXOR = 84; const val SHL = 85; const val SHR = 86; const val USHR = 87
+    const val EQ = 88; const val NE = 89; const val SEQ = 90; const val SNE = 91; const val LT = 92; const val GT = 93; const val LE = 94; const val GE = 95; const val IN = 96; const val INSTANCEOF = 97
+    const val NEG = 98; const val POS = 99; const val NOT = 100; const val BNOT = 101; const val TYPEOF = 102; const val INC = 103; const val DEC = 104; const val TO_NUMERIC = 105
+    const val OBJECT = 106; const val ARRAY = 107; const val ARRAY_PUSH = 108; const val ARRAY_HOLE = 109; const val ARRAY_SPREAD = 110
+    const val DEFINE_PROP = 111; const val DEFINE_ELEM = 112; const val DEFINE_GETTER = 113; const val DEFINE_SETTER = 114; const val OBJECT_SPREAD = 115; const val SET_PROTO_LIT = 116; const val DEFINE_METHOD = 117
+    const val CLOSURE = 118; const val CLASS_INIT = 119; const val ADD_FIELD = 120; const val DEFINE_CLASS_METHOD = 121; const val DEFINE_CLASS_GETTER = 122; const val DEFINE_CLASS_SETTER = 123
+    const val TEMPLATE = 124; const val REGEXP = 125
+    const val GET_ITER = 126; const val GET_ASYNC_ITER = 127; const val ITER_STEP = 128; const val ITER_CLOSE = 129; const val FOR_IN_INIT = 130; const val FOR_IN_NEXT = 131
+    const val TRY_PUSH = 132; const val TRY_POP = 133; const val END_FINALLY = 134; const val JUMP_VIA_FINALLY = 135; const val FINALLY_NORMAL = 136; const val ITER_PUSH = 137
+    const val YIELD = 138; const val YIELD_DELEGATE = 139; const val AWAIT = 140; const val GEN_START = 141
+    const val CREATE_ARGUMENTS = 142; const val LOAD_ARG = 143; const val LOAD_REST = 144
+    const val LOAD_THIS_RAW = 145; const val LOAD_NEW_TARGET_RAW = 146; const val LOAD_FUNC = 147; const val LOAD_HOME_RAW = 148
+    const val INIT_FIELDS = 149; const val TO_PROPKEY = 150; const val TO_STRING = 151; const val REQUIRE_OBJECT_COERCIBLE = 152
+    const val COPY_DATA_PROPS = 153; const val IMPORT_DYNAMIC = 154; const val IMPORT_META = 155; const val DEBUGGER = 156
+    const val SET_FUNC_NAME = 157; const val ITER_VALUE = 158; const val ARRAY_FROM_ITER = 159; const val DEFINE_PRIVATE = 160; const val DEFINE_PRIVATE_METHOD = 161
+    const val DEFINE_PRIVATE_GETTER = 162; const val DEFINE_PRIVATE_SETTER = 163; const val ADD_PRIVATE_METHOD = 164; const val CALL_STATIC_INIT = 165; const val BIND_THIS = 166
+    const val LOAD_IMPORT = 167; const val TO_OBJECT = 168; const val DUP_UNDER = 169; const val SET_HOME = 170; const val ASYNC_ITER_STEP = 171; const val CHECK_THIS_INIT = 172
+    const val ARRAY_SET_LENGTH = 173; const val SET_CLASS_BINDING = 174; const val GET_ITER_SYNC_FOR_ASYNC = 175; const val AWAIT_RESULT = 176; const val THROW_CONST = 177; const val JUMP_NULLISH_CALLEE = 178; const val LOAD_GLOBAL_THIS = 179
+}
+
+class FunctionCode(
+    val name: String, val length: Int, val code: IntArray, val consts: Array<Any?>, val nRegs: Int,
+    val strict: Boolean, val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean,
+    val kind: String, val lines: IntArray, val source: String,
+) {
+    var isClassConstructor = false
+    var derived = false
+    var hasSimpleParams = true
+    var usesThis = false
+    var fileName = "script"
+    override fun toString() = "FunctionCode($name)"
+    fun lineAt(pc: Int): Int { var line = 0; var i = 0; while (i + 1 < lines.size && lines[i] <= pc) { line = lines[i + 1]; i += 2 }; return line }
+}
+
+class TemplateSite(val cooked: List<String?>, val raw: List<String>) { var cached: JSObject? = null }
+class RegexSite(val pattern: String, val flags: String)

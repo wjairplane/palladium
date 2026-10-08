@@ -1,0 +1,1111 @@
+package app.palladium.engine.js
+
+import java.math.BigInteger
+import kotlin.math.*
+
+class FieldDef(val key: Any, val init: Any?, val isPrivate: Boolean)
+class PrivMethod(val key: PrivateKey, val fn: Any?, val kind: Int)  // 0 method 1 getter 2 setter
+
+class Closure(proto: JSObject?, @JvmField val code: FunctionCode, @JvmField val scope: Scope?, realm: Realm) : JSFunctionBase(proto) {
+    @JvmField var homeObject: JSObject? = null
+    var fields: ArrayList<FieldDef>? = null
+    var privateMethods: ArrayList<PrivMethod>? = null
+    init { this.realm = realm }
+    override val isConstructor: Boolean get() = !code.isArrow && !code.isAsync && !code.isGenerator && (code.kind == "normal" || code.isClassConstructor)
+    override fun call(thisArg: Any?, args: Array<Any?>): Any? = realm!!.vm.callFunction(this, thisArg, args)
+    override fun construct(args: Array<Any?>, newTarget: JSObject): Any? = realm!!.vm.constructFunction(this, args, newTarget)
+    override fun debugName() = (getOwnData("name") as? String)?.ifEmpty { code.name.ifEmpty { "anonymous" } } ?: code.name
+}
+
+class Handler(@JvmField val type: Int, @JvmField val catchPc: Int, @JvmField val finallyPc: Int, @JvmField val sp: Int, @JvmField val scope: Scope?, @JvmField val scopeDepth: Int)
+
+class Completion(val type: Int, val value: Any?, val target: Int = 0, val hDepth: Int = 0, val sDepth: Int = 0, val stDepth: Int = 0) {
+    companion object { const val NORMAL = 0; const val THROW = 1; const val RETURN = 2; const val JUMP = 3; val NONE = Completion(NORMAL, null) }
+}
+
+class Frame(@JvmField val fn: Closure?, @JvmField val code: FunctionCode) {
+    @JvmField var pc = 0
+    @JvmField var stack: Array<Any?> = arrayOfNulls(16)
+    @JvmField var sp = 0
+    @JvmField val regs: Array<Any?> = arrayOfNulls<Any?>(code.nRegs).also { java.util.Arrays.fill(it, Undefined) }
+    @JvmField var scope: Scope? = fn?.scope
+    @JvmField var scopeDepth = 0
+    @JvmField var thisVal: Any? = Undefined
+    @JvmField var newTarget: Any? = Undefined
+    @JvmField var args: Array<Any?> = emptyArray()
+    @JvmField var handlers: ArrayList<Handler>? = null
+    @JvmField var pending: ArrayList<Completion>? = null
+    @JvmField var caller: Frame? = null
+    @JvmField var isConstruct = false
+    @JvmField var homeOverride: JSObject? = null
+    @JvmField var delegate: IterRecord? = null
+    var generator: Any? = null
+    fun push(v: Any?) { if (sp == stack.size) stack = stack.copyOf(sp * 2); stack[sp++] = v }
+    fun pop(): Any? = stack[--sp]
+    fun peek(): Any? = stack[sp - 1]
+}
+
+class Suspended(val value: Any?, val isAwait: Boolean)
+
+class IterRecord(@JvmField val iterator: Any?, @JvmField val next: Any?) {
+    @JvmField var done = false
+    // fast path for built-in array iteration
+    @JvmField var array: JSArray? = null
+    @JvmField var index = 0
+    @JvmField var async = false
+}
+
+class ForInIter(val obj: JSObject?, val keys: List<String>) { var i = 0 }
+
+class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
+    var state = 0 // 0 suspendedStart 1 suspendedYield 2 executing 3 completed
+    override val className get() = "Generator"
+}
+
+class VM(val realm: Realm) {
+    private var depth = 0
+    private val scopeTemplates = java.util.IdentityHashMap<ScopeInfo, Array<Any?>>()
+    var stepBudget: Long = Long.MAX_VALUE
+    var interruptCheck: (() -> Boolean)? = null
+
+    // ================================================================== entry points
+    fun runProgram(code: FunctionCode, thisVal: Any?, scope: Scope? = null): Any? {
+        val f = Frame(null, code)
+        f.thisVal = thisVal
+        f.scope = scope
+        return execute(f)
+    }
+
+    /** Run frame to completion (non-suspending code). */
+    private fun execute(f: Frame): Any? {
+        val r = run(f)
+        if (r is Suspended) throw realm.syntaxError("Unexpected suspension")
+        return r
+    }
+
+    fun callFunction(fn: Closure, thisArg: Any?, args: Array<Any?>): Any? {
+        val code = fn.code
+        if (code.isClassConstructor) throw realm.typeError("Class constructor ${fn.debugName()} cannot be invoked without 'new'")
+        val f = newFrame(fn, thisArg, args, Undefined)
+        if (code.isGenerator) return startGenerator(fn, f)
+        if (code.isAsync) return startAsync(f)
+        return execute(f)
+    }
+
+    fun constructFunction(fn: Closure, args: Array<Any?>, newTarget: JSObject): Any? {
+        val f = newConstructFrame(fn, args, newTarget)
+        val r = execute(f)
+        return r
+    }
+
+    private fun newFrame(fn: Closure, thisArg: Any?, args: Array<Any?>, newTarget: Any?): Frame {
+        val f = Frame(fn, fn.code)
+        f.args = args
+        f.thisVal = if (fn.code.strict || fn.code.isArrow) thisArg else if (thisArg === Undefined || thisArg === JSNull || thisArg == null) realm.global else if (thisArg !is JSObject) JS.toObject(thisArg) else thisArg
+        f.newTarget = newTarget
+        return f
+    }
+
+    private fun newConstructFrame(fn: Closure, args: Array<Any?>, newTarget: JSObject): Frame {
+        val f = Frame(fn, fn.code)
+        f.args = args
+        f.newTarget = newTarget
+        f.isConstruct = true
+        f.thisVal = if (fn.code.derived) TDZ else realm.ordinaryCreateFromConstructor(newTarget, realm.objectProto)
+        return f
+    }
+
+    // ================================================================== interpreter loop
+    fun run(base: Frame): Any? {
+        val outermost = depth == 0
+        val prevRealm = if (outermost) Realm.enter(realm) else null
+        depth++
+        if (depth > 400) { depth--; if (outermost) Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
+        var f = base
+        val savedFrame = currentFrame; val savedInline = inlineDepth
+        try {
+            while (true) {
+                try {
+                    val r = loop(f, base)
+                    return r
+                } catch (e: JSException) {
+                    f = unwind(currentFrame ?: f, base, e.value) ?: throw e
+                } catch (e: StackOverflowError) {
+                    val err = realm.makeError(realm.rangeErrorProto, "Maximum call stack size exceeded")
+                    f = unwind(currentFrame ?: f, base, err) ?: throw JSException(err)
+                }
+            }
+        } finally { depth--; currentFrame = savedFrame; inlineDepth = savedInline; if (outermost) Realm.leave(prevRealm) }
+    }
+
+    @JvmField var currentFrame: Frame? = null
+    private var inlineDepth = 0
+
+    /** Unwind exception [ex] starting at frame [start]; returns frame to continue in, or null if it escapes [base]. */
+    private fun unwind(start: Frame, base: Frame, ex: Any?): Frame? {
+        var f = start
+        while (true) {
+            val hs = f.handlers
+            while (hs != null && hs.isNotEmpty()) {
+                val h = hs.removeAt(hs.size - 1)
+                f.scope = h.scope; f.scopeDepth = h.scopeDepth
+                if (h.type == 1) {
+                    val rec = f.stack[h.sp - 1]
+                    f.sp = h.sp - 1
+                    if (rec is IterRecord) try { closeIter(rec) } catch (e: JSException) {}
+                    continue
+                }
+                f.sp = h.sp
+                if (h.catchPc >= 0) { f.push(ex); f.pc = h.catchPc; currentFrame = f; return f }
+                if (h.finallyPc >= 0) { pendingPush(f, Completion(Completion.THROW, ex)); f.pc = h.finallyPc; currentFrame = f; return f }
+            }
+            if (f === base) return null
+            val c = f.caller ?: return null
+            inlineDepth--
+            f = c
+            currentFrame = f
+        }
+    }
+    private fun pendingPush(f: Frame, c: Completion) { (f.pending ?: ArrayList<Completion>().also { f.pending = it }).add(c) }
+
+    private fun scopeFor(info: ScopeInfo, parent: Scope?): Scope {
+        val tpl = scopeTemplates.getOrPut(info) {
+            val a = arrayOfNulls<Any?>(info.size)
+            java.util.Arrays.fill(a, Undefined)
+            for (v in info.vars.values) if (v.captured && v.slot >= 0 && (v.lexical || (v.name == "this" && info.fn?.kind == "derivedConstructor"))) a[v.slot] = TDZ
+            a
+        }
+        return Scope(parent, tpl.copyOf(), info)
+    }
+
+    private fun loop(f0: Frame, base: Frame): Any? {
+        var f = f0
+        currentFrame = f
+        var code = f.code.code
+        var consts = f.code.consts
+        var regs = f.regs
+        var pc = f.pc
+        var steps = 0
+        while (true) {
+            if (++steps and 0xFFFF == 0) { interruptCheck?.let { if (it()) { f.pc = pc; throw realm.makeException(realm.errorProto, "Script execution interrupted") } } }
+            val op = code[pc++]
+            when (op) {
+                Op.NOP -> {}
+                Op.PUSH_UNDEF -> f.push(Undefined)
+                Op.PUSH_NULL -> f.push(JSNull)
+                Op.PUSH_TRUE -> f.push(true)
+                Op.PUSH_FALSE -> f.push(false)
+                Op.PUSH_CONST -> f.push(consts[code[pc++]])
+                Op.PUSH_INT -> f.push(code[pc++].toDouble())
+                Op.PUSH_TDZ -> f.push(TDZ)
+                Op.POP -> f.sp--
+                Op.DUP -> f.push(f.stack[f.sp - 1])
+                Op.DUP2 -> { val a = f.stack[f.sp - 2]; val b = f.stack[f.sp - 1]; f.push(a); f.push(b) }
+                Op.SWAP -> { val s = f.stack; val t = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = t }
+                Op.OVER -> f.push(f.stack[f.sp - 2])
+                Op.LOAD_REG -> { val v = regs[code[pc++]]; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.STORE_REG -> regs[code[pc++]] = f.stack[--f.sp]
+                Op.LOAD_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.LOAD_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.STORE_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; s.slots[code[pc++]] = f.stack[--f.sp] }
+                Op.LOAD_GLOBAL -> { f.pc = pc + 1; f.push(realm.getGlobal(consts[code[pc++]] as String, false)) }
+                Op.STORE_GLOBAL -> { val name = consts[code[pc++]] as String; val strict = code[pc++] == 1; f.pc = pc; realm.setGlobal(name, f.stack[--f.sp], strict) }
+                Op.PUSH_SCOPE -> { f.scope = scopeFor(consts[code[pc++]] as ScopeInfo, f.scope); f.scopeDepth++ }
+                Op.POP_SCOPE -> { f.scope = f.scope!!.parent; f.scopeDepth-- }
+                Op.COPY_SCOPE -> f.scope = f.scope!!.copy()
+                Op.GET_PROP -> { val key = consts[code[pc++]]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getProp(o, key!!) }
+                Op.SET_PROP -> { val key = consts[code[pc++]]; val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setProp(o, key!!, v, strict); f.stack[f.sp - 1] = v }
+                Op.GET_ELEM -> { val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getElem(o, k) }
+                Op.SET_ELEM -> { val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setElem(o, k, v, strict); f.stack[f.sp - 1] = v }
+                Op.CALL, Op.CALL_ARRAY -> {
+                    val args: Array<Any?>
+                    if (op == Op.CALL) { val argc = code[pc++]; args = arrayOfNulls(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp] }
+                    else args = arrayFromList(f.stack[--f.sp])
+                    val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
+                    f.pc = pc
+                    if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+                        val nf = newFrame(fn, thisV, args, Undefined)
+                        nf.caller = f; inlineDepth++
+                        f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
+                    } else f.push(callValue(fn, thisV, args))
+                }
+                Op.NEW, Op.NEW_ARRAY -> {
+                    val args: Array<Any?>
+                    if (op == Op.NEW) { val argc = code[pc++]; args = arrayOfNulls(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp] }
+                    else args = arrayFromList(f.stack[--f.sp])
+                    val ctor = f.stack[--f.sp]
+                    f.pc = pc
+                    if (!JS.isConstructor(ctor)) throw realm.typeError("${describeCallee(ctor)} is not a constructor")
+                    if (ctor is Closure && inlineDepth < 2000) {
+                        val nf = newConstructFrame(ctor, args, ctor)
+                        nf.caller = f; inlineDepth++
+                        f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
+                    } else f.push(realm.construct(ctor as JSObject, args, ctor))
+                }
+                Op.SUPER_CALL, Op.SUPER_CALL_ARRAY -> {
+                    val args: Array<Any?>
+                    if (op == Op.SUPER_CALL) { val argc = code[pc++]; args = arrayOfNulls(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp] }
+                    else args = arrayFromList(f.stack[--f.sp])
+                    f.pc = pc
+                    val active = ctorFrame(f).fn ?: throw realm.syntaxError("'super' keyword unexpected here")
+                    val parent = active.getProto()
+                    if (parent == null || !parent.isConstructor) throw realm.typeError("Super constructor ${JS.toStringSafe(parent)} of anonymous class is not a constructor")
+                    val nt = ctorFrame(f).newTarget as? JSObject ?: throw realm.syntaxError("'super' keyword unexpected here")
+                    if (parent is Closure && inlineDepth < 2000) {
+                        val nf = newConstructFrame(parent, args, nt)
+                        nf.caller = f; inlineDepth++
+                        f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
+                    } else f.push(realm.construct(parent, args, nt))
+                }
+                Op.RETURN -> {
+                    var v = f.stack[--f.sp]
+                    if (f.isConstruct) v = constructResult(f, v)
+                    if (f === base) { f.pc = pc; currentFrame = f.caller; return v }
+                    val c = f.caller!!
+                    inlineDepth--
+                    f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
+                    f.push(v)
+                }
+                Op.RETURN_VIA_FINALLY -> {
+                    val v = f.stack[--f.sp]
+                    f.pc = pc
+                    val target = finallyForReturn(f, v)
+                    if (target >= 0) { pc = target }
+                    else {
+                        var rv = v
+                        if (f.isConstruct) rv = constructResult(f, rv)
+                        if (f === base) { currentFrame = f.caller; return rv }
+                        val c = f.caller!!; inlineDepth--
+                        f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
+                        f.push(rv)
+                    }
+                }
+                Op.THROW -> { f.pc = pc; throw JSException(f.stack[--f.sp]) }
+                Op.JUMP -> pc = code[pc]
+                Op.JUMP_FALSE -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[--f.sp])) pc = t }
+                Op.JUMP_TRUE -> { val t = code[pc++]; if (JS.toBoolean(f.stack[--f.sp])) pc = t }
+                Op.JUMP_FALSE_KEEP -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[f.sp - 1])) pc = t }
+                Op.JUMP_TRUE_KEEP -> { val t = code[pc++]; if (JS.toBoolean(f.stack[f.sp - 1])) pc = t }
+                Op.JUMP_NOT_NULLISH_KEEP -> { val t = code[pc++]; if (!JS.isNullish(f.stack[f.sp - 1])) pc = t }
+                Op.LOAD_GLOBAL_THIS -> f.push(realm.global)
+                Op.JUMP_NULLISH_CALLEE -> { val t = code[pc++]; if (JS.isNullish(f.stack[f.sp - 2])) { f.sp -= 2; f.push(Undefined); pc = t } }
+                Op.JUMP_NULLISH_UNDEF -> { val t = code[pc++]; if (JS.isNullish(f.stack[f.sp - 1])) { f.stack[f.sp - 1] = Undefined; pc = t } }
+                Op.JUMP_NOT_UNDEF -> { val t = code[pc++]; if (f.stack[f.sp - 1] !== Undefined) pc = t }
+                Op.JUMP_NULLISH -> { val t = code[pc++]; if (JS.isNullish(f.stack[--f.sp])) pc = t }
+
+                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a + b else if (a is String && b is String) a + b else { f.pc = pc; Ops.add(a, b) } }
+                Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a - b else { f.pc = pc; Ops.arith(op, a, b) } }
+                Op.MUL -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a * b else { f.pc = pc; Ops.arith(op, a, b) } }
+                Op.DIV -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a / b else { f.pc = pc; Ops.arith(op, a, b) } }
+                Op.SEQ -> { val b = f.stack[--f.sp]; f.stack[f.sp - 1] = JS.strictEquals(f.stack[f.sp - 1], b) }
+                Op.SNE -> { val b = f.stack[--f.sp]; f.stack[f.sp - 1] = !JS.strictEquals(f.stack[f.sp - 1], b) }
+                Op.EQ -> { val b = f.stack[--f.sp]; f.pc = pc; f.stack[f.sp - 1] = JS.looseEquals(f.stack[f.sp - 1], b) }
+                Op.NE -> { val b = f.stack[--f.sp]; f.pc = pc; f.stack[f.sp - 1] = !JS.looseEquals(f.stack[f.sp - 1], b) }
+                Op.LT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a < b else { f.pc = pc; Ops.compare(a, b, true) == 1 } }
+                Op.GT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a > b else { f.pc = pc; Ops.compare(b, a, false) == 1 } }
+                Op.LE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a <= b else { f.pc = pc; Ops.compare(b, a, false) == 0 } }
+                Op.GE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a >= b else { f.pc = pc; Ops.compare(a, b, true) == 0 } }
+                Op.IN -> { val o = f.stack[--f.sp]; val k = f.stack[f.sp - 1]; f.pc = pc; if (o !is JSObject) throw realm.typeError("Cannot use 'in' operator to search for '${JS.toStringSafe(k)}' in ${JS.toStringSafe(o)}"); f.stack[f.sp - 1] = o.hasProperty(JS.toPropertyKey(k)) }
+                Op.INSTANCEOF -> { val c = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = realm.instanceOf(o, c) }
+                Op.NEG -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) -a else { f.pc = pc; val n = JS.toNumeric(a); if (n is BigInteger) n.negate() else -(n as Double) } }
+                Op.POS -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumber(a) } }
+                Op.NOT -> f.stack[f.sp - 1] = !JS.toBoolean(f.stack[f.sp - 1])
+                Op.TYPEOF -> f.stack[f.sp - 1] = JS.typeOf(f.stack[f.sp - 1])
+                Op.INC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a + 1 else { f.pc = pc; val n = JS.toNumeric(a); if (n is BigInteger) n.add(BigInteger.ONE) else (n as Double) + 1 } }
+                Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a - 1 else { f.pc = pc; val n = JS.toNumeric(a); if (n is BigInteger) n.subtract(BigInteger.ONE) else (n as Double) - 1 } }
+                Op.TO_NUMERIC -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumeric(a) } }
+
+                Op.OBJECT -> f.push(JSObject(realm.objectProto))
+                Op.ARRAY -> { pc++; f.push(JSArray(realm.arrayProto)) }
+                Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
+                Op.DEFINE_PROP -> { val k = consts[code[pc++]]!!; val v = f.stack[--f.sp]; f.pc = pc; (f.stack[f.sp - 1] as JSObject).defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
+                Op.CLOSURE -> {
+                    val c = consts[code[pc++]] as FunctionCode
+                    f.push(realm.makeClosure(c, f.scope))
+                }
+                Op.GET_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getIterator(o) }
+                Op.ITER_STEP -> {
+                    val t = code[pc++]
+                    val rec = f.stack[f.sp - 1] as IterRecord
+                    f.pc = pc
+                    val v = iterStep(rec)
+                    if (v === Hole) pc = t else f.push(v)
+                }
+                Op.FOR_IN_NEXT -> {
+                    val t = code[pc++]
+                    val it = f.stack[f.sp - 1] as ForInIter
+                    var key: String? = null
+                    while (it.i < it.keys.size) { val k = it.keys[it.i++]; if (it.obj != null && it.obj.hasProperty(k)) { key = k; break } }
+                    if (key == null) pc = t else f.push(key)
+                }
+                Op.TRY_PUSH -> { val c = code[pc++]; val fin = code[pc++]; (f.handlers ?: ArrayList<Handler>().also { f.handlers = it }).add(Handler(0, c, fin, f.sp, f.scope, f.scopeDepth)) }
+                Op.TRY_POP -> { val hs = f.handlers!!; hs.removeAt(hs.size - 1) }
+                Op.END_FINALLY -> {
+                    val p = f.pending!!.removeAt(f.pending!!.size - 1)
+                    when (p.type) {
+                        Completion.NORMAL -> {}
+                        Completion.THROW -> { f.pc = pc; throw JSException(p.value) }
+                        Completion.RETURN -> {
+                            f.pc = pc
+                            val target = finallyForReturn(f, p.value)
+                            if (target >= 0) pc = target
+                            else {
+                                var rv = p.value
+                                if (f.isConstruct) rv = constructResult(f, rv)
+                                if (f === base) { currentFrame = f.caller; return rv }
+                                val c = f.caller!!; inlineDepth--
+                                f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
+                                f.push(rv)
+                            }
+                        }
+                        Completion.JUMP -> { f.pc = pc; pc = jumpViaFinally(f, p.target, p.hDepth, p.sDepth, p.stDepth) }
+                    }
+                }
+                Op.GEN_START -> { f.pc = pc; return Suspended(Undefined, false) }
+                Op.YIELD -> { val v = f.stack[--f.sp]; f.pc = pc; return Suspended(v, false) }
+                Op.AWAIT -> { val v = f.stack[--f.sp]; f.pc = pc; return Suspended(v, true) }
+                Op.YIELD_DELEGATE -> {
+                    // first entry: value is the iterable
+                    val iterable = f.stack[--f.sp]
+                    f.pc = pc
+                    f.delegate = if (isAsyncGeneratorFrame(f)) getAsyncIterator(iterable) else getIteratorObject(iterable)
+                    val r = delegateStep(f, Undefined, 0)
+                    if (r is Suspended) return r
+                    f.push(r)
+                }
+                Op.LOAD_ARG -> { val i = code[pc++]; f.push(if (i < f.args.size) f.args[i] else Undefined) }
+                Op.LOAD_THIS_RAW -> f.push(f.thisVal)
+                Op.TO_PROPKEY -> { val v = f.stack[f.sp - 1]; if (v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
+                else -> pc = coldOp(op, f, pc)
+            }
+        }
+    }
+
+    // ================================================================== helpers
+    private fun ctorFrame(f: Frame): Frame {
+        var x: Frame? = f
+        // arrow functions inside constructors refer to the constructor's frame via caller chain only when inlined; best effort
+        while (x != null && x.code.isArrow) x = x.caller
+        return x ?: f
+    }
+
+    private fun constructResult(f: Frame, v: Any?): Any? {
+        if (v is JSObject) return v
+        if (f.code.derived) {
+            if (v !== Undefined) throw realm.typeError("Derived constructors may only return object or undefined")
+            if (f.thisVal === TDZ) throw realm.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+        }
+        return f.thisVal
+    }
+
+    private fun tdzError(name: Any?) = realm.referenceError("Cannot access '${name}' before initialization")
+
+    /** Rarely-executed opcodes, kept out of [loop] so the hot interpreter method stays small enough for the JIT. Returns the new pc. */
+    private fun coldOp(op: Int, f: Frame, pc0: Int): Int {
+        var pc = pc0
+        val code = f.code.code
+        val consts = f.code.consts
+        val regs = f.regs
+        when (op) {
+                Op.ROT3 -> { val s = f.stack; val c = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = c }
+                Op.ROT4 -> { val s = f.stack; val d = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = s[f.sp - 4]; s[f.sp - 4] = d }
+                Op.CHECK_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }
+                Op.LOAD_SCOPE_TDZ -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.CHECK_SCOPE_TDZ -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }
+                Op.LOAD_GLOBAL_TYPEOF -> { f.pc = pc + 1; f.push(realm.getGlobal(consts[code[pc++]] as String, true)) }
+                Op.DECLARE_GLOBAL_VAR -> realm.declareGlobalVar(consts[code[pc++]] as String)
+                Op.DECLARE_GLOBAL_FUNC -> realm.declareGlobalFunction(consts[code[pc++]] as String, f.stack[--f.sp])
+                Op.DECLARE_GLOBAL_LEX -> { val n = consts[code[pc++]] as String; val isConst = code[pc++] == 1; f.pc = pc; realm.declareGlobalLex(n, isConst) }
+                Op.INIT_GLOBAL_LEX -> realm.initGlobalLex(consts[code[pc++]] as String, f.stack[--f.sp])
+                Op.LOAD_NAME, Op.LOAD_NAME_TYPEOF -> { val n = consts[code[pc++]] as String; f.pc = pc; f.push(loadName(f.scope, n, op == Op.LOAD_NAME_TYPEOF, null)) }
+                Op.LOAD_NAME_CALLEE -> { val n = consts[code[pc++]] as String; f.pc = pc; val thisBox = arrayOfNulls<Any?>(1); val v = loadName(f.scope, n, false, thisBox); f.push(v); f.push(thisBox[0] ?: Undefined) }
+                Op.STORE_NAME, Op.INIT_NAME -> { val n = consts[code[pc++]] as String; val strict = code[pc++] == 1; f.pc = pc; storeName(f.scope, n, f.stack[--f.sp], strict, op == Op.INIT_NAME) }
+                Op.DELETE_NAME -> { val n = consts[code[pc++]] as String; f.push(deleteName(f.scope, n)) }
+                Op.DECLARE_NAME_VAR -> declareNameVar(f.scope, consts[code[pc++]] as String)
+                Op.PUSH_WITH -> { val o = f.stack[--f.sp]; f.pc = pc; f.scope = WithScope(f.scope, JS.toObject(o)); f.scopeDepth++ }
+
+                Op.DELETE_PROP -> { val key = consts[code[pc++]]!!; val strict = code[pc++] == 1; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = deleteProp(o, key, strict) }
+                Op.DELETE_ELEM -> { val strict = code[pc++] == 1; val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = deleteProp(o, JS.toPropertyKey(k), strict) }
+                Op.GET_SUPER, Op.GET_SUPER_ELEM -> {
+                    val key: Any = if (op == Op.GET_SUPER) consts[code[pc++]]!! else JS.toPropertyKey(f.stack[--f.sp])
+                    val thisV = f.stack[--f.sp]; val home = f.stack[--f.sp]
+                    f.pc = pc
+                    val sp = (home as? JSObject)?.getProto()
+                    f.push(if (sp == null) Undefined else sp.get(key, thisV))
+                }
+                Op.SET_SUPER, Op.SET_SUPER_ELEM -> {
+                    val v = f.stack[--f.sp]
+                    val key: Any = if (op == Op.SET_SUPER) consts[code[pc++]]!! else JS.toPropertyKey(f.stack[--f.sp])
+                    val thisV = f.stack[--f.sp]; val home = f.stack[--f.sp]
+                    f.pc = pc
+                    val sp = (home as? JSObject)?.getProto()
+                    if (sp != null && !sp.set(key, v, thisV)) throw realm.typeError("Cannot assign to read only property '${JS.toStringSafe(key)}'")
+                    f.push(v)
+                }
+                Op.GET_PRIVATE -> { val key = f.stack[--f.sp] as PrivateKey; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPrivate(o, key) }
+                Op.SET_PRIVATE -> { val v = f.stack[--f.sp]; val key = f.stack[--f.sp] as PrivateKey; val o = f.stack[f.sp - 1]; f.pc = pc; setPrivate(o, key, v); f.stack[f.sp - 1] = v }
+                Op.HAS_PRIVATE -> { val o = f.stack[--f.sp]; val key = f.stack[--f.sp] as PrivateKey; f.pc = pc; if (o !is JSObject) throw realm.typeError("Cannot use 'in' operator to search for '#${key.name}' in ${JS.toStringSafe(o)}"); f.push(o.privates?.containsKey(key) == true) }
+                Op.NEW_PRIVATE_NAME -> f.push(PrivateKey(consts[code[pc++]] as String))
+
+                Op.CALL_EVAL -> {
+                    val argc = code[pc++]; val info = consts[code[pc++]] as ScopeInfo; val strict = code[pc++] == 1
+                    val args = arrayOfNulls<Any?>(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp]
+                    val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
+                    f.pc = pc
+                    if (fn === realm.evalFn) {
+                        val src = args.getOrNull(0)
+                        f.push(if (src !is String) (src ?: Undefined) else directEval(src, f, info, strict))
+                    } else f.push(callValue(fn, thisV, args))
+                }
+                Op.THROW_REF -> { f.pc = pc; throw realm.referenceError(consts[code[pc++]] as String) }
+                Op.THROW_TYPE -> { f.pc = pc; throw realm.typeError(consts[code[pc++]] as String) }
+                Op.THROW_CONST -> { f.pc = pc; throw realm.typeError("Assignment to constant variable.") }
+                Op.MOD, Op.EXP, Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = Ops.arith(op, a, b) }
+                Op.BNOT -> { val a = f.stack[f.sp - 1]; f.pc = pc; val n = JS.toNumeric(a); f.stack[f.sp - 1] = if (n is BigInteger) n.not() else JS.toInt32(n as Double).inv().toDouble() }
+                Op.ARRAY_HOLE -> (f.stack[f.sp - 1] as JSArray).dense.add(Hole)
+                Op.ARRAY_SPREAD -> { val it = f.stack[--f.sp]; f.pc = pc; val arr = f.stack[f.sp - 1] as JSArray; iterate(it) { v -> arr.dense.add(v); true } }
+                Op.DEFINE_ELEM -> { val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; f.pc = pc; val o = f.stack[f.sp - 1] as JSObject; if (v is Closure && v.code.name.isEmpty() && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, k!!); o.defineOwnProperty(JS.toPropertyKey(k), Desc(v, writable = true, enumerable = true, configurable = true)) }
+                Op.DEFINE_GETTER, Op.DEFINE_SETTER, Op.DEFINE_METHOD -> {
+                    val enumerable = code[pc++] == 1
+                    val fn = f.stack[--f.sp]; val k = JS.toPropertyKey(f.stack[--f.sp]); val o = f.stack[f.sp - 1] as JSObject
+                    f.pc = pc
+                    if (fn is Closure) { fn.homeObject = o; setFnName(fn, k, when (op) { Op.DEFINE_GETTER -> "get"; Op.DEFINE_SETTER -> "set"; else -> null }) }
+                    when (op) {
+                        Op.DEFINE_GETTER -> { val ex = o.getOwnProperty(k); o.defineOwnProperty(k, Desc(get = fn, set = if (ex != null && ex.isAccessor) null else Undefined, enumerable = enumerable, configurable = true)) }
+                        Op.DEFINE_SETTER -> { val ex = o.getOwnProperty(k); o.defineOwnProperty(k, Desc(set = fn, get = if (ex != null && ex.isAccessor) null else Undefined, enumerable = enumerable, configurable = true)) }
+                        else -> o.defineOwnProperty(k, Desc(fn, writable = true, enumerable = enumerable, configurable = true))
+                    }
+                }
+                Op.OBJECT_SPREAD -> { val src = f.stack[--f.sp]; f.pc = pc; copyDataProps(f.stack[f.sp - 1] as JSObject, src, emptySet()) }
+                Op.SET_PROTO_LIT -> { val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1] as JSObject; if (v is JSObject) o.setProto(v) else if (v === JSNull) o.setProto(null) }
+                Op.SET_FUNC_NAME -> { val n = consts[code[pc++]] as String; val fn = f.stack[f.sp - 1]; if (fn is JSFunctionBase) setFnName(fn, n) }
+                Op.CLASS_INIT -> { val name = consts[code[pc++]] as String; val ctor = f.stack[--f.sp] as Closure; val her = f.stack[--f.sp]; f.pc = pc; val proto = classInit(ctor, her, name); f.push(ctor); f.push(proto) }
+                Op.DEFINE_CLASS_METHOD, Op.DEFINE_CLASS_GETTER, Op.DEFINE_CLASS_SETTER -> {
+                    val fn = f.stack[--f.sp]; val k = JS.toPropertyKey(f.stack[--f.sp]); val o = f.stack[f.sp - 1] as JSObject
+                    f.pc = pc
+                    if (fn is Closure) { fn.homeObject = o; setFnName(fn, k, when (op) { Op.DEFINE_CLASS_GETTER -> "get"; Op.DEFINE_CLASS_SETTER -> "set"; else -> null }) }
+                    when (op) {
+                        Op.DEFINE_CLASS_GETTER -> { val ex = o.getOwnProperty(k); o.defineOwnProperty(k, Desc(get = fn, set = if (ex != null && ex.isAccessor) null else Undefined, enumerable = false, configurable = true)) }
+                        Op.DEFINE_CLASS_SETTER -> { val ex = o.getOwnProperty(k); o.defineOwnProperty(k, Desc(set = fn, get = if (ex != null && ex.isAccessor) null else Undefined, enumerable = false, configurable = true)) }
+                        else -> o.defineOwnProperty(k, Desc(fn, writable = true, enumerable = false, configurable = true))
+                    }
+                }
+                Op.ADD_FIELD -> {
+                    val init = f.stack[--f.sp]; val key = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1] as Closure
+                    if (init is Closure) { init.homeObject = ctor.getOwnData("prototype") as? JSObject }
+                    val k: Any = if (key is PrivateKey) key else JS.toPropertyKey(key)
+                    (ctor.fields ?: ArrayList<FieldDef>().also { ctor.fields = it }).add(FieldDef(k, init, key is PrivateKey))
+                }
+                Op.ADD_PRIVATE_METHOD -> {
+                    val kind = code[pc++]
+                    val fn = f.stack[--f.sp]; val key = f.stack[--f.sp] as PrivateKey
+                    val ctor = f.stack[f.sp - 2] as Closure
+                    if (fn is Closure) { fn.homeObject = f.stack[f.sp - 1] as JSObject; setFnName(fn, "#" + key.name, if (kind == 1) "get" else if (kind == 2) "set" else null) }
+                    (ctor.privateMethods ?: ArrayList<PrivMethod>().also { ctor.privateMethods = it }).add(PrivMethod(key, fn, kind))
+                }
+                Op.DEFINE_PRIVATE_METHOD, Op.DEFINE_PRIVATE_GETTER, Op.DEFINE_PRIVATE_SETTER -> {
+                    val fn = f.stack[--f.sp]; val key = f.stack[--f.sp] as PrivateKey; val o = f.stack[f.sp - 1] as JSObject
+                    if (fn is Closure) { fn.homeObject = o; setFnName(fn, "#" + key.name) }
+                    installPrivate(o, PrivMethod(key, fn, when (op) { Op.DEFINE_PRIVATE_GETTER -> 1; Op.DEFINE_PRIVATE_SETTER -> 2; else -> 0 }))
+                }
+                Op.CALL_STATIC_INIT -> {
+                    val mode = code[pc++]
+                    f.pc = pc
+                    if (mode == 0) { val fn = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1]; if (fn is Closure) fn.homeObject = ctor as JSObject; callValue(fn, ctor, emptyArray()) }
+                    else {
+                        val init = f.stack[--f.sp]; val key = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1] as JSObject
+                        if (init is Closure) init.homeObject = ctor
+                        val v = if (init is JSObject && init.isCallable) callValue(init, ctor, emptyArray()) else Undefined
+                        if (mode == 2) { val m = ctor.privates ?: HashMap<PrivateKey, Prop>().also { ctor.privates = it }; m[key as PrivateKey] = Prop(v, PW) }
+                        else { if (v is Closure && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, key!!); ctor.defineOwnProperty(JS.toPropertyKey(key), Desc(v, writable = true, enumerable = true, configurable = true), true) }
+                    }
+                }
+                Op.INIT_FIELDS -> { f.pc = pc; val cf = ctorFrame(f); initFields(cf.fn, cf.thisVal) }
+                Op.BIND_THIS -> { val v = f.stack[--f.sp]; val cf = ctorFrame(f); if (cf.thisVal !== TDZ) throw realm.referenceError("Super constructor may only be called once"); cf.thisVal = v }
+                Op.CHECK_THIS_INIT -> {
+                    val mode = code[pc++]; val a = code[pc++]; val b = code[pc++]
+                    val cur = if (mode == 0) regs[a] else { var s = f.scope!!; var h = a; while (h-- > 0) s = s.parent!!; s.slots[b] }
+                    f.pc = pc
+                    if (cur !== TDZ) throw realm.referenceError("Super constructor may only be called once")
+                    ctorFrame(f).thisVal = f.stack[f.sp - 1]
+                }
+                Op.TEMPLATE -> { val site = consts[code[pc++]] as TemplateSite; f.push(site.cached ?: realm.templateObject(site).also { site.cached = it }) }
+                Op.REGEXP -> { val site = consts[code[pc++]] as RegexSite; f.pc = pc; f.push(realm.newRegExp(site.pattern, site.flags)) }
+
+                Op.GET_ASYNC_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getAsyncIterator(o) }
+                Op.ASYNC_ITER_STEP -> { val rec = f.stack[f.sp - 1] as IterRecord; f.pc = pc; f.push(callValue(rec.next, rec.iterator, emptyArray())) }
+                Op.AWAIT_RESULT -> {
+                    val t = code[pc++]
+                    val res = f.stack[--f.sp]
+                    f.pc = pc
+                    if (res !is JSObject) throw realm.typeError("Iterator result ${JS.toStringSafe(res)} is not an object")
+                    if (JS.toBoolean(res.get("done", res))) { (f.stack[f.sp - 1] as IterRecord).done = true; pc = t } else f.push(res.get("value", res))
+                }
+                Op.ITER_VALUE -> { val rec = f.stack[f.sp - 1] as IterRecord; f.pc = pc; val v = if (rec.done) Hole else iterStep(rec); f.push(if (v === Hole) Undefined else v) }
+                Op.ARRAY_FROM_ITER -> { val rec = f.stack[f.sp - 1] as IterRecord; f.pc = pc; val arr = JSArray(realm.arrayProto); while (!rec.done) { val v = iterStep(rec); if (v === Hole) break; arr.dense.add(v) }; f.push(arr) }
+                Op.ITER_CLOSE -> { val rec = f.stack[--f.sp] as IterRecord; f.pc = pc; closeIter(rec) }
+                Op.ITER_PUSH -> { pc++; (f.handlers ?: ArrayList<Handler>().also { f.handlers = it }).add(Handler(1, -1, -1, f.sp, f.scope, f.scopeDepth)) }
+                Op.FOR_IN_INIT -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = forInIter(o) }
+                Op.FINALLY_NORMAL -> pendingPush(f, Completion.NONE)
+                Op.JUMP_VIA_FINALLY -> {
+                    val target = code[pc++]; val hd = code[pc++]; val sd = code[pc++]; val st = code[pc++]
+                    f.pc = pc
+                    pc = jumpViaFinally(f, target, hd, sd, st)
+                }
+                Op.CREATE_ARGUMENTS -> f.push(realm.createArguments(f.args, f.fn, f.code.strict || !f.code.hasSimpleParams))
+                Op.LOAD_REST -> { val i = code[pc++]; val arr = JSArray(realm.arrayProto); for (k in i until f.args.size) arr.dense.add(f.args[k]); f.push(arr) }
+                Op.LOAD_NEW_TARGET_RAW -> f.push(f.newTarget ?: Undefined)
+                Op.LOAD_FUNC -> f.push(f.fn ?: Undefined)
+                Op.LOAD_HOME_RAW -> f.push(f.homeOverride ?: f.fn?.homeObject ?: Undefined)
+                Op.TO_STRING -> { val v = f.stack[f.sp - 1]; if (v !is String) { f.pc = pc; if (v is JSSymbol) throw realm.typeError("Cannot convert a Symbol value to a string"); f.stack[f.sp - 1] = JS.toString(v) } }
+                Op.REQUIRE_OBJECT_COERCIBLE -> { val v = f.stack[f.sp - 1]; if (JS.isNullish(v)) { f.pc = pc; throw realm.typeError("Cannot destructure '${JS.toStringSafe(v)}' as it is ${if (v === JSNull) "null" else "undefined"}.") } }
+                Op.TO_OBJECT -> { f.pc = pc; f.stack[f.sp - 1] = JS.toObject(f.stack[f.sp - 1]) }
+                Op.COPY_DATA_PROPS -> {
+                    val n = code[pc++]
+                    val keys = HashSet<Any>(); for (i in 0 until n) keys.add(JS.toPropertyKey(f.stack[--f.sp]))
+                    val src = f.stack[--f.sp]
+                    f.pc = pc
+                    val o = JSObject(realm.objectProto); copyDataProps(o, src, keys); f.push(o)
+                }
+                Op.IMPORT_DYNAMIC -> { val spec = f.stack[--f.sp]; f.pc = pc; f.push(realm.dynamicImport(spec, f.code.fileName)) }
+                Op.IMPORT_META -> f.push(realm.importMeta(f.code.fileName))
+                Op.DEBUGGER -> {}
+            else -> throw IllegalStateException("Unknown opcode $op at ${pc - 1} in ${f.code.name}")
+        }
+        return pc
+    }
+
+    fun describeCallee(v: Any?): String = when (v) { is String -> "\"$v\""; is JSObject -> if (v.isCallable) "function" else "object"; else -> JS.toStringSafe(v) }
+
+    fun callValue(fn: Any?, thisV: Any?, args: Array<Any?>): Any? {
+        if (fn is JSFunctionBase) return fn.call(thisV, args)
+        if (fn is JSObject && fn.isCallable) return realm.call(fn, thisV, args)
+        throw realm.typeError("${describeCallee(fn)} is not a function")
+    }
+
+    fun arrayFromList(v: Any?): Array<Any?> = if (v is JSArray && v.sparseLength < 0) Array(v.dense.size) { val x = v.dense[it]; if (x === Hole) Undefined else x } else throw realm.typeError("Spread argument is not an array")
+
+    private fun setFnName(fn: JSFunctionBase, key: Any, prefix: String? = null) {
+        val base = when (key) { is JSSymbol -> key.description?.let { "[$it]" } ?: ""; is PrivateKey -> "#" + key.name; else -> JS.toString(key) }
+        val nm = if (prefix != null) "$prefix $base" else base
+        val p = fn.getOwnProperty("name")
+        if (p == null || (!p.isAccessor && (p.value == "" || p.value == null))) fn.defineData("name", nm, PC)
+    }
+
+    // ---- property access
+    fun getProp(o: Any?, key: Any): Any? = when (o) {
+        is JSObject -> o.get(key, o)
+        is String -> if (key == "length") o.length.toDouble() else { val i = JS.arrayIndex(key); if (i >= 0 && i < o.length) o[i].toString() else realm.stringProto.get(key, o) }
+        is Double, is Int -> realm.numberProto.get(key, o)
+        is Boolean -> realm.booleanProto.get(key, o)
+        is JSSymbol -> realm.symbolProto.get(key, o)
+        is BigInteger -> realm.bigintProto.get(key, o)
+        Undefined, JSNull, null -> throw realm.typeError("Cannot read properties of ${JS.toStringSafe(o)} (reading '${JS.toStringSafe(key)}')")
+        else -> Undefined
+    }
+
+    fun getElem(o: Any?, k: Any?): Any? {
+        if (k is Double) {
+            val i = k.toInt()
+            if (i.toDouble() == k && i >= 0) {
+                if (o is JSArray && o.sparseLength < 0) { if (i < o.dense.size) { val v = o.dense[i]; if (v !== Hole) return v } }
+                else if (o is String) return if (i < o.length) o[i].toString() else Undefined
+                else if (o is TypedArrayLike) return o.getIndexed(i)
+            }
+        }
+        if (JS.isNullish(o)) throw realm.typeError("Cannot read properties of ${JS.toStringSafe(o)} (reading '${JS.toStringSafe(k)}')")
+        return getProp(o, JS.toPropertyKey(k))
+    }
+
+    fun setProp(o: Any?, key: Any, v: Any?, strict: Boolean) {
+        when (o) {
+            is JSObject -> { if (!o.set(key, v, o) && strict) throw realm.typeError("Cannot assign to read only property '${JS.toStringSafe(key)}' of object") }
+            Undefined, JSNull, null -> throw realm.typeError("Cannot set properties of ${JS.toStringSafe(o)} (setting '${JS.toStringSafe(key)}')")
+            else -> { val proto = JS.toObject(o); val ok = proto.set(key, v, o); if (!ok && strict) throw realm.typeError("Cannot create property '${JS.toStringSafe(key)}' on ${JS.typeOf(o)} '${JS.toStringSafe(o)}'") }
+        }
+    }
+
+    fun setElem(o: Any?, k: Any?, v: Any?, strict: Boolean) {
+        if (k is Double && o is JSArray && o.sparseLength < 0 && o.extensible) {
+            val i = k.toInt()
+            if (i.toDouble() == k && i >= 0) {
+                if (i < o.dense.size && o.dense[i] !== Hole) { o.dense[i] = v; return }
+                if (i == o.dense.size && o.lengthWritable && o.proto === realm.arrayProto && !realm.arrayProtoHasIndices) { o.dense.add(v); return }
+            }
+        }
+        if (k is Double && o is TypedArrayLike) { val i = k.toInt(); if (i.toDouble() == k) { o.setIndexed(i, v); return } }
+        if (JS.isNullish(o)) throw realm.typeError("Cannot set properties of ${JS.toStringSafe(o)} (setting '${JS.toStringSafe(k)}')")
+        setProp(o, JS.toPropertyKey(k), v, strict)
+    }
+
+    fun deleteProp(o: Any?, key: Any, strict: Boolean): Boolean {
+        if (JS.isNullish(o)) throw realm.typeError("Cannot convert undefined or null to object")
+        val obj = JS.toObject(o)
+        val ok = obj.delete(key)
+        if (!ok && strict) throw realm.typeError("Cannot delete property '${JS.toStringSafe(key)}' of ${JS.toStringSafe(o)}")
+        return ok
+    }
+
+    // ---- private names
+    fun getPrivate(o: Any?, key: PrivateKey): Any? {
+        val p = (o as? JSObject)?.privates?.get(key) ?: throw realm.typeError("Cannot read private member #${key.name} from an object whose class did not declare it")
+        if (p.isAccessor) { val g = p.getter; if (!JS.isCallable(g)) throw realm.typeError("'#${key.name}' was defined without a getter"); return callValue(g, o, emptyArray()) }
+        return p.value
+    }
+    fun setPrivate(o: Any?, key: PrivateKey, v: Any?) {
+        val p = (o as? JSObject)?.privates?.get(key) ?: throw realm.typeError("Cannot write private member #${key.name} to an object whose class did not declare it")
+        if (p.isAccessor) { val s = p.setter; if (!JS.isCallable(s)) throw realm.typeError("'#${key.name}' was defined without a setter"); callValue(s, o, arrayOf(v)); return }
+        if (p.flags and 16 != 0) throw realm.typeError("Private method is not writable")
+        p.value = v
+    }
+    private fun installPrivate(o: JSObject, m: PrivMethod) {
+        val map = o.privates ?: HashMap<PrivateKey, Prop>().also { o.privates = it }
+        val ex = map[m.key]
+        when (m.kind) {
+            0 -> { if (ex != null) throw realm.typeError("Cannot initialize private methods twice on the same object"); map[m.key] = Prop(m.fn, 16) }
+            1 -> if (ex != null && ex.isAccessor) ex.getter = m.fn else map[m.key] = Prop.accessor(m.fn, Undefined, 0)
+            2 -> if (ex != null && ex.isAccessor) ex.setter = m.fn else map[m.key] = Prop.accessor(Undefined, m.fn, 0)
+        }
+    }
+
+    fun initFields(fn: Closure?, thisV: Any?) {
+        if (fn == null) return
+        val o = thisV as? JSObject ?: return
+        fn.privateMethods?.let { pm ->
+            if (o.privates?.keys?.any { k -> pm.any { it.key === k } } == true) throw realm.typeError("Cannot initialize private methods twice on the same object")
+            for (m in pm) installPrivate(o, m)
+        }
+        val fields = fn.fields ?: return
+        for (fd in fields) {
+            val v = if (fd.init is JSObject && (fd.init as JSObject).isCallable) callValue(fd.init, o, emptyArray()) else Undefined
+            if (fd.isPrivate) {
+                val map = o.privates ?: HashMap<PrivateKey, Prop>().also { o.privates = it }
+                if (map.containsKey(fd.key)) throw realm.typeError("Cannot initialize #${(fd.key as PrivateKey).name} twice on the same object")
+                map[fd.key as PrivateKey] = Prop(v, PW)
+            } else {
+                if (v is Closure && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, fd.key)
+                o.defineOwnProperty(fd.key, Desc(v, writable = true, enumerable = true, configurable = true), true)
+            }
+        }
+    }
+
+    private fun classInit(ctor: Closure, heritage: Any?, name: String): JSObject {
+        val protoParent: JSObject?; val ctorParent: JSObject
+        if (heritage === TDZ) { protoParent = realm.objectProto; ctorParent = realm.functionProto }
+        else if (heritage === JSNull) { protoParent = null; ctorParent = realm.functionProto }
+        else {
+            if (!JS.isConstructor(heritage)) throw realm.typeError("Class extends value ${JS.toStringSafe(heritage)} is not a constructor or null")
+            val pp = (heritage as JSObject).get("prototype", heritage)
+            if (pp !is JSObject && pp !== JSNull) throw realm.typeError("Class extends value does not have valid prototype property")
+            protoParent = pp as? JSObject; ctorParent = heritage
+        }
+        val proto = JSObject(protoParent)
+        ctor.setProto(ctorParent)
+        ctor.defineData("prototype", proto, 0)
+        proto.defineData("constructor", ctor, PWC)
+        ctor.homeObject = proto
+        if (name.isNotEmpty()) ctor.defineData("name", name, PC)
+        return proto
+    }
+
+    fun copyDataProps(target: JSObject, src: Any?, excluded: Set<Any>) {
+        if (JS.isNullish(src)) return
+        val from = JS.toObject(src)
+        if (from is JSArray && from.sparseLength < 0 && from.props.isEmpty() && excluded.isEmpty()) {
+            for ((i, v) in from.dense.withIndex()) if (v !== Hole) target.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true))
+            return
+        }
+        for (k in from.ownKeys()) {
+            if (k in excluded) continue
+            val p = from.getOwnProperty(k) ?: continue
+            if (!p.enumerable) continue
+            target.defineOwnProperty(k, Desc(from.get(k, from), writable = true, enumerable = true, configurable = true))
+        }
+    }
+
+    // ---- names (dynamic scopes)
+    private fun loadName(scope: Scope?, name: String, typeofMode: Boolean, thisOut: Array<Any?>?): Any? {
+        var s = scope
+        while (s != null) {
+            if (s is WithScope) {
+                if (s.obj.hasProperty(name) && !unscopable(s.obj, name)) { thisOut?.set(0, s.obj); return s.obj.get(name, s.obj) }
+            } else {
+                val info = s.info
+                val v = info?.vars?.get(name)
+                if (v != null && v.captured && v.slot >= 0 && v.slot < s.slots.size) {
+                    val x = s.slots[v.slot]
+                    if (x === TDZ) throw tdzError(name)
+                    return if (x is ImportBinding) x.get() else x
+                }
+                s.extra?.let { if (it.containsKey(name)) return it[name] }
+            }
+            s = s.parent
+        }
+        return realm.getGlobal(name, typeofMode)
+    }
+    private fun unscopable(o: JSObject, name: String): Boolean {
+        val u = o.get(realm.symUnscopables, o)
+        return u is JSObject && JS.toBoolean(u.get(name, u))
+    }
+    private fun storeName(scope: Scope?, name: String, value: Any?, strict: Boolean, init: Boolean) {
+        var s = scope
+        while (s != null) {
+            if (s is WithScope) {
+                if (s.obj.hasProperty(name) && !unscopable(s.obj, name)) { if (!s.obj.set(name, value, s.obj) && strict) throw realm.typeError("Cannot assign to read only property '$name'"); return }
+            } else {
+                val v = s.info?.vars?.get(name)
+                if (v != null && v.captured && v.slot >= 0 && v.slot < s.slots.size) {
+                    if (!init && s.slots[v.slot] === TDZ) throw tdzError(name)
+                    if (!init && v.isConst) throw realm.typeError("Assignment to constant variable.")
+                    if (!init && v.kind == "fnname") { if (strict) throw realm.typeError("Assignment to constant variable."); return }
+                    s.slots[v.slot] = value; return
+                }
+                s.extra?.let { if (it.containsKey(name)) { it[name] = value; return } }
+            }
+            s = s.parent
+        }
+        realm.setGlobal(name, value, strict)
+    }
+    private fun deleteName(scope: Scope?, name: String): Boolean {
+        var s = scope
+        while (s != null) {
+            if (s is WithScope) { if (s.obj.hasProperty(name)) return s.obj.delete(name) }
+            else {
+                val v = s.info?.vars?.get(name)
+                if (v != null && v.captured) return false
+                s.extra?.let { if (it.containsKey(name)) { it.remove(name); return true } }
+            }
+            s = s.parent
+        }
+        val p = realm.global.getOwnProperty(name) ?: return true
+        return realm.global.delete(name)
+    }
+    private fun declareNameVar(scope: Scope?, name: String) {
+        var s = scope
+        while (s != null) {
+            val info = s.info
+            if (s !is WithScope && info != null && (info.kind == "function" || info.kind == "module")) {
+                if (info.vars[name]?.captured == true) return
+                val m = s.extra ?: HashMap<String, Any?>().also { s.extra = it }
+                if (!m.containsKey(name)) m[name] = Undefined
+                return
+            }
+            s = s.parent
+        }
+        realm.declareGlobalVar(name)
+    }
+
+    private fun directEval(src: String, f: Frame, info: ScopeInfo, strict: Boolean): Any? {
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.message ?: "Syntax error") }
+        val evalStrict = strict || prog.strict
+        val an = Analyzer(prog, info, evalStrict)
+        an.run()
+        val code = Compiler(an, "eval").compileProgram(prog)
+        val nf = Frame(f.fn, code)
+        nf.thisVal = f.thisVal; nf.newTarget = f.newTarget
+        nf.homeOverride = f.homeOverride ?: f.fn?.homeObject
+        nf.scope = f.scope
+        nf.args = f.args
+        return execute(nf)
+    }
+
+    // ---- iteration
+    fun getIterator(o: Any?): IterRecord {
+        if (o is JSArray && realm.arrayIterIntact() && o.proto === realm.arrayProto && o.getOwnProperty(realm.symIterator) == null) {
+            val r = IterRecord(o, null); r.array = o; return r
+        }
+        val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
+        val it = callValue(m, o, emptyArray())
+        if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
+        return IterRecord(it, it.get("next", it))
+    }
+    /** Like [getIterator] but never uses the array fast path (the record always has a real iterator object). */
+    fun getIteratorObject(o: Any?): IterRecord {
+        val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
+        val it = callValue(m, o, emptyArray())
+        if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
+        return IterRecord(it, it.get("next", it))
+    }
+    fun getAsyncIterator(o: Any?): IterRecord {
+        val m = getMethod(o, realm.symAsyncIterator)
+        if (m == null) {
+            val sync = getIterator(o)
+            val wrapped = realm.createAsyncFromSyncIterator(sync)
+            return IterRecord(wrapped, (wrapped as JSObject).get("next", wrapped)).also { it.async = true }
+        }
+        val it = callValue(m, o, emptyArray())
+        if (it !is JSObject) throw realm.typeError("Result of the Symbol.asyncIterator method is not an object")
+        return IterRecord(it, it.get("next", it)).also { r -> r.async = true }
+    }
+    fun getMethod(o: Any?, key: Any): Any? {
+        val f = if (o is JSObject) o.get(key, o) else getProp(o, key)
+        if (JS.isNullish(f)) return null
+        if (!JS.isCallable(f)) throw realm.typeError("${JS.toStringSafe(key)} is not a function")
+        return f
+    }
+
+    /** Next value or Hole when done. */
+    fun iterStep(rec: IterRecord): Any? {
+        if (rec.done) return Hole
+        val arr = rec.array
+        if (arr != null) {
+            if (rec.index < arr.length) { val v = arr.getIndex(rec.index++); return if (v === Hole) Undefined else v }
+            rec.done = true; return Hole
+        }
+        val r = callValue(rec.next, rec.iterator, emptyArray())
+        if (r !is JSObject) { rec.done = true; throw realm.typeError("Iterator result ${JS.toStringSafe(r)} is not an object") }
+        if (JS.toBoolean(r.get("done", r))) { rec.done = true; return Hole }
+        return r.get("value", r)
+    }
+    fun closeIter(rec: IterRecord) {
+        if (rec.done) return
+        rec.done = true
+        if (rec.array != null) return
+        val it = rec.iterator as? JSObject ?: return
+        val ret = it.get("return", it)
+        if (JS.isNullish(ret)) return
+        var r = callValue(ret, it, emptyArray())
+        if (rec.async && r is JSObject) r = realm.awaitSync(r)   // for-await closes by awaiting return(); best effort without suspending
+        if (r !is JSObject) throw realm.typeError("Iterator result is not an object")
+    }
+
+    /** Iterate any iterable; [f] returns false to stop (closing the iterator). */
+    fun iterate(o: Any?, f: (Any?) -> Boolean) {
+        val rec = getIterator(o)
+        while (true) {
+            val v = iterStep(rec)
+            if (v === Hole) return
+            val cont = try { f(v) } catch (e: Throwable) { try { closeIter(rec) } catch (x: Throwable) {}; throw e }
+            if (!cont) { closeIter(rec); return }
+        }
+    }
+
+    private fun forInIter(o: Any?): ForInIter {
+        if (JS.isNullish(o)) return ForInIter(null, emptyList())
+        val obj = JS.toObject(o)
+        val keys = ArrayList<String>(); val seen = HashSet<String>()
+        var x: JSObject? = obj
+        var guard = 0
+        while (x != null && guard++ < 1000) {
+            for (k in x.ownKeys()) {
+                if (k !is String) continue
+                if (!seen.add(k)) continue
+                val p = x.getOwnProperty(k) ?: continue
+                if (p.enumerable) keys.add(k)
+            }
+            x = x.getProto()
+        }
+        return ForInIter(obj, keys)
+    }
+
+    // ---- finally machinery
+    /** For RETURN with pending finally handlers: returns finally pc or -1 to really return. */
+    private fun finallyForReturn(f: Frame, v: Any?): Int {
+        val hs = f.handlers
+        while (hs != null && hs.isNotEmpty()) {
+            val h = hs.removeAt(hs.size - 1)
+            f.scope = h.scope; f.scopeDepth = h.scopeDepth
+            if (h.type == 1) { val rec = f.stack[h.sp - 1]; f.sp = h.sp - 1; if (rec is IterRecord) closeIter(rec); continue }
+            f.sp = h.sp
+            if (h.finallyPc >= 0) { pendingPush(f, Completion(Completion.RETURN, v)); return h.finallyPc }
+        }
+        return -1
+    }
+
+    private fun jumpViaFinally(f: Frame, target: Int, hd: Int, sd: Int, st: Int): Int {
+        val hs = f.handlers
+        while (hs != null && hs.size > hd) {
+            val h = hs.removeAt(hs.size - 1)
+            f.scope = h.scope; f.scopeDepth = h.scopeDepth
+            if (h.type == 1) { val rec = f.stack[h.sp - 1]; f.sp = h.sp - 1; if (rec is IterRecord) closeIter(rec); continue }
+            f.sp = h.sp
+            if (h.finallyPc >= 0) { pendingPush(f, Completion(Completion.JUMP, null, target, hd, sd, st)); return h.finallyPc }
+        }
+        while (f.scopeDepth > sd) { f.scope = f.scope!!.parent; f.scopeDepth-- }
+        f.sp = st
+        return target
+    }
+
+    // ================================================================== generators
+    private fun startGenerator(fn: Closure, f: Frame): Any? {
+        val r = run(f)   // runs prologue until GEN_START
+        if (r !is Suspended) return r
+        val protoV = fn.get("prototype", fn)
+        val proto = if (protoV is JSObject) protoV else if (fn.code.isAsync) realm.asyncGeneratorProto else realm.generatorProto
+        if (fn.code.isAsync) return realm.newAsyncGenerator(proto, f)
+        val g = JSGenerator(proto, f)
+        f.generator = g
+        return g
+    }
+
+    /** Resume a generator: mode 0 next, 1 throw, 2 return. Returns iterator result object. */
+    fun resumeGenerator(g: JSGenerator, mode: Int, value: Any?): JSObject {
+        when (g.state) {
+            2 -> throw realm.typeError("Generator is already running")
+            3 -> return when (mode) { 1 -> throw JSException(value); 2 -> realm.iterResult(value, true); else -> realm.iterResult(Undefined, true) }
+            0 -> if (mode != 0) { g.state = 3; if (mode == 1) throw JSException(value); return realm.iterResult(value, true) }
+        }
+        g.state = 2
+        val f = g.frame
+        try {
+            val r = resumeFrame(f, mode, value)
+            if (r is Suspended) { g.state = 1; return if (r.value is RawIterResult) (r.value as RawIterResult).obj else realm.iterResult(r.value, false) }
+            g.state = 3
+            return realm.iterResult(r, true)
+        } catch (e: Throwable) { g.state = 3; throw e }
+    }
+
+    class RawIterResult(val obj: JSObject)
+
+    /** Continue a suspended frame with a value/throw/return. */
+    fun resumeFrame(f: Frame, mode: Int, value: Any?): Any? {
+        if (f.delegate != null) {
+            val r = delegateStep(f, value, mode)
+            if (r is Suspended) return r
+            if (r is DelegateReturn) { return completeReturn(f, r.value) }
+            f.push(r)
+            return run(f)
+        }
+        when (mode) {
+            0 -> { f.push(value); return run(f) }
+            1 -> {
+                val nf = unwind(f, f, value) ?: throw JSException(value)
+                return run(nf)
+            }
+            else -> return completeReturn(f, value)
+        }
+    }
+
+    private class DelegateReturn(val value: Any?)
+
+    private fun completeReturn(f: Frame, value: Any?): Any? {
+        val target = finallyForReturn(f, value)
+        if (target < 0) return value
+        f.pc = target
+        return run(f)
+    }
+
+    private fun isAsyncGeneratorFrame(f: Frame) = f.code.isAsync && f.code.isGenerator
+
+    /** yield* step. Returns Suspended (to yield), DelegateReturn (outer return), or the final value. */
+    private fun delegateStep(f: Frame, received: Any?, mode: Int): Any? {
+        val rec = f.delegate!!
+        val it = rec.iterator as JSObject
+        val asyncGen = isAsyncGeneratorFrame(f)
+        val res: Any?
+        when (mode) {
+            0 -> res = callValue(rec.next, it, arrayOf(received))
+            1 -> {
+                val th = it.get("throw", it)
+                if (JS.isNullish(th)) { f.delegate = null; closeIter(rec); throw realm.typeError("The iterator does not provide a 'throw' method") }
+                res = callValue(th, it, arrayOf(received))
+            }
+            else -> {
+                val rt = it.get("return", it)
+                if (JS.isNullish(rt)) { f.delegate = null; return DelegateReturn(received) }
+                res = callValue(rt, it, arrayOf(received))
+            }
+        }
+        if (asyncGen) {
+            // async generator delegation: await the result inside the driver
+            val awaited = realm.awaitSync(res)
+            return handleDelegateResult(f, awaited, mode)
+        }
+        return handleDelegateResult(f, res, mode)
+    }
+    private fun handleDelegateResult(f: Frame, res: Any?, mode: Int): Any? {
+        if (res !is JSObject) { f.delegate = null; throw realm.typeError("Iterator result ${JS.toStringSafe(res)} is not an object") }
+        if (JS.toBoolean(res.get("done", res))) {
+            f.delegate = null
+            val v = res.get("value", res)
+            if (mode == 2) return DelegateReturn(v)
+            return v
+        }
+        return Suspended(if (isAsyncGeneratorFrame(f)) res.get("value", res) else RawIterResult(res), false)
+    }
+
+    // ================================================================== async functions
+    private fun startAsync(f: Frame): Any? {
+        val cap = realm.newPromiseCapability()
+        asyncStep(f, cap, 0, Undefined, first = true)
+        return cap.promise
+    }
+
+    /** Drive an async function: run until await/completion. */
+    fun asyncStep(f: Frame, cap: PromiseCapability, mode: Int, value: Any?, first: Boolean = false) {
+        try {
+            val r = if (first) run(f) else resumeFrame(f, mode, value)
+            if (r is Suspended) {
+                realm.awaitValue(r.value, { v -> asyncStep(f, cap, 0, v) }, { e -> asyncStep(f, cap, 1, e) })
+            } else cap.resolve(r)
+        } catch (e: JSException) { cap.reject(e.value) }
+    }
+}
+
+/** Live import binding (modules). */
+class ImportBinding(val get: () -> Any?)
+
+/** Implemented by typed arrays for fast indexed access. */
+interface TypedArrayLike { fun getIndexed(i: Int): Any?; fun setIndexed(i: Int, v: Any?) }
+
+object Ops {
+    private val realm get() = Realm.current()
+
+    fun add(a: Any?, b: Any?): Any? {
+        val pa = if (a is JSObject) JS.toPrimitive(a) else a
+        val pb = if (b is JSObject) JS.toPrimitive(b) else b
+        if (pa is String || pb is String) {
+            if (pa is JSSymbol || pb is JSSymbol) throw realm.typeError("Cannot convert a Symbol value to a string")
+            return JS.toString(pa) + JS.toString(pb)
+        }
+        val na = JS.toNumeric(pa); val nb = JS.toNumeric(pb)
+        if (na is BigInteger && nb is BigInteger) return na.add(nb)
+        if (na is BigInteger || nb is BigInteger) throw realm.typeError("Cannot mix BigInt and other types, use explicit conversions")
+        return (na as Double) + (nb as Double)
+    }
+
+    fun arith(op: Int, a: Any?, b: Any?): Any? {
+        val na = JS.toNumeric(a); val nb = JS.toNumeric(b)
+        if (na is BigInteger || nb is BigInteger) {
+            if (na !is BigInteger || nb !is BigInteger) throw realm.typeError("Cannot mix BigInt and other types, use explicit conversions")
+            return when (op) {
+                Op.SUB -> na.subtract(nb); Op.MUL -> na.multiply(nb)
+                Op.DIV -> { if (nb.signum() == 0) throw realm.rangeError("Division by zero"); na.divide(nb) }
+                Op.MOD -> { if (nb.signum() == 0) throw realm.rangeError("Division by zero"); na.rem(nb) }
+                Op.EXP -> { if (nb.signum() < 0) throw realm.rangeError("Exponent must be non-negative"); na.pow(nb.toInt()) }
+                Op.BAND -> na.and(nb); Op.BOR -> na.or(nb); Op.BXOR -> na.xor(nb)
+                Op.SHL -> na.shiftLeft(nb.toInt()); Op.SHR -> na.shiftRight(nb.toInt())
+                Op.USHR -> throw realm.typeError("BigInts have no unsigned right shift, use >> instead")
+                else -> throw IllegalStateException()
+            }
+        }
+        val x = na as Double; val y = nb as Double
+        return when (op) {
+            Op.SUB -> x - y; Op.MUL -> x * y; Op.DIV -> x / y
+            Op.MOD -> if (y.isInfinite() && !x.isInfinite()) x else if (y == 0.0 || x.isInfinite() || x.isNaN() || y.isNaN()) Double.NaN else { val r = x % y; if (r == 0.0 && x < 0) -0.0 else r }
+            Op.EXP -> if (y.isNaN() || ((x == 1.0 || x == -1.0) && y.isInfinite())) Double.NaN else x.pow(y)
+            Op.BAND -> (JS.toInt32(x) and JS.toInt32(y)).toDouble()
+            Op.BOR -> (JS.toInt32(x) or JS.toInt32(y)).toDouble()
+            Op.BXOR -> (JS.toInt32(x) xor JS.toInt32(y)).toDouble()
+            Op.SHL -> (JS.toInt32(x) shl (JS.toInt32(y) and 31)).toDouble()
+            Op.SHR -> (JS.toInt32(x) shr (JS.toInt32(y) and 31)).toDouble()
+            Op.USHR -> ((JS.toInt32(x).toLong() and 0xFFFFFFFFL) ushr (JS.toInt32(y) and 31)).toDouble()
+            else -> throw IllegalStateException()
+        }
+    }
+
+    /** Abstract relational comparison a < b: returns 1 true, 0 false, -1 undefined (NaN). */
+    fun compare(a: Any?, b: Any?, leftFirst: Boolean): Int {
+        val pa: Any?; val pb: Any?
+        if (leftFirst) { pa = JS.toPrimitive(a, "number"); pb = JS.toPrimitive(b, "number") } else { pb = JS.toPrimitive(b, "number"); pa = JS.toPrimitive(a, "number") }
+        if (pa is String && pb is String) return if (pa < pb) 1 else 0
+        if (pa is BigInteger && pb is String) { val nb = JS.stringToBigInt(pb) ?: return -1; return if (pa < nb) 1 else 0 }
+        if (pa is String && pb is BigInteger) { val na = JS.stringToBigInt(pa) ?: return -1; return if (na < pb) 1 else 0 }
+        val na = JS.toNumeric(pa); val nb = JS.toNumeric(pb)
+        if (na is Double && nb is Double) { if (na.isNaN() || nb.isNaN()) return -1; return if (na < nb) 1 else 0 }
+        if (na is BigInteger && nb is BigInteger) return if (na < nb) 1 else 0
+        val x = if (na is BigInteger) java.math.BigDecimal(na) else { val d = na as Double; if (d.isNaN()) return -1; if (d.isInfinite()) return if (d < 0) 1 else 0; java.math.BigDecimal(d) }
+        val y = if (nb is BigInteger) java.math.BigDecimal(nb) else { val d = nb as Double; if (d.isNaN()) return -1; if (d.isInfinite()) return if (d > 0) 1 else 0; java.math.BigDecimal(d) }
+        return if (x < y) 1 else 0
+    }
+}

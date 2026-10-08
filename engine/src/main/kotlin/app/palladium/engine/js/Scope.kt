@@ -1,0 +1,390 @@
+package app.palladium.engine.js
+
+class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
+    var captured = false
+    var slot = -1
+    var used = false
+    val lexical get() = kind == "let" || kind == "const" || kind == "class"
+    val isConst get() = kind == "const" || kind == "fnname-const"
+}
+
+/** Static scope. kinds: function, block, catch, class, global, module, eval, with, for */
+class ScopeInfo(val kind: String, val parent: ScopeInfo?, val fn: FuncNode?) {
+    val vars = LinkedHashMap<String, VarInfo>()
+    /** Name-based (dynamic) access required: direct eval or with in scope. */
+    var dynamic = false
+    var runtime = false
+    var size = 0
+    val funcDecls = ArrayList<FuncNode>()
+    /** True if this block scope's bindings are captured inside a loop body (needs per-iteration copy). */
+    var strict = false
+    val isFunctionScope get() = kind == "function" || kind == "global" || kind == "module" || kind == "eval"
+
+    fun declare(name: String, kind: String): VarInfo {
+        val ex = vars[name]
+        if (ex != null) {
+            if (kind == "function" && (ex.kind == "var" || ex.kind == "function" || ex.kind == "param")) { ex.kind = if (ex.kind == "param") "param" else "function"; return ex }
+            return ex
+        }
+        val v = VarInfo(name, kind, this); vars[name] = v; return v
+    }
+    fun functionScope(): ScopeInfo { var s: ScopeInfo = this; while (!s.isFunctionScope && s.parent != null) s = s.parent!!; return s }
+    fun names(): Array<String> { val a = arrayOfNulls<String>(size); for (v in vars.values) if (v.captured && v.slot >= 0 && v.slot < size) a[v.slot] = v.name; return Array(size) { a[it] ?: "" } }
+}
+
+/** Runtime environment record for captured / dynamic bindings. */
+open class Scope(@JvmField val parent: Scope?, @JvmField val slots: Array<Any?>, @JvmField val info: ScopeInfo?) {
+    /** Bindings created at runtime by sloppy direct eval. */
+    var extra: HashMap<String, Any?>? = null
+    fun copy(): Scope = Scope(parent, slots.copyOf(), info).also { it.extra = extra?.let { e -> HashMap(e) } }
+}
+class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, emptyArray(), null)
+
+/**
+ * Scope analysis: declarations, resolution, captured-variable marking.
+ * Pseudo-variables per non-arrow function: "this", "new.target", "%home", "arguments", "%fn".
+ */
+class Analyzer(private val program: Program, private val evalParent: ScopeInfo? = null, private val evalStrict: Boolean = false) {
+    private val refs = ArrayList<Pair<Ident, ScopeInfo>>()
+    private val collected = ArrayList<ScopeInfo>()
+    private fun mk(kind: String, parent: ScopeInfo?, fn: FuncNode?): ScopeInfo = ScopeInfo(kind, parent, fn).also { collected.add(it) }
+
+    fun run(): ScopeInfo {
+        val kind = when { evalParent != null -> "eval"; program.isModule -> "module"; else -> "global" }
+        val root = mk(kind, evalParent, null)
+        root.strict = program.strict || evalStrict
+        program.scope = root
+        hoistVars(program.body, root)
+        declareLexical(program.body, root)
+        for (s in program.body) visit(s, root)
+        resolveAll()
+        return root
+    }
+
+    // ------------------------------------------------------------------ declarations
+    private fun hoistVars(body: List<Node>, fnScope: ScopeInfo) {
+        fun boundNames(p: Node, out: MutableList<String>) {
+            when (p) {
+                is Ident -> out.add(p.name)
+                is AssignPattern -> boundNames(p.target, out)
+                is ArrayPattern -> { p.elements.forEach { it?.let { e -> boundNames(e, out) } }; p.rest?.let { boundNames(it, out) } }
+                is ObjectPattern -> { p.props.forEach { boundNames(it.value, out) }; p.rest?.let { boundNames(it, out) } }
+                is Spread -> boundNames(p.arg, out)
+                else -> {}
+            }
+        }
+        fun walk(n: Node?, topLevel: Boolean) {
+            when (n) {
+                null -> {}
+                is VarDecl -> if (n.kind == "var") n.decls.forEach { d -> val names = ArrayList<String>(); boundNames(d.target, names); names.forEach { fnScope.declare(it, "var") } }
+                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null) fnScope.declare(n.fn.name!!, "var") // Annex B block function
+                is If -> { walk(n.cons, false); walk(n.alt, false) }
+                is For -> { walk(n.init, false); walk(n.body, false) }
+                is ForIn -> { walk(n.left, false); walk(n.body, false) }
+                is ForOf -> { walk(n.left, false); walk(n.body, false) }
+                is While -> walk(n.body, false)
+                is DoWhile -> walk(n.body, false)
+                is Block -> n.body.forEach { walk(it, false) }
+                is Try -> { walk(n.block, false); walk(n.handler, false); walk(n.finalizer, false) }
+                is Switch -> n.cases.forEach { c -> c.body.forEach { walk(it, false) } }
+                is Labeled -> walk(n.body, topLevel)
+                is With -> walk(n.body, false)
+                is ExportNamed -> walk(n.decl, topLevel)
+                else -> {}
+            }
+        }
+        body.forEach { walk(it, true) }
+    }
+
+    private fun boundNames(p: Node): List<String> {
+        val out = ArrayList<String>()
+        fun b(p: Node) { when (p) { is Ident -> out.add(p.name); is AssignPattern -> b(p.target); is ArrayPattern -> { p.elements.forEach { it?.let(::b) }; p.rest?.let(::b) }; is ObjectPattern -> { p.props.forEach { b(it.value) }; p.rest?.let(::b) }; is Spread -> b(p.arg); else -> {} } }
+        b(p); return out
+    }
+
+    /** Declare let/const/class and function declarations of a statement list into [s]. */
+    private fun declareLexical(body: List<Node>, s: ScopeInfo) {
+        for (n0 in body) {
+            var n = n0
+            while (n is Labeled) n = n.body
+            if (n is ExportNamed && n.decl != null) n = n.decl!!
+            if (n is ExportDefault) {
+                val e = n.expr
+                if (e is FuncDecl) { val nm = e.fn.name ?: "*default*"; if (e.fn.name == null) e.fn.name = "default"; s.declare(if (e.fn.name == "default" && nm == "*default*") "*default*" else nm, "function"); s.funcDecls.add(e.fn); if (nm == "*default*") e.fn.name = "default" }
+                else if (e is ClassDecl) s.declare(e.cls.name ?: "*default*", "let")
+                else s.declare("*default*", "const")
+                continue
+            }
+            when (n) {
+                is VarDecl -> if (n.kind != "var") n.decls.forEach { d -> boundNames(d.target).forEach { s.declare(it, n.kind) } }
+                is ClassDecl -> n.cls.name?.let { s.declare(it, "class") }
+                is FuncDecl -> { val nm = n.fn.name ?: continue; if (s.isFunctionScope) s.declare(nm, "function") else s.declare(nm, "let").kind = "blockfn"; s.funcDecls.add(n.fn) }
+                is ImportDecl -> n.specs.forEach { s.declare(it.local, "import") }
+                else -> {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ traversal
+    private fun visitFunction(fn: FuncNode, outer: ScopeInfo) {
+        val fs = mk("function", outer, fn)
+        fs.strict = fn.strict || outer.strict
+        fn.strict = fs.strict
+        fn.scope = fs
+        if (!fn.isArrow) {
+            fs.declare("this", "this"); fs.declare("new.target", "this"); fs.declare("%home", "this"); fs.declare("arguments", "arguments")
+            if (fn.isExpression && fn.name != null && fn.kind == "normal") fs.declare("%fnname:" + fn.name, "this")
+        }
+        for (p in fn.params) boundNames(p).forEach { fs.declare(it, "param") }
+        // named function expression binding
+        if (fn.isExpression && fn.name != null && !fs.vars.containsKey(fn.name!!)) fs.declare(fn.name!!, "fnname")
+        hoistVars(fn.body, fs)
+        declareLexical(fn.body, fs)
+        for (p in fn.params) visitPattern(p, fs)
+        for (s in fn.body) visit(s, fs)
+        if (fn.exprBody == null) {}
+    }
+
+    private fun visitPattern(p: Node, s: ScopeInfo) {
+        when (p) {
+            is Ident -> ref(p, s)
+            is AssignPattern -> { visitPattern(p.target, s); visit(p.default, s) }
+            is ArrayPattern -> { p.elements.forEach { it?.let { e -> visitPattern(e, s) } }; p.rest?.let { visitPattern(it, s) } }
+            is ObjectPattern -> { p.props.forEach { if (it.computed) visit(it.key, s); visitPattern(it.value, s) }; p.rest?.let { visitPattern(it, s) } }
+            is Spread -> visitPattern(p.arg, s)
+            else -> visit(p, s)
+        }
+    }
+
+    private fun ref(id: Ident, s: ScopeInfo) { refs.add(id to s) }
+
+    /** Mark pseudo variable use ("this", "arguments", ...) resolving through arrows. */
+    private fun usePseudo(name: String, s: ScopeInfo, node: Node) {
+        val id = Ident(name); id.line = node.line
+        pseudoRefs[node] = id
+        refs.add(id to s)
+    }
+    val pseudoRefs = java.util.IdentityHashMap<Node, Ident>()
+    /** The implicit `this` reference made by each `super` expression. */
+    val superThis = java.util.IdentityHashMap<Node, Ident>()
+
+    private fun visitBlock(body: List<Node>, parent: ScopeInfo, kind: String = "block"): ScopeInfo {
+        val bs = mk(kind, parent, parent.fn)
+        bs.strict = parent.strict
+        declareLexical(body, bs)
+        for (st in body) visit(st, bs)
+        return bs
+    }
+
+    fun visit(n: Node?, s: ScopeInfo) {
+        when (n) {
+            null -> {}
+            is Ident -> ref(n, s)
+            is NumLit, is StrLit, is BoolLit, is NullLit, is RegexLit, is BigIntLit, is Empty, is Debugger, is Break, is Continue -> {}
+            is ThisExpr -> usePseudo("this", s, n)
+            is SuperExpr -> { usePseudo("%home", s, n); val ti = Ident("this"); ti.line = n.line; superThis[n] = ti; refs.add(ti to s) }
+            is MetaProp -> if (n.meta == "new") usePseudo("new.target", s, n)
+            is TemplateLit -> n.exprs.forEach { visit(it, s) }
+            is TaggedTemplate -> { visit(n.tag, s); visit(n.quasi, s) }
+            is ArrayLit -> n.elements.forEach { visit(it, s) }
+            is ObjectLit -> n.props.forEach { p -> if (p.computed) visit(p.key, s); visit(p.value, s) }
+            is PropNode -> { if (n.computed) visit(n.key, s); visit(n.value, s) }
+            is FuncExpr -> visitFunction(n.fn, s)
+            is FuncDecl -> visitFunction(n.fn, s)
+            is ClassExpr -> visitClass(n.cls, s)
+            is ClassDecl -> { n.cls.name?.let { ref(Ident(it), s) }; visitClass(n.cls, s) }
+            is Unary -> { visit(n.arg, s); if (n.op == "typeof" && n.arg is Ident) {} }
+            is Update -> visit(n.arg, s)
+            is Binary -> { visit(n.left, s); visit(n.right, s) }
+            is Logical -> { visit(n.left, s); visit(n.right, s) }
+            is Assign -> { if (n.target is Ident) ref(n.target, s) else visitPattern(n.target, s); visit(n.value, s) }
+            is Cond -> { visit(n.test, s); visit(n.cons, s); visit(n.alt, s) }
+            is Call -> {
+                visit(n.callee, s); n.args.forEach { visit(it, s) }
+                if (n.callee is Ident && n.callee.name == "eval") markDirectEval(s)
+                if (n.callee is SuperExpr) usePseudo("new.target", s, Ident("nt"))
+            }
+            is New -> { visit(n.callee, s); n.args.forEach { visit(it, s) } }
+            is Member -> { visit(n.obj, s); if (n.computed || n.prop is PrivateName) visit(n.prop, s) }
+            is PrivateName -> ref(Ident("#" + n.name), s)
+            is PrivateIn -> { ref(Ident("#" + n.name), s); visit(n.right, s) }
+            is OptChain -> visit(n.expr, s)
+            is Seq -> n.exprs.forEach { visit(it, s) }
+            is Spread -> visit(n.arg, s)
+            is Yield -> visit(n.arg, s)
+            is Await -> visit(n.arg, s)
+            is ImportCall -> visit(n.source, s)
+            is ArrayPattern, is ObjectPattern, is AssignPattern -> visitPattern(n, s)
+            is PatProp -> visitPattern(n, s)
+            is VarDecl -> n.decls.forEach { d -> visitPattern(d.target, s); visit(d.init, s) }
+            is Declarator -> { visitPattern(n.target, s); visit(n.init, s) }
+            is Return -> visit(n.arg, s)
+            is If -> { visit(n.test, s); visitSub(n.cons, s); visitSub(n.alt, s) }
+            is For -> {
+                val fsc = mk("for", s, s.fn); fsc.strict = s.strict
+                val init = n.init
+                if (init is VarDecl && init.kind != "var") init.decls.forEach { d -> boundNames(d.target).forEach { fsc.declare(it, init.kind) } }
+                n.scope = fsc
+                visit(n.init, fsc); visit(n.test, fsc); visit(n.update, fsc); visitSub(n.body, fsc)
+            }
+            is ForIn -> { val fsc = forHead(n.left, s); n.scope = fsc; visit(n.right, fsc); visitLeft(n.left, fsc); visitSub(n.body, fsc) }
+            is ForOf -> { val fsc = forHead(n.left, s); n.scope = fsc; visit(n.right, fsc); visitLeft(n.left, fsc); visitSub(n.body, fsc) }
+            is While -> { visit(n.test, s); visitSub(n.body, s) }
+            is DoWhile -> { visitSub(n.body, s); visit(n.test, s) }
+            is Throw -> visit(n.arg, s)
+            is Try -> {
+                n.block.scope = visitBlock(n.block.body, s)
+                if (n.handler != null) {
+                    val cs = mk("catch", s, s.fn); cs.strict = s.strict
+                    n.param?.let { p -> boundNames(p).forEach { cs.declare(it, "let") }; visitPattern(p, cs) }
+                    n.catchScope = cs
+                    n.handler.scope = visitBlock(n.handler.body, cs)
+                }
+                n.finalizer?.let { it.scope = visitBlock(it.body, s) }
+            }
+            is Switch -> {
+                visit(n.disc, s)
+                val bs = mk("block", s, s.fn); bs.strict = s.strict
+                val all = n.cases.flatMap { it.body }
+                declareLexical(all, bs)
+                n.scope = bs
+                n.cases.forEach { c -> visit(c.test, bs); c.body.forEach { visit(it, bs) } }
+            }
+            is Labeled -> visitSub(n.body, s)
+            is Block -> n.scope = visitBlock(n.body, s)
+            is ExprStmt -> visit(n.expr, s)
+            is With -> {
+                visit(n.obj, s)
+                val ws = mk("with", s, s.fn); ws.dynamic = true; ws.strict = s.strict
+                markDynamic(s)
+                visitSub(n.body, ws)
+            }
+            is ImportDecl -> {}
+            is ExportNamed -> { visit(n.decl, s); if (n.source == null) n.specs.forEach { ref(Ident(it.local), s) } }
+            is ExportDefault -> { val e = n.expr; if (e is FuncDecl) visitFunction(e.fn, s) else if (e is ClassDecl) visitClass(e.cls, s) else visit(e, s) }
+            is ExportAll -> {}
+            is SwitchCase -> {}
+            is ClassMember -> {}
+            is ImportSpec, is ExportSpec, is Program -> {}
+            else -> {}
+        }
+    }
+
+    private fun visitSub(n: Node?, s: ScopeInfo) {
+        if (n is FuncDecl || n is ClassDecl || (n is VarDecl && n.kind != "var")) {
+            // single-statement position declaration: give it its own block scope
+            val b = Block(listOf(n)); b.scope = visitBlock(b.body, s)
+            subBlocks[n] = b
+            return
+        }
+        visit(n, s)
+    }
+    val subBlocks = java.util.IdentityHashMap<Node, Block>()
+
+    private fun forHead(left: Node, s: ScopeInfo): ScopeInfo {
+        val fsc = mk("for", s, s.fn); fsc.strict = s.strict
+        if (left is VarDecl && left.kind != "var") left.decls.forEach { d -> boundNames(d.target).forEach { fsc.declare(it, left.kind) } }
+        return fsc
+    }
+    private fun visitLeft(left: Node, s: ScopeInfo) { if (left is VarDecl) left.decls.forEach { visitPattern(it.target, s) } else visitPattern(left, s) }
+
+    private fun visitClass(c: ClassNode, outer: ScopeInfo) {
+        c.superClass?.let { visit(it, outer) }
+        val cs = mk("class", outer, outer.fn); cs.strict = true
+        c.scope = cs
+        c.name?.let { cs.declare(it, "const") }
+        for (m in c.members) if (m.isPrivate) {
+            val nm = "#" + (m.key as PrivateName).name
+            cs.declare(nm, "const")
+        }
+        cs.declare("%class", "const")
+        for (m in c.members) {
+            if (m.computed) visit(m.key, cs)
+            val v = m.value
+            if (v is FuncExpr) {
+                v.fn.classNode = c
+                visitFunction(v.fn, cs)
+            }
+        }
+    }
+
+    private fun markDirectEval(s: ScopeInfo) {
+        var x: ScopeInfo? = s
+        while (x != null) { x.dynamic = true; x = x.parent }
+    }
+    private fun markDynamic(s: ScopeInfo) {
+        // variables of enclosing scopes must be addressable by name from within the with body
+        var x: ScopeInfo? = s
+        while (x != null) { x.dynamic = true; x = x.parent }
+    }
+
+    // ------------------------------------------------------------------ resolution
+    class Resolution(val kind: Int, val v: VarInfo?) // kind 0=var 1=global 2=dynamic
+    val resolutions = java.util.IdentityHashMap<Ident, Resolution>()
+
+    private fun resolveAll() {
+        for ((id, s) in refs) resolutions[id] = resolve(id.name, s, true)
+        assignSlots(program.scope!!)
+    }
+
+    fun resolve(name: String, from: ScopeInfo, mark: Boolean): Resolution {
+        var s: ScopeInfo? = from
+        var crossedFn = false
+        var dynamic = false
+        while (s != null) {
+            if (s.kind == "with") dynamic = true
+            val v = s.vars[name]
+            if (v != null) {
+                if (mark) v.used = true
+                if (s.kind == "global") return Resolution(if (dynamic) 2 else 1, v)
+                if (mark && (crossedFn || dynamic || s.dynamic)) v.captured = true
+                return if (dynamic) Resolution(2, v) else Resolution(0, v)
+            }
+            if (s.dynamic && (s.kind == "function" || s.kind == "eval")) dynamic = true
+            if (s.kind == "function") crossedFn = true
+            s = s.parent
+        }
+        return Resolution(if (dynamic) 2 else 1, null)
+    }
+
+    /** Assign registers (per function) and runtime slots (per scope). */
+    private fun assignSlots(root: ScopeInfo) {
+        // gather all scopes by walking vars' scopes from refs and declarations; simplest: traverse AST-owned scopes recorded during visit
+        for (s in allScopes) {
+            if (s.dynamic) for (v in s.vars.values) v.captured = true
+        }
+        val regCounter = java.util.IdentityHashMap<FuncNode?, IntArray>()
+        for (s in allScopes) {
+            var n = 0
+            for (v in s.vars.values) {
+                if (s.kind == "global") continue
+                if (v.captured) v.slot = n++
+                else { val c = regCounter.getOrPut(s.fn) { IntArray(1) }; v.slot = c[0]++ }
+            }
+            s.size = n
+            s.runtime = n > 0 || s.dynamic || s.kind == "with"
+        }
+        for ((fn, c) in regCounter) if (fn != null) fn.registerCount = c[0]
+        topRegisters = regCounter[null]?.get(0) ?: 0
+    }
+    var topRegisters = 0
+
+    /** Analyze a function created after the main pass (synthesized default constructors). */
+    fun analyzeFunction(fn: FuncNode, outer: ScopeInfo) {
+        val before = refs.size
+        val beforeScopes = collected.size
+        visit(FuncExpr(fn), outer)
+        for (i in before until refs.size) { val (id, s) = refs[i]; resolutions[id] = resolve(id.name, s, true) }
+        val newScopes = collected.subList(beforeScopes, collected.size).toList()
+        val counter = IntArray(1)
+        for (s in newScopes) {
+            var n = 0
+            for (v in s.vars.values) { if (s.dynamic) v.captured = true; if (v.captured) v.slot = n++ else v.slot = counter[0]++ }
+            s.size = n; s.runtime = n > 0 || s.dynamic
+        }
+        fn.registerCount = counter[0]
+    }
+
+    private val allScopes: List<ScopeInfo> get() = collected
+
+}
