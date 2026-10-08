@@ -25,6 +25,7 @@ fun main(args: Array<String>) {
     val dw = args.getOrNull(2)?.toDouble() ?: 412.0
     val maxH = args.getOrNull(3)?.toDouble() ?: 2400.0
     val page = Page(AwtPlatform, HttpClient())
+    page.javascriptEnabled = System.getenv("PALLADIUM_JS") == "1"
     page.deviceWidth = dw; page.deviceHeight = 900.0
     val t0 = System.currentTimeMillis()
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)
