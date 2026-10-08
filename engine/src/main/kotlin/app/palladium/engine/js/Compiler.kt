@@ -158,6 +158,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun pseudo(node: Node): Analyzer.Resolution? = an.pseudoRefs[node]?.let { an.resolutions[it] }
 
+    private fun loadSuperThis(sup: Node) {
+        val r = an.superThis[sup]?.let { an.resolutions[it] }
+        if (r == null || r.v == null || r.kind != 0) { c.emit(Op.LOAD_THIS_RAW); return }
+        loadRes("this", r)
+    }
+
     private fun loadThis(node: Node) {
         val r = pseudo(node)
         if (r == null || r.v == null || r.kind != 0) { c.emit(Op.LOAD_THIS_RAW); return }
@@ -565,7 +571,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val tmp = c.temp()
         c.emit(Op.STORE_REG, tmp)
         if (m.obj is SuperExpr) {
-            loadHome(m.obj); loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[m.obj] })
+            loadHome(m.obj); loadSuperThis(m.obj)
             if (m.computed) { expr(m.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_SUPER_ELEM) }
             else { c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_SUPER, c.const((m.prop as Ident).name)) }
             c.emit(Op.POP); return
@@ -788,7 +794,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun compoundSuper(m: Member, apply: () -> Unit) {
         val tmp = c.temp()
-        loadHome(m.obj); loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[m.obj] })
+        loadHome(m.obj); loadSuperThis(m.obj)
         if (m.computed) {
             expr(m.prop); c.emit(Op.TO_PROPKEY)
             val k = c.temp(); c.emit(Op.STORE_REG, k)
@@ -818,7 +824,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 is Ident -> { expr(e.value); nameAnon(e.value, t.name); c.emit(Op.DUP); storeBinding(t.name, c.scope, false, t) }
                 is Member -> {
                     if (t.obj is SuperExpr) {
-                        loadHome(t.obj); loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[t.obj] })
+                        loadHome(t.obj); loadSuperThis(t.obj)
                         if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); expr(e.value); c.emit(Op.SET_SUPER_ELEM) } else { expr(e.value); c.emit(Op.SET_SUPER, c.const((t.prop as Ident).name)) }
                         return
                     }
@@ -880,7 +886,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     /** Member access; if exits != null we are inside an optional chain. */
     private fun member(m: Member, exits: ArrayList<Int>?) {
         if (m.obj is SuperExpr) {
-            loadHome(m.obj); loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[m.obj] })
+            loadHome(m.obj); loadSuperThis(m.obj)
             if (m.computed) { expr(m.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.GET_SUPER_ELEM) } else c.emit(Op.GET_SUPER, c.const((m.prop as Ident).name))
             return
         }
@@ -913,9 +919,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun calleeAndThis(callee: Node, exits: ArrayList<Int>? = null) {
         when {
             callee is Member && callee.obj is SuperExpr -> {
-                loadHome(callee.obj); loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[callee.obj] })
+                loadHome(callee.obj); loadSuperThis(callee.obj)
                 if (callee.computed) { expr(callee.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.GET_SUPER_ELEM) } else c.emit(Op.GET_SUPER, c.const((callee.prop as Ident).name))
-                loadThis(Ident("this").also { an.pseudoRefs[it] = an.pseudoRefs[callee.obj] })
+                loadSuperThis(callee.obj)
             }
             callee is Member -> {
                 if (exits != null) chainExprInner(callee.obj, exits) else expr(callee.obj)
@@ -937,7 +943,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.SUPER_CALL_ARRAY) }
             else { for (a in e.args) expr(a); c.emit(Op.SUPER_CALL, e.args.size) }
             // bind this
-            val thisRes = an.pseudoRefs.entries.firstOrNull { it.key === e.callee }?.value?.let { an.resolutions[it] }
+            val thisRes = an.superThis[e.callee]?.let { an.resolutions[it] }
             c.emit(Op.DUP)
             if (thisRes != null && thisRes.v != null && thisRes.kind == 0) {
                 val v = thisRes.v

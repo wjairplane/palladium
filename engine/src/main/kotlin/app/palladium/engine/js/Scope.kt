@@ -165,6 +165,8 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         refs.add(id to s)
     }
     val pseudoRefs = java.util.IdentityHashMap<Node, Ident>()
+    /** The implicit `this` reference made by each `super` expression. */
+    val superThis = java.util.IdentityHashMap<Node, Ident>()
 
     private fun visitBlock(body: List<Node>, parent: ScopeInfo, kind: String = "block"): ScopeInfo {
         val bs = mk(kind, parent, parent.fn)
@@ -180,7 +182,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             is Ident -> ref(n, s)
             is NumLit, is StrLit, is BoolLit, is NullLit, is RegexLit, is BigIntLit, is Empty, is Debugger, is Break, is Continue -> {}
             is ThisExpr -> usePseudo("this", s, n)
-            is SuperExpr -> { usePseudo("%home", s, n); usePseudo("this", s, Ident("this")) }
+            is SuperExpr -> { usePseudo("%home", s, n); val ti = Ident("this"); ti.line = n.line; superThis[n] = ti; refs.add(ti to s) }
             is MetaProp -> if (n.meta == "new") usePseudo("new.target", s, n)
             is TemplateLit -> n.exprs.forEach { visit(it, s) }
             is TaggedTemplate -> { visit(n.tag, s); visit(n.quasi, s) }
@@ -203,7 +205,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 if (n.callee is SuperExpr) usePseudo("new.target", s, Ident("nt"))
             }
             is New -> { visit(n.callee, s); n.args.forEach { visit(it, s) } }
-            is Member -> { visit(n.obj, s); if (n.computed) visit(n.prop, s) }
+            is Member -> { visit(n.obj, s); if (n.computed || n.prop is PrivateName) visit(n.prop, s) }
             is PrivateName -> ref(Ident("#" + n.name), s)
             is PrivateIn -> { ref(Ident("#" + n.name), s); visit(n.right, s) }
             is OptChain -> visit(n.expr, s)
