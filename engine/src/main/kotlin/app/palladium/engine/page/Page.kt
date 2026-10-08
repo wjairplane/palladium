@@ -32,6 +32,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var darkMode = false
     var onInvalidate: (() -> Unit)? = null
     var dirty = true
+    /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
+    var javascriptEnabled = false
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
 
@@ -64,6 +66,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
+        if (javascriptEnabled) ScriptRunner(this).run()
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
         collectStylesheets()
         prefetchImages()
