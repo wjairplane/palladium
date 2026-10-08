@@ -126,7 +126,13 @@ object DomBindings {
         getter(docProto, "body") { t, _, _ -> wrap((self(t) as Document).body) }
         getter(docProto, "head") { t, _, _ -> wrap((self(t) as Document).head) }
         getter(docProto, "URL") { t, _, _ -> (self(t) as Document).url }
-        accessor(docProto, "title", { t, _, _ -> (self(t) as Document).title ?: "" }) { t, a, _ -> (self(t) as Document).title = str(a.arg(0)); Undefined }
+        fun titleEl(d: Document) = d.getElementsByTagName("title").firstOrNull()
+        accessor(docProto, "title", { t, _, _ -> (self(t) as Document).let { d -> titleEl(d)?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: "" } }) { t, a, _ ->
+            val d = self(t) as Document
+            val te = titleEl(d) ?: d.head?.let { h -> d.createElement("title").also { h.appendChild(it) } }
+            te?.let { e -> e.children.toList().forEach { e.removeChild(it) }; e.appendChild(d.createTextNode(str(a.arg(0)))) }
+            Undefined
+        }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
         method(docProto, "createElement", 1) { t, a, _ -> wrap((self(t) as Document).createElement(str(a.arg(0)))) }
