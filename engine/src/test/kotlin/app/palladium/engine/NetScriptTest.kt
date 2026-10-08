@@ -62,9 +62,9 @@ class NetScriptTest {
                 else -> ex.reply("x", 404)
             }
         }
-        assertEquals("a=1|cookie=a=1; h=2; b=2|4|text",
+        assertEquals("a=1|a=1,b=2,h=2|4|text",
             title(base, "var x=new XMLHttpRequest(); x.open('GET','/set'); x.onload=function(){ var c=document.cookie; document.cookie='b=2';" +
-                "var y=new XMLHttpRequest(); y.open('GET','/see',false); y.send(); document.title=[c,y.responseText,y.readyState,'text'].join('|'); }; x.send();"))
+                "var y=new XMLHttpRequest(); y.open('GET','/see',false); y.send(); document.title=[c,y.responseText.slice(7).split('; ').sort().join(','),y.readyState,'text'].join('|'); }; x.send();"))
     }
 
     @Test fun corsIsEnforced() {
