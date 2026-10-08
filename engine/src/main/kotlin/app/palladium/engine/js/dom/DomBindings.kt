@@ -36,7 +36,9 @@ object DomBindings {
         }
     }
 
-    fun install(r: Realm, doc: Document) = with(r) {
+    class Host(val hub: EventHub, val wrap: (Node?) -> Any?) { var readyState = "loading" }
+
+    fun install(r: Realm, doc: Document): Host = with(r) {
         val nodeProto = JSObject(objectProto)
         val elementProto = JSObject(nodeProto)
         val textProto = JSObject(nodeProto)
@@ -59,6 +61,11 @@ object DomBindings {
             val all = when (root) { is Element -> root.descendants(); else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
+
+        val hub = EventHub(r, ::wrap)
+        hub.install()
+        hub.installTargetMethods(nodeProto)
+        val host = Host(hub, ::wrap)
 
         // ---- Node
         getter(nodeProto, "nodeType") { t, _, _ -> self(t).nodeType.toDouble() }
@@ -133,6 +140,8 @@ object DomBindings {
             te?.let { e -> e.children.toList().forEach { e.removeChild(it) }; e.appendChild(d.createTextNode(str(a.arg(0)))) }
             Undefined
         }
+        getter(docProto, "readyState") { _, _, _ -> host.readyState }
+        method(docProto, "createEvent", 1) { _, a, _ -> hub.create("", false, false, JS.toStringSafe(a.arg(0)).removeSuffix("s").let { if (it == "Event" || it == "Events") "Event" else it }) }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
         method(docProto, "createElement", 1) { t, a, _ -> wrap((self(t) as Document).createElement(str(a.arg(0)))) }
@@ -143,5 +152,6 @@ object DomBindings {
         global.defineData("document", wrap(doc), PWC)
         global.defineData("window", global, PWC)
         global.defineData("self", global, PWC)
+        host
     }
 }
