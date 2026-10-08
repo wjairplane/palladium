@@ -191,6 +191,7 @@ class MainActivity : Activity(), TabListener {
         t.private = private
         t.searchTemplate = store.searchEngine
         t.darkMode = store.darkMode
+        t.javascriptEnabled = store.javascript
         t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
         t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
@@ -263,6 +264,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         m.menu.add(0, 6, 0, "Find in page"); m.menu.add(0, 7, 0, "Share")
         m.menu.add(0, 8, 0, "Desktop site").apply { isCheckable = true; isChecked = store.desktopMode }
         m.menu.add(0, 9, 0, "Dark pages").apply { isCheckable = true; isChecked = store.darkMode }
+        m.menu.add(0, 12, 0, "JavaScript (experimental)").apply { isCheckable = true; isChecked = store.javascript }
         m.menu.add(0, 10, 0, "View source"); m.menu.add(0, 11, 0, "Settings")
         m.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -275,6 +277,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 7 -> t?.let { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.url).putExtra(Intent.EXTRA_SUBJECT, it.title), "Share")) }
                 8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient().userAgent; onViewportChanged(); t?.reload() }
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
+                12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
                 10 -> t?.let { val u = it.url; newTab(null).also { nt -> nt.load("data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(it), "UTF-8").replace("+", "%20")) } }
                 11 -> showSettings()
             }
