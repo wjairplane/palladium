@@ -1,0 +1,300 @@
+package app.palladium.engine.js
+
+import java.math.BigInteger
+
+class PromiseCapability(val promise: JSObject, val resolveFn: Any?, val rejectFn: Any?, val realm: Realm) {
+    fun resolve(v: Any?) { realm.call(resolveFn, Undefined, arrayOf(v)) }
+    fun reject(v: Any?) { realm.call(rejectFn, Undefined, arrayOf(v)) }
+}
+
+fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
+
+/** A JavaScript realm: global object, intrinsics, job queue. */
+class Realm {
+    companion object {
+        private val tl = ThreadLocal<Realm?>()
+        fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
+        fun currentOrNull(): Realm? = tl.get()
+        fun enter(r: Realm): Realm? { val p = tl.get(); tl.set(r); return p }
+        fun leave(p: Realm?) { tl.set(p) }
+    }
+
+    val vm = VM(this)
+
+    // ---- intrinsics
+    val objectProto = JSObject(null)
+    val functionProto: JSFunctionBase = NativeFunction(objectProto, "", 0) { _, _, _ -> Undefined }
+    val arrayProto = JSArray(objectProto)
+    val stringProto = JSBoxed(objectProto, "")
+    val numberProto = JSBoxed(objectProto, 0.0)
+    val booleanProto = JSBoxed(objectProto, false)
+    val symbolProto = JSObject(objectProto)
+    val bigintProto = JSObject(objectProto)
+    val errorProto = JSObject(objectProto)
+    val typeErrorProto = JSObject(errorProto)
+    val rangeErrorProto = JSObject(errorProto)
+    val referenceErrorProto = JSObject(errorProto)
+    val syntaxErrorProto = JSObject(errorProto)
+    val evalErrorProto = JSObject(errorProto)
+    val uriErrorProto = JSObject(errorProto)
+    val aggregateErrorProto = JSObject(errorProto)
+    val iteratorProto = JSObject(objectProto)
+    val asyncIteratorProto = JSObject(objectProto)
+    val arrayIteratorProto = JSObject(iteratorProto)
+    val generatorProto = JSObject(iteratorProto)
+    val asyncGeneratorProto = JSObject(asyncIteratorProto)
+    val generatorFunctionProto = JSObject(functionProto)
+    val asyncFunctionProto = JSObject(functionProto)
+    val asyncGeneratorFunctionProto = JSObject(functionProto)
+    val promiseProto = JSObject(objectProto)
+    val regexpProto = JSObject(objectProto)
+    val global = JSObject(objectProto)
+    val globalLex = HashMap<String, Array<Any?>>()   // name -> [value, isConst]
+
+    // well-known symbols
+    val symIterator = JSSymbol("Symbol.iterator")
+    val symAsyncIterator = JSSymbol("Symbol.asyncIterator")
+    val symHasInstance = JSSymbol("Symbol.hasInstance")
+    val symToPrimitive = JSSymbol("Symbol.toPrimitive")
+    val symToStringTag = JSSymbol("Symbol.toStringTag")
+    val symUnscopables = JSSymbol("Symbol.unscopables")
+    val symSpecies = JSSymbol("Symbol.species")
+    val symIsConcatSpreadable = JSSymbol("Symbol.isConcatSpreadable")
+    val symMatch = JSSymbol("Symbol.match")
+    val symMatchAll = JSSymbol("Symbol.matchAll")
+    val symReplace = JSSymbol("Symbol.replace")
+    val symSearch = JSSymbol("Symbol.search")
+    val symSplit = JSSymbol("Symbol.split")
+    val symbolRegistry = HashMap<String, JSSymbol>()
+
+    lateinit var evalFn: JSObject
+    lateinit var promiseCtor: JSObject
+    lateinit var arrayCtor: JSObject
+    lateinit var objectCtor: JSObject
+    lateinit var arrayValuesFn: JSObject
+    lateinit var arrayIterNext: JSObject
+    var arrayProtoHasIndices = false
+
+    // ---- job queue
+    val microtasks = ArrayDeque<() -> Unit>()
+    var onUnhandledRejection: ((Any?) -> Unit)? = null
+    var hostImport: ((String, String) -> JSObject)? = null
+    var hostImportMeta: ((String) -> JSObject)? = null
+    var console: ((String, String) -> Unit)? = null
+
+    init {
+        functionProto.realm = this
+        Builtins.install(this)
+    }
+
+    // ================================================================== errors
+    fun makeError(proto: JSObject, msg: String): JSObject {
+        val e = JSError(proto)
+        e.defineData("message", msg, PWC)
+        e.defineData("stack", "${(JS.getSimple(proto, "name") as? String) ?: "Error"}: $msg\n    at <anonymous>", PWC)
+        return e
+    }
+    fun makeException(proto: JSObject, msg: String) = JSException(makeError(proto, msg))
+    fun typeError(msg: String) = makeException(typeErrorProto, msg)
+    fun rangeError(msg: String) = makeException(rangeErrorProto, msg)
+    fun referenceError(msg: String) = makeException(referenceErrorProto, msg)
+    fun syntaxError(msg: String) = makeException(syntaxErrorProto, msg)
+
+    // ================================================================== calls
+    fun call(fn: Any?, thisArg: Any?, args: Array<Any?>): Any? {
+        if (fn is JSFunctionBase) return fn.call(thisArg, args)
+        if (fn is JSProxy && fn.isCallable) return fn.callProxy(thisArg, args)
+        throw typeError("${vm.describeCallee(fn)} is not a function")
+    }
+    fun construct(ctor: JSObject, args: Array<Any?>, newTarget: JSObject = ctor): Any? {
+        if (ctor is JSFunctionBase) return ctor.construct(args, newTarget)
+        if (ctor is JSProxy && ctor.isConstructor) return ctor.constructProxy(args, newTarget)
+        throw typeError("${vm.describeCallee(ctor)} is not a constructor")
+    }
+
+    fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default))
+    fun protoFromCtor(ctor: JSObject, default: JSObject): JSObject {
+        val p = ctor.get("prototype", ctor)
+        return if (p is JSObject) p else default
+    }
+
+    fun wrapPrimitive(v: Any?): JSObject = when (v) {
+        is String -> JSBoxed(stringProto, v)
+        is Double -> JSBoxed(numberProto, v)
+        is Int -> JSBoxed(numberProto, v.toDouble())
+        is Boolean -> JSBoxed(booleanProto, v)
+        is JSSymbol -> JSBoxed(symbolProto, v)
+        is BigInteger -> JSBoxed(bigintProto, v)
+        else -> throw typeError("Cannot convert to object")
+    }
+
+    fun instanceOf(o: Any?, c: Any?): Boolean {
+        if (c !is JSObject) throw typeError("Right-hand side of 'instanceof' is not ${if (c is JSObject) "callable" else "an object"}")
+        val h = c.get(symHasInstance, c)
+        if (!JS.isNullish(h) && h !== hasInstanceDefault) return JS.toBoolean(call(h, c, arrayOf(o)))
+        if (!c.isCallable) throw typeError("Right-hand side of 'instanceof' is not callable")
+        return ordinaryHasInstance(c, o)
+    }
+    lateinit var hasInstanceDefault: JSObject
+    fun ordinaryHasInstance(c: Any?, o: Any?): Boolean {
+        if (c !is JSObject || !c.isCallable) return false
+        if (c is BoundFunction) return instanceOf(o, c.target)
+        if (o !is JSObject) return false
+        val p = c.get("prototype", c)
+        if (p !is JSObject) throw typeError("Function has non-object prototype in instanceof check")
+        var x = o.getProto()
+        while (x != null) { if (x === p) return true; x = x.getProto() }
+        return false
+    }
+
+    // ================================================================== globals
+    fun getGlobal(name: String, typeofMode: Boolean): Any? {
+        globalLex[name]?.let { cell -> if (cell[0] === TDZ) throw referenceError("Cannot access '$name' before initialization"); return cell[0] }
+        val p = global.getOwnProperty(name)
+        if (p != null && !p.isAccessor) return p.value
+        if (p != null || global.hasProperty(name)) return global.get(name, global)
+        if (typeofMode) return Undefined
+        throw referenceError("$name is not defined")
+    }
+    fun setGlobal(name: String, v: Any?, strict: Boolean) {
+        globalLex[name]?.let { cell ->
+            if (cell[0] === TDZ) throw referenceError("Cannot access '$name' before initialization")
+            if (cell[1] == true) throw typeError("Assignment to constant variable.")
+            cell[0] = v; return
+        }
+        val p = global.getOwnProperty(name)
+        if (p != null && !p.isAccessor) { if (p.writable) p.value = v else if (strict) throw typeError("Cannot assign to read only property '$name' of object"); return }
+        if (p == null && !global.hasProperty(name)) {
+            if (strict) throw referenceError("$name is not defined")
+            global.defineOwnProperty(name, Desc(v, writable = true, enumerable = true, configurable = true)); return
+        }
+        if (!global.set(name, v, global) && strict) throw typeError("Cannot assign to read only property '$name' of object")
+    }
+    fun declareGlobalVar(name: String) {
+        if (global.getOwnProperty(name) == null) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = false))
+    }
+    fun declareGlobalFunction(name: String, fn: Any?) {
+        val p = global.getOwnProperty(name)
+        if (p == null || p.configurable) global.defineOwnProperty(name, Desc(fn, writable = true, enumerable = true, configurable = false))
+        else global.set(name, fn, global)
+    }
+    fun declareGlobalLex(name: String, isConst: Boolean) {
+        if (globalLex.containsKey(name)) throw syntaxError("Identifier '$name' has already been declared")
+        globalLex[name] = arrayOf(TDZ, isConst)
+    }
+    fun initGlobalLex(name: String, v: Any?) { val c = globalLex[name]; if (c != null) c[0] = v else setGlobal(name, v, false) }
+
+    // ================================================================== functions
+    fun makeClosure(code: FunctionCode, scope: Scope?): Closure {
+        val proto = when { code.isAsync && code.isGenerator -> asyncGeneratorFunctionProto; code.isGenerator -> generatorFunctionProto; code.isAsync -> asyncFunctionProto; else -> functionProto }
+        val c = Closure(proto, code, scope, this)
+        c.defineData("length", code.length.toDouble(), PC)
+        c.defineData("name", code.name, PC)
+        if (code.isGenerator) c.defineData("prototype", JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto), PW)
+        else if (!code.isArrow && !code.isAsync && code.kind == "normal") {
+            val p = JSObject(objectProto)
+            p.defineData("constructor", c, PWC)
+            c.defineData("prototype", p, PW)
+        }
+        return c
+    }
+
+    fun native(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, false, impl).also { it.realm = this }
+    fun nativeCtor(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, true, impl).also { it.realm = this }
+
+    fun createArguments(args: Array<Any?>, fn: Closure?, strict: Boolean): JSObject {
+        val a = JSArguments(objectProto)
+        for ((i, v) in args.withIndex()) a.defineData(i.toString(), v, PWEC)
+        a.defineData("length", args.size.toDouble(), PWC)
+        a.defineData(symIterator, arrayValuesFn, PWC)
+        if (!strict && fn != null) a.defineData("callee", fn, PWC)
+        return a
+    }
+
+    fun iterResult(v: Any?, done: Boolean): JSObject {
+        val o = JSObject(objectProto)
+        o.props["value"] = Prop(v, PWEC); o.props["done"] = Prop(done, PWEC)
+        return o
+    }
+
+    fun arrayIterIntact(): Boolean = arrayProto.getOwnData(symIterator) === arrayValuesFn && arrayIteratorProto.getOwnData("next") === arrayIterNext
+
+    fun newArray(items: List<Any?> = emptyList()): JSArray { val a = JSArray(arrayProto, items.size); a.dense.addAll(items); return a }
+
+    fun templateObject(site: TemplateSite): JSObject {
+        val raw = newArray(site.raw)
+        val cooked = newArray(site.cooked.map { it ?: Undefined })
+        cooked.defineData("raw", raw, 0)
+        raw.preventExtensions(); freeze(raw); freeze(cooked)
+        return cooked
+    }
+    fun freeze(o: JSObject) {
+        o.preventExtensions()
+        for (k in o.ownKeys()) { val p = o.getOwnProperty(k) ?: continue; if (p.isAccessor) o.defineOwnProperty(k, Desc(configurable = false)) else o.defineOwnProperty(k, Desc(configurable = false, writable = false)) }
+    }
+
+    lateinit var regexpFactory: (String, String) -> JSObject
+    fun newRegExp(pattern: String, flags: String): JSObject = regexpFactory(pattern, flags)
+
+    // ================================================================== promises & async
+    lateinit var promiseOps: PromiseOps
+    fun newPromiseCapability(): PromiseCapability = promiseOps.newCapability()
+    fun enqueueMicrotask(job: () -> Unit) { microtasks.addLast(job) }
+
+    fun runMicrotasks(limit: Int = 1_000_000) {
+        var n = 0
+        while (microtasks.isNotEmpty() && n++ < limit) {
+            val job = microtasks.removeFirst()
+            val prev = enter(this)
+            try { job() } catch (e: JSException) { reportError(e.value) } finally { leave(prev) }
+        }
+    }
+    var errorReporter: ((Any?) -> Unit)? = null
+    fun reportError(v: Any?) { errorReporter?.invoke(v) ?: System.err.println("Uncaught ${JSException.describe(v)}") }
+
+    /** Await semantics: resolve value as promise then call back. */
+    fun awaitValue(v: Any?, onOk: (Any?) -> Unit, onErr: (Any?) -> Unit) = promiseOps.awaitValue(v, onOk, onErr)
+
+    /** Synchronous await used by yield* in async generators (best effort: drains microtasks). */
+    fun awaitSync(v: Any?): Any? {
+        if (v !is JSObject || !promiseOps.isPromise(v)) return v
+        var result: Any? = null; var err: Any? = null; var done = false; var failed = false
+        awaitValue(v, { result = it; done = true }, { err = it; failed = true; done = true })
+        var guard = 0
+        while (!done && microtasks.isNotEmpty() && guard++ < 100000) runMicrotasks(1)
+        if (failed) throw JSException(err)
+        return result
+    }
+
+    lateinit var asyncGenFactory: (JSObject, Frame) -> JSObject
+    fun newAsyncGenerator(proto: JSObject, f: Frame): JSObject = asyncGenFactory(proto, f)
+    lateinit var asyncFromSyncFactory: (IterRecord) -> JSObject
+    fun createAsyncFromSyncIterator(rec: IterRecord): JSObject = asyncFromSyncFactory(rec)
+
+    fun dynamicImport(spec: Any?, referrer: String): Any? {
+        val cap = newPromiseCapability()
+        try {
+            val s = JS.toString(spec)
+            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("Dynamic import is not supported")
+            cap.resolve(ns)
+        } catch (e: JSException) { cap.reject(e.value) }
+        return cap.promise
+    }
+    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file) ?: JSObject(null).also { it.defineData("url", file, PWEC) }
+
+    // ================================================================== script evaluation
+    fun evalScript(src: String, fileName: String = "script"): Any? {
+        val prev = enter(this)
+        try {
+            val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+            val an = Analyzer(prog); an.run()
+            val code = try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+            return vm.runProgram(code, global)
+        } finally { leave(prev) }
+    }
+
+    /** Compile and run, reporting uncaught exceptions instead of throwing. Runs microtasks after. */
+    fun runScript(src: String, fileName: String = "script"): Any? {
+        try { return evalScript(src, fileName) } catch (e: JSException) { reportError(e.value); return Undefined } finally { runMicrotasks() }
+    }
+}
