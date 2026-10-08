@@ -44,7 +44,7 @@ object ArrayBuiltins {
                 val list = ArrayList<Any?>()
                 vm.iterate(a.arg(0)) { list.add(it); true }
                 val res = newArray()
-                PromiseBuiltins.chainAll(r, list, a.arg(1), a.arg(2)) { vals -> res.dense.addAll(vals); cap.resolve(res) }
+                PromiseBuiltins.chainAll(r, list, a.arg(1), a.arg(2), { cap.reject(it) }) { vals -> res.dense.addAll(vals); cap.resolve(res) }
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
         }

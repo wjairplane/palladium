@@ -372,7 +372,7 @@ class VM(val realm: Realm) {
                 Op.ARRAY_HOLE -> (f.stack[f.sp - 1] as JSArray).dense.add(Hole)
                 Op.ARRAY_SPREAD -> { val it = f.stack[--f.sp]; f.pc = pc; val arr = f.stack[f.sp - 1] as JSArray; iterate(it) { v -> arr.dense.add(v); true } }
                 Op.DEFINE_PROP -> { val k = consts[code[pc++]]!!; val v = f.stack[--f.sp]; f.pc = pc; (f.stack[f.sp - 1] as JSObject).defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
-                Op.DEFINE_ELEM -> { val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; f.pc = pc; val o = f.stack[f.sp - 1] as JSObject; if (v is Closure && v.code.name.isEmpty() && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, k); o.defineOwnProperty(JS.toPropertyKey(k), Desc(v, writable = true, enumerable = true, configurable = true)) }
+                Op.DEFINE_ELEM -> { val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; f.pc = pc; val o = f.stack[f.sp - 1] as JSObject; if (v is Closure && v.code.name.isEmpty() && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, k!!); o.defineOwnProperty(JS.toPropertyKey(k), Desc(v, writable = true, enumerable = true, configurable = true)) }
                 Op.DEFINE_GETTER, Op.DEFINE_SETTER, Op.DEFINE_METHOD -> {
                     val enumerable = code[pc++] == 1
                     val fn = f.stack[--f.sp]; val k = JS.toPropertyKey(f.stack[--f.sp]); val o = f.stack[f.sp - 1] as JSObject
