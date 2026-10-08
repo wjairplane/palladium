@@ -9,6 +9,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         var continueTarget = -1
         val viaFinallyBreaks = ArrayList<Int>()
         val viaFinallyContinues = ArrayList<Int>()
+        var breakHandlerDepth = handlerDepth     // for-of: breaks leave the iterator handler too
+        var breakStackDepth = stackDepth
     }
 
     private inner class Ctx(val fn: FuncNode?, val parent: Ctx?, var scope: ScopeInfo) {
@@ -166,7 +168,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun loadThis(node: Node) {
         val r = pseudo(node)
-        if (r == null || r.v == null || r.kind != 0) { c.emit(Op.LOAD_THIS_RAW); return }
+        if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) Op.LOAD_GLOBAL_THIS else Op.LOAD_THIS_RAW); return }
         loadRes("this", r)
     }
 
@@ -396,9 +398,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val target = c.loops.lastOrNull { l -> if (label != null) label in l.labels else (if (isBreak) l.isLoop || l.labels.isEmpty() && false || l.isLoop else l.isLoop) }
             ?: c.loops.lastOrNull { label == null && isBreak && it.labels.isEmpty() && !it.isLoop }
             ?: throw IllegalStateException("Illegal ${if (isBreak) "break" else "continue"}")
-        if (c.handlerDepth > target.handlerDepth) {
+        val wantHd = if (isBreak) target.breakHandlerDepth else target.handlerDepth
+        val wantSt = if (isBreak) target.breakStackDepth else target.stackDepth
+        if (c.handlerDepth > wantHd) {
             // unwind through finally / iterator handlers in the VM
-            c.emit(Op.JUMP_VIA_FINALLY, -1, target.handlerDepth, target.scopeDepth, target.stackDepth)
+            c.emit(Op.JUMP_VIA_FINALLY, -1, wantHd, target.scopeDepth, wantSt)
             (if (isBreak) target.viaFinallyBreaks else target.viaFinallyContinues).add(c.n - 4)
             return
         }
@@ -445,9 +449,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         exitScope(fs)
         c.emit(Op.JUMP, top)
         c.patch(done)
-        popLoop(loop, top)
+        c.loops.remove(loop)
+        for (p in loop.continues) c.patchTo(p, top)
+        for (p in loop.viaFinallyContinues) c.patchTo(p, top)
         c.emit(Op.TRY_POP); c.handlerDepth--
         c.emit(Op.POP); c.stackDepth--
+        for (p in loop.breaks) c.patch(p)
+        for (p in loop.viaFinallyBreaks) c.patch(p)
     }
 
     private fun forOf(s: ForOf, resultReg: Int) {
@@ -458,6 +466,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c.emit(if (s.isAwait) Op.GET_ASYNC_ITER else Op.GET_ITER)
         c.emit(Op.ITER_PUSH, 1); c.handlerDepth++; c.stackDepth++
         val loop = pushLoop(true)
+        loop.breakHandlerDepth = c.handlerDepth - 1; loop.breakStackDepth = c.stackDepth - 1
         val top = c.n
         val done: Int
         if (s.isAwait) { c.emit(Op.ASYNC_ITER_STEP); c.emit(Op.AWAIT); done = c.jump(Op.AWAIT_RESULT) }
@@ -468,9 +477,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         exitScope(fs)
         c.emit(Op.JUMP, top)
         c.patch(done)
-        popLoop(loop, top)
+        c.loops.remove(loop)
+        for (p in loop.continues) c.patchTo(p, top)
+        for (p in loop.viaFinallyContinues) c.patchTo(p, top)
         c.emit(Op.TRY_POP); c.handlerDepth--
         c.emit(Op.POP); c.stackDepth--
+        for (p in loop.breaks) c.patch(p)
+        for (p in loop.viaFinallyBreaks) c.patch(p)
     }
 
     private fun assignLoopTarget(left: Node) {
@@ -963,10 +976,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         calleeAndThis(e.callee, exits)
         if (e.optional && exits != null) {
             // stack: fn this ; jump if fn nullish
-            c.emit(Op.SWAP)
-            exits.add(c.jump(Op.JUMP_NULLISH_UNDEF).also { })
-            // JUMP_NULLISH_UNDEF leaves value when not nullish
-            c.emit(Op.SWAP)
+            exits.add(c.jump(Op.JUMP_NULLISH_CALLEE))
         }
         if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.CALL_ARRAY) }
         else { for (a in e.args) expr(a); c.emit(Op.CALL, e.args.size) }

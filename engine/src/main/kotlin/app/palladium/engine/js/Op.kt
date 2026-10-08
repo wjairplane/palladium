@@ -33,7 +33,7 @@ object Op {
     const val SET_FUNC_NAME = 157; const val ITER_VALUE = 158; const val ARRAY_FROM_ITER = 159; const val DEFINE_PRIVATE = 160; const val DEFINE_PRIVATE_METHOD = 161
     const val DEFINE_PRIVATE_GETTER = 162; const val DEFINE_PRIVATE_SETTER = 163; const val ADD_PRIVATE_METHOD = 164; const val CALL_STATIC_INIT = 165; const val BIND_THIS = 166
     const val LOAD_IMPORT = 167; const val TO_OBJECT = 168; const val DUP_UNDER = 169; const val SET_HOME = 170; const val ASYNC_ITER_STEP = 171; const val CHECK_THIS_INIT = 172
-    const val ARRAY_SET_LENGTH = 173; const val SET_CLASS_BINDING = 174; const val GET_ITER_SYNC_FOR_ASYNC = 175; const val AWAIT_RESULT = 176; const val THROW_CONST = 177
+    const val ARRAY_SET_LENGTH = 173; const val SET_CLASS_BINDING = 174; const val GET_ITER_SYNC_FOR_ASYNC = 175; const val AWAIT_RESULT = 176; const val THROW_CONST = 177; const val JUMP_NULLISH_CALLEE = 178; const val LOAD_GLOBAL_THIS = 179
 }
 
 class FunctionCode(
