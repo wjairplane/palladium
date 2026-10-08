@@ -4,6 +4,7 @@ import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
+import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Charsets
 import app.palladium.engine.net.Request
@@ -78,6 +79,7 @@ class ScriptRunner(private val page: Page) {
         JsShell.installConsole(r) { page.platform.log("console: $it") }
         val h = DomBindings.install(r, page.doc)
         realm = r; host = h
+        WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
         installWindow(r)
         for (s in scripts) {
             val src = s.getAttribute("src")
@@ -110,6 +112,12 @@ class ScriptRunner(private val page: Page) {
         }
         method(global, "setTimeout", 2, add(false))
         method(global, "setInterval", 2, add(true))
+        method(global, "requestAnimationFrame", 1) { _, a, _ ->
+            val id = nextId++
+            timers.add(Timer(id, now + 16, seq++, a.arg(0), arrayOf(now + 16.0), null))
+            id.toDouble()
+        }
+        method(global, "cancelAnimationFrame", 1) { _, a, _ -> if (a.arg(0) is Double) cancelled.add(JS.toNumber(a.arg(0)).toInt()); Undefined }
         for (n in listOf("clearTimeout", "clearInterval")) method(global, n, 1) { _, a, _ -> if (a.arg(0) is Double) cancelled.add(JS.toNumber(a.arg(0)).toInt()); Undefined }
 
         val loc = JSObject(objectProto)
