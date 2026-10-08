@@ -71,4 +71,31 @@ class ScriptRunnerTest {
         p.dispatchClick(p.doc.getElementById("x")!!)
         assertEquals("d7,1,on,on", titleOf(p))
     }
+
+    private fun result(body: String, script: String): String {
+        val p = page("<head></head><body>$body<script>try { document.title = [$script].join('|') } catch (e) { document.title = 'ERR ' + e }</script></body>")
+        return titleOf(p)
+    }
+
+    @Test fun styleClassListDataset() {
+        assertEquals("red|10px|color: red; margin-top: 10px;|a c b|true|false|7|1",
+            result("<p id=p class='a b' data-foo-bar=7 style='color:blue'></p>",
+                "(s=document.getElementById('p').style, s.color='red', s.marginTop='10px', s.color), s.marginTop, s.cssText," +
+                " (c=document.getElementById('p').classList, c.add('c'), c.toggle('b'), c.toggle('b'), c.remove('zz'), c.value), c.contains('a'), c.contains('zz')," +
+                " document.getElementById('p').dataset.fooBar, (document.getElementById('p').dataset.x='1', document.getElementById('p').getAttribute('data-x'))"))
+    }
+
+    @Test fun urlAndSearchParams() {
+        assertEquals("https://a.test/x/y?q=1&r=a+b#h|a.test|/x/y|1?|a b|https://a.test/x/z?k=v",
+            result("", "(u=new URL('/x/y?q=1&r=a+b#h','https://a.test/base')).href, u.hostname, u.pathname, u.searchParams.get('q') + '?'," +
+                " u.searchParams.get('r'), (new URL('z?k=v', 'https://a.test/x/y')).href"))
+        assertEquals("ERR TypeError: Failed to construct 'URL': Invalid URL", result("", "new URL('nope')"))
+        assertEquals("a=1&b=x+y|2", result("", "(p=new URLSearchParams({a:1}), p.append('b','x y'), p.toString()), [...p].length"))
+    }
+
+    @Test fun imageStorageAndMisc() {
+        assertEquals("IMG|50|hello||aGk=|hi|false",
+            result("", "(i=new Image(50,20)).tagName, i.getAttribute('width'), (localStorage.setItem('k','hello'), localStorage.getItem('k'))," +
+                " localStorage.getItem('zz'), btoa('hi'), atob('aGk='), matchMedia('(min-width:1px)').matches"))
+    }
 }
