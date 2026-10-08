@@ -66,6 +66,7 @@ object DomBindings {
         hub.install()
         hub.installTargetMethods(nodeProto)
         val host = Host(hub, ::wrap)
+        ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub)
 
         // ---- Node
         getter(nodeProto, "nodeType") { t, _, _ -> self(t).nodeType.toDouble() }
