@@ -161,6 +161,12 @@ class MainActivity : Activity(), TabListener {
         root.addView(bar)
         root.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (3 * dp).toInt()))
         root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // Targeting SDK 35 forces edge-to-edge: keep the toolbar clear of the status/navigation bars and the keyboard.
+        @Suppress("DEPRECATION")
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            insets
+        }
         setContentView(root)
     }
 
