@@ -1,12 +1,16 @@
 package app.palladium.engine.page
 
 import app.palladium.engine.dom.Element
+import app.palladium.engine.dom.Node
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Charsets
 import app.palladium.engine.net.Request
 import java.util.PriorityQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Runs a page's classic `<script>`s (inline and external) in document order against its DOM, then drains
@@ -23,15 +27,42 @@ class ScriptRunner(private val page: Page) {
     private var seq = 0L
     private var now = 0L
 
+    private val executor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "palladium-js", 256L * 1024 * 1024).also { it.isDaemon = true } }
+    private var realm: Realm? = null
+    private var host: DomBindings.Host? = null
+
+    /** Run the page's scripts, fire DOMContentLoaded/load, then drain timers. Gives up waiting after [timeoutMs]. */
     fun run(timeoutMs: Long = 15000) {
         val root = page.doc.documentElement ?: return
         val scripts = (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
-        if (scripts.isEmpty()) return
-        val t = Thread(null, { try { runAll(scripts) } catch (e: Throwable) { page.platform.log("js: $e") } }, "palladium-js", 256L * 1024 * 1024)
-        t.isDaemon = true
-        t.start()
-        t.join(timeoutMs)
-        if (t.isAlive) page.platform.log("js: scripts still running after ${timeoutMs}ms, continuing without them")
+        if (scripts.isEmpty()) { executor.shutdown(); return }
+        submit(timeoutMs) { runAll(scripts) }
+    }
+
+    private fun <T> submit(timeoutMs: Long, task: () -> T): T? {
+        val f = executor.submit<T> { try { task() } catch (e: Throwable) { page.platform.log("js: $e"); throw e } }
+        return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
+        catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, continuing without waiting"); null }
+        catch (e: Exception) { null }
+    }
+
+    fun shutdown() { executor.shutdownNow() }
+
+    /** Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault. */
+    fun dispatchClick(node: Node?, timeoutMs: Long = 5000): Boolean {
+        val r = realm ?: return false
+        val h = host ?: return false
+        var n = node; while (n != null && n !is Element) n = n.parent
+        val target = (n ?: return false)
+        return submit(timeoutMs) {
+            val prev = Realm.enter(r)
+            try {
+                val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
+                val ok = h.hub.dispatch(h.wrap(target) as JSObject, ev)
+                r.runMicrotasks(); drainTimers(r)
+                !ok
+            } finally { Realm.leave(prev) }
+        } ?: false
     }
 
     private fun runnable(e: Element): Boolean {
@@ -45,14 +76,23 @@ class ScriptRunner(private val page: Page) {
         val r = Realm()
         r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
         JsShell.installConsole(r) { page.platform.log("console: $it") }
-        DomBindings.install(r, page.doc)
+        val h = DomBindings.install(r, page.doc)
+        realm = r; host = h
         installWindow(r)
         for (s in scripts) {
             val src = s.getAttribute("src")
             val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline"
             r.runScript(code, name)
         }
+        fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
+        fire(r, h, "load", target = r.global, state = "complete")
         drainTimers(r)
+    }
+
+    private fun fire(r: Realm, h: DomBindings.Host, type: String, target: JSObject, state: String) {
+        h.readyState = state
+        try { h.hub.dispatch(target, h.hub.create(type, bubbles = type == "DOMContentLoaded", cancelable = false)) } catch (e: JSException) { r.reportError(e.value) }
+        r.runMicrotasks()
     }
 
     private fun fetch(abs: String): Pair<String, String>? = try {
@@ -96,9 +136,10 @@ class ScriptRunner(private val page: Page) {
     /** Run pending timers in order on a virtual clock (no real waiting), bounded so runaway loops end. */
     private fun drainTimers(r: Realm) {
         var ran = 0
+        val deadline = now + 3000
         while (true) {
             val t = timers.poll() ?: break
-            if (t.at > 3000 || ran >= 500) break
+            if (t.at > deadline || ran >= 500) { timers.add(t); break }
             if (t.id in cancelled) continue
             now = maxOf(now, t.at); ran++; t.runs++
             if (JS.isCallable(t.fn)) try { r.call(t.fn, Undefined, t.args) } catch (e: JSException) { r.reportError(e.value) }
