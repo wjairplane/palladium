@@ -33,6 +33,9 @@ fun main(args: Array<String>) {
     page.prefetchCssImages()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()
+    System.getenv("PALLADIUM_DEBUG_CLASS")?.let { cls ->
+        for ((e, cs) in tree.styles) if (cls in (e.getAttribute("class") ?: "").split(' ')) System.err.println("<${e.tagName} .$cls> display=${cs.display} position=${cs.position} visibility=${cs.visibility} overflow=${cs.overflowX}")
+    }
     val scale = page.initialScale
     val h = minOf(maxH, page.contentHeight * scale).toInt().coerceAtLeast(100)
     val img = BufferedImage(dw.toInt(), h, BufferedImage.TYPE_INT_ARGB)
