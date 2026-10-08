@@ -11,6 +11,7 @@ import javax.imageio.ImageIO
 
 object AwtPlatform : Platform {
     override val measurer: TextMeasurer = AwtMeasurer
+    override val imageAccept: String = "image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5"   // Java ImageIO cannot decode WebP/AVIF
     override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = try {
         ImageIO.read(ByteArrayInputStream(bytes))?.let { ImageInfo(it.width.toDouble(), it.height.toDouble(), it) }
     } catch (e: Exception) { null }
