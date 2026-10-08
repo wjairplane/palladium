@@ -323,8 +323,8 @@ class NativeFunction(proto: JSObject?, name: String, length: Int, val ctor: Bool
 
 class BoundFunction(proto: JSObject?, val target: JSObject, val boundThis: Any?, val boundArgs: Array<Any?>) : JSFunctionBase(proto) {
     override val isConstructor get() = target.isConstructor
-    override fun call(thisArg: Any?, args: Array<Any?>): Any? = Realm.current().call(target, boundThis, boundArgs + args)
-    override fun construct(args: Array<Any?>, newTarget: JSObject): Any? = Realm.current().construct(target, boundArgs + args, if (newTarget === this) target else newTarget)
+    override fun call(thisArg: Any?, args: Array<Any?>): Any? = Realm.current().call(target, boundThis, arrayOf<Any?>(*boundArgs, *args))
+    override fun construct(args: Array<Any?>, newTarget: JSObject): Any? = Realm.current().construct(target, arrayOf<Any?>(*boundArgs, *args), if (newTarget === this) target else newTarget)
 }
 
 /** Wrapper objects for primitives (Number, String, Boolean, Symbol, BigInt). */

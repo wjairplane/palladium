@@ -1,0 +1,452 @@
+package app.palladium.engine.js
+
+import java.math.BigInteger
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class JSArrayBuffer(proto: JSObject?, data0: ByteArray) : JSObject(proto) {
+    var data: ByteArray = data0
+        set(v) { field = v; bb = ByteBuffer.wrap(v).order(ByteOrder.LITTLE_ENDIAN) }
+    var bb: ByteBuffer = ByteBuffer.wrap(data0).order(ByteOrder.LITTLE_ENDIAN)
+        private set
+    var detached = false
+    override val className get() = "ArrayBuffer"
+}
+
+enum class TAKind(val jsName: String, val size: Int, val isBig: Boolean = false) {
+    Int8("Int8Array", 1), Uint8("Uint8Array", 1), Uint8Clamped("Uint8ClampedArray", 1),
+    Int16("Int16Array", 2), Uint16("Uint16Array", 2), Int32("Int32Array", 4), Uint32("Uint32Array", 4),
+    Float32("Float32Array", 4), Float64("Float64Array", 8),
+    BigInt64("BigInt64Array", 8, true), BigUint64("BigUint64Array", 8, true)
+}
+
+class JSTypedArray(proto: JSObject?, val kind: TAKind, val buffer: JSArrayBuffer, val byteOffset: Int, private val fixedLength: Int) : JSObject(proto), TypedArrayLike {
+    override val className get() = kind.jsName
+    val length: Int get() = if (buffer.detached) 0 else fixedLength
+
+    /** Canonical numeric index: >= 0 valid-looking index, -2 canonical numeric but not an index, -1 not numeric. */
+    private fun canon(key: Any): Int {
+        if (key !is String || key.isEmpty()) return -1
+        val i = JS.arrayIndex(key)
+        if (i >= 0) return i
+        val c = key[0]
+        if (c != '-' && c != 'I' && c != 'N' && (c < '0' || c > '9')) return -1
+        if (key == "-0") return -2
+        val n = JS.toNumber(key)
+        return if (JSNumber.toString(n) == key) -2 else -1
+    }
+
+    fun read(i: Int): Any? {
+        val bb = buffer.bb; val p = byteOffset + i * kind.size
+        return when (kind) {
+            TAKind.Int8 -> bb.get(p).toDouble()
+            TAKind.Uint8, TAKind.Uint8Clamped -> (bb.get(p).toInt() and 0xFF).toDouble()
+            TAKind.Int16 -> bb.getShort(p).toDouble()
+            TAKind.Uint16 -> (bb.getShort(p).toInt() and 0xFFFF).toDouble()
+            TAKind.Int32 -> bb.getInt(p).toDouble()
+            TAKind.Uint32 -> (bb.getInt(p).toLong() and 0xFFFFFFFFL).toDouble()
+            TAKind.Float32 -> bb.getFloat(p).toDouble()
+            TAKind.Float64 -> bb.getDouble(p)
+            TAKind.BigInt64 -> BigInteger.valueOf(bb.getLong(p))
+            TAKind.BigUint64 -> { val l = bb.getLong(p); if (l >= 0) BigInteger.valueOf(l) else BigInteger.valueOf(l).add(BigInteger.ONE.shiftLeft(64)) }
+        }
+    }
+    /** [v] must already be a Double (or BigInteger for the BigInt kinds). */
+    fun write(i: Int, v: Any?) {
+        val bb = buffer.bb; val p = byteOffset + i * kind.size
+        when (kind) {
+            TAKind.Int8, TAKind.Uint8 -> bb.put(p, JS.toInt32(v as Double).toByte())
+            TAKind.Uint8Clamped -> { val d = v as Double; bb.put(p, (if (d.isNaN()) 0 else Math.rint(d.coerceIn(0.0, 255.0)).toInt()).toByte()) }
+            TAKind.Int16, TAKind.Uint16 -> bb.putShort(p, JS.toInt32(v as Double).toShort())
+            TAKind.Int32, TAKind.Uint32 -> bb.putInt(p, JS.toInt32(v as Double))
+            TAKind.Float32 -> bb.putFloat(p, (v as Double).toFloat())
+            TAKind.Float64 -> bb.putDouble(p, v as Double)
+            TAKind.BigInt64, TAKind.BigUint64 -> bb.putLong(p, (v as BigInteger).toLong())
+        }
+    }
+    fun coerce(v: Any?): Any? = if (kind.isBig) NumberBuiltins.toBigInt(Realm.current(), v) else JS.toNumber(v)
+
+    override fun getIndexed(i: Int): Any? = if (i >= 0 && i < length) read(i) else Undefined
+    override fun setIndexed(i: Int, v: Any?) { val c = coerce(v); if (i >= 0 && i < length) write(i, c) }
+
+    override fun getOwnProperty(key: Any): Prop? {
+        val i = canon(key)
+        if (i == -1) return super.getOwnProperty(key)
+        return if (i >= 0 && i < length) Prop(read(i), PWEC) else null
+    }
+    override fun hasProperty(key: Any): Boolean {
+        val i = canon(key)
+        if (i == -1) return super.hasProperty(key)
+        return i >= 0 && i < length
+    }
+    override fun defineOwnProperty(key: Any, d: Desc, throwOnFail: Boolean): Boolean {
+        val i = canon(key)
+        if (i == -1) return super.defineOwnProperty(key, d, throwOnFail)
+        if (i < 0 || i >= length) return fail(throwOnFail, "Invalid typed array index")
+        if (d.configurable == false || d.enumerable == false || d.isAccessor || d.writable == false) return fail(throwOnFail, "Cannot redefine property: $key")
+        d.value?.let { setIndexed(i, it) }
+        return true
+    }
+    override fun get(key: Any, receiver: Any?): Any? {
+        val i = canon(key)
+        if (i == -1) return super.get(key, receiver)
+        return if (i >= 0 && i < length) read(i) else Undefined
+    }
+    override fun set(key: Any, value: Any?, receiver: Any?): Boolean {
+        val i = canon(key)
+        if (i == -1) return super.set(key, value, receiver)
+        if (receiver === this) { setIndexed(i, value); return true }
+        if (i < 0 || i >= length) return true
+        return super.set(key, value, receiver)
+    }
+    override fun delete(key: Any): Boolean {
+        val i = canon(key)
+        if (i == -1) return super.delete(key)
+        return !(i >= 0 && i < length)
+    }
+    override fun ownKeys(): List<Any> {
+        val out = ArrayList<Any>(length + props.size)
+        for (i in 0 until length) out.add(i.toString())
+        out.addAll(super.ownKeys())
+        return out
+    }
+}
+
+object TypedArrays {
+    fun newBuffer(r: Realm, bytes: ByteArray): JSArrayBuffer = JSArrayBuffer(r.global.get("ArrayBuffer").let { (it as JSObject).get("prototype") as JSObject }, bytes)
+    fun newUint8Array(r: Realm, bytes: ByteArray): JSTypedArray {
+        val c = r.global.get("Uint8Array") as JSObject
+        return JSTypedArray(c.get("prototype") as JSObject, TAKind.Uint8, newBuffer(r, bytes), 0, bytes.size)
+    }
+    /** Bytes viewed by an ArrayBuffer / typed array / DataView, or null. */
+    fun bytesOf(v: Any?): ByteArray? = when (v) {
+        is JSArrayBuffer -> v.data.copyOf()
+        is JSTypedArray -> v.buffer.data.copyOfRange(v.byteOffset, v.byteOffset + v.length * v.kind.size)
+        is JSDataView -> v.buffer.data.copyOfRange(v.byteOffset, v.byteOffset + v.byteLength)
+        else -> null
+    }
+
+    fun install(r: Realm) = with(r) {
+        val abProto = JSObject(objectProto)
+        val AB = ctor("ArrayBuffer", 1, abProto) { _, a, nt ->
+            if (nt == null) throw typeError("Constructor ArrayBuffer requires 'new'")
+            val len = JS.toIndex(a.arg(0)); if (len > Int.MAX_VALUE - 8) throw rangeError("Array buffer allocation failed")
+            JSArrayBuffer(protoFromCtor(nt, abProto), ByteArray(len.toInt()))
+        }
+        AB.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
+        fun thisBuf(t: Any?, m: String) = t as? JSArrayBuffer ?: throw typeError("Method ArrayBuffer.prototype.$m called on incompatible receiver ${JS.toStringSafe(t)}")
+        method(AB, "isView", 1) { _, a, _ -> a.arg(0) is JSTypedArray || a.arg(0) is JSDataView }
+        getter(abProto, "byteLength") { t, _, _ -> thisBuf(t, "byteLength").data.size.toDouble() }
+        getter(abProto, "maxByteLength") { t, _, _ -> thisBuf(t, "maxByteLength").data.size.toDouble() }
+        getter(abProto, "resizable") { t, _, _ -> thisBuf(t, "resizable"); false }
+        getter(abProto, "detached") { t, _, _ -> thisBuf(t, "detached").detached }
+        method(abProto, "slice", 2) { t, a, _ ->
+            val b = thisBuf(t, "slice"); if (b.detached) throw typeError("Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer")
+            val len = b.data.size
+            fun rel(v: Any?, def: Int): Int { if (v === Undefined) return def; val d = JS.toIntegerOrInfinity(v); return if (d < 0) maxOf(0.0, len + d).toInt() else minOf(d, len.toDouble()).toInt() }
+            val from = rel(a.arg(0), 0); val to = rel(a.arg(1), len)
+            JSArrayBuffer(abProto, if (to > from) b.data.copyOfRange(from, to) else ByteArray(0))
+        }
+        fun transfer(t: Any?, a: Array<Any?>, m: String): Any? {
+            val b = thisBuf(t, m); if (b.detached) throw typeError("Cannot perform ArrayBuffer.prototype.$m on a detached ArrayBuffer")
+            val n = if (a.arg(0) === Undefined) b.data.size else JS.toIndex(a.arg(0)).toInt()
+            val nb = JSArrayBuffer(abProto, b.data.copyOf(n))
+            b.data = ByteArray(0); b.detached = true
+            return nb
+        }
+        method(abProto, "transfer", 0) { t, a, _ -> transfer(t, a, "transfer") }
+        method(abProto, "transferToFixedLength", 0) { t, a, _ -> transfer(t, a, "transferToFixedLength") }
+        abProto.defineData(symToStringTag, "ArrayBuffer", PC)
+
+        // ------------------------------------------------------------ %TypedArray%
+        val taProto = JSObject(objectProto)
+        val TA = nativeCtor("TypedArray", 0) { _, _, _ -> throw typeError("Abstract class TypedArray not directly constructable") }
+        TA.defineData("prototype", taProto, 0); taProto.defineData("constructor", TA, PWC)
+        TA.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
+        val ctors = HashMap<TAKind, JSObject>()
+        val protos = HashMap<TAKind, JSObject>()
+
+        fun thisTA(t: Any?): JSTypedArray = t as? JSTypedArray ?: throw typeError("this is not a typed array.")
+        fun validTA(t: Any?): JSTypedArray { val ta = thisTA(t); if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype method on a detached ArrayBuffer"); return ta }
+
+        fun allocate(kind: TAKind, proto: JSObject, len: Int): JSTypedArray {
+            if (len.toLong() * kind.size > Int.MAX_VALUE - 8) throw rangeError("Invalid typed array length: $len")
+            return JSTypedArray(proto, kind, JSArrayBuffer(abProto, ByteArray(len * kind.size)), 0, len)
+        }
+        fun fromList(kind: TAKind, proto: JSObject, items: List<Any?>): JSTypedArray {
+            val ta = allocate(kind, proto, items.size)
+            for ((i, v) in items.withIndex()) ta.setIndexed(i, v)
+            return ta
+        }
+        fun speciesCreate(ta: JSTypedArray, args: Array<Any?>): JSTypedArray {
+            val def = ctors[ta.kind]!!
+            val c = ta.get("constructor", ta)
+            val use: JSObject = if (c === Undefined) def else {
+                if (c !is JSObject) throw typeError("The .constructor property is not an object")
+                val s = c.get(symSpecies, c)
+                if (JS.isNullish(s)) def else if (JS.isConstructor(s)) s as JSObject else throw typeError("object.constructor[Symbol.species] is not a constructor")
+            }
+            val res = construct(use, args) as? JSTypedArray ?: throw typeError("species constructor did not return a TypedArray object")
+            if (res.kind.isBig != ta.kind.isBig) throw typeError("Content type mismatch")
+            if (args.size == 1 && args[0] is Double && res.length < (args[0] as Double)) throw typeError("species constructor returned a too small TypedArray")
+            return res
+        }
+        fun createFrom(c: Any?, args: Array<Any?>): JSTypedArray {
+            if (!JS.isConstructor(c)) throw typeError("${JS.toStringSafe(c)} is not a constructor")
+            val res = construct(c as JSObject, args) as? JSTypedArray ?: throw typeError("constructor did not return a TypedArray")
+            if (args.size == 1 && args[0] is Double && res.length < (args[0] as Double)) throw typeError("TypedArray too small")
+            return res
+        }
+
+        fun vals(ta: JSTypedArray): List<Any?> = List(ta.length) { ta.read(it) }
+        fun relIdx(v: Any?, len: Int, def: Int): Int { if (v === Undefined) return def; val d = JS.toIntegerOrInfinity(v); return if (d < 0) maxOf(0.0, len + d).toInt() else minOf(d, len.toDouble()).toInt() }
+
+        method(TA, "of", 0) { t, a, _ -> val res = createFrom(t, arrayOf(a.size.toDouble())); for ((i, v) in a.withIndex()) res.setIndexed(i, v); res }
+        method(TA, "from", 1) { t, a, _ ->
+            val src = a.arg(0); val mapFn = a.arg(1); val thisArg = a.arg(2)
+            if (mapFn !== Undefined && !JS.isCallable(mapFn)) throw typeError("${JS.toStringSafe(mapFn)} is not a function")
+            val iterM = if (src is JSObject || src is String) vm.getMethod(src, symIterator) else null
+            val items: List<Any?> = if (iterM != null) { val l = ArrayList<Any?>(); vm.iterate(src) { l.add(it); true }; l }
+                else { val o = JS.toObject(src); val n = lengthOf(o).toInt(); List(n) { o.get(it.toString(), o) } }
+            val res = createFrom(t, arrayOf(items.size.toDouble()))
+            for ((i, v) in items.withIndex()) res.setIndexed(i, if (mapFn !== Undefined) call(mapFn, thisArg, arrayOf(v, i.toDouble())) else v)
+            res
+        }
+
+        getter(taProto, "buffer") { t, _, _ -> thisTA(t).buffer }
+        getter(taProto, "byteLength") { t, _, _ -> val ta = thisTA(t); (ta.length * ta.kind.size).toDouble() }
+        getter(taProto, "byteOffset") { t, _, _ -> val ta = thisTA(t); if (ta.buffer.detached) 0.0 else ta.byteOffset.toDouble() }
+        getter(taProto, "length") { t, _, _ -> thisTA(t).length.toDouble() }
+        getter(taProto, symToStringTag) { t, _, _ -> (t as? JSTypedArray)?.kind?.jsName ?: Undefined }
+
+        method(taProto, "at", 1) { t, a, _ -> val ta = validTA(t); val k0 = JS.toIntegerOrInfinity(a.arg(0)); val k = if (k0 >= 0) k0 else ta.length + k0; if (k < 0 || k >= ta.length) Undefined else ta.read(k.toInt()) }
+        method(taProto, "copyWithin", 2) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length
+            val to = relIdx(a.arg(0), len, 0); val from = relIdx(a.arg(1), len, 0); val fin = relIdx(a.arg(2), len, len)
+            val count = minOf(fin - from, len - to)
+            if (count > 0) { val d = ta.buffer.data; val sz = ta.kind.size; System.arraycopy(d, ta.byteOffset + from * sz, d, ta.byteOffset + to * sz, count * sz) }
+            ta
+        }
+        method(taProto, "entries", 0) { t, _, _ -> JSArrayIterator(arrayIteratorProto, validTA(t), 2) }
+        method(taProto, "keys", 0) { t, _, _ -> JSArrayIterator(arrayIteratorProto, validTA(t), 0) }
+        val taValues = method(taProto, "values", 0) { t, _, _ -> JSArrayIterator(arrayIteratorProto, validTA(t), 1) }
+        taProto.defineData(symIterator, taValues, PWC)
+        method(taProto, "every", 1) { t, a, _ -> val ta = validTA(t); val f = fnArg(a.arg(0), "every"); var ok = true; for (i in 0 until ta.length) if (!JS.toBoolean(call(f, a.arg(1), arrayOf(ta.getIndexed(i), i.toDouble(), ta)))) { ok = false; break }; ok }
+        method(taProto, "some", 1) { t, a, _ -> val ta = validTA(t); val f = fnArg(a.arg(0), "some"); var ok = false; for (i in 0 until ta.length) if (JS.toBoolean(call(f, a.arg(1), arrayOf(ta.getIndexed(i), i.toDouble(), ta)))) { ok = true; break }; ok }
+        method(taProto, "fill", 1) { t, a, _ ->
+            val ta = validTA(t); val v = ta.coerce(a.arg(0)); val len = ta.length
+            val s = relIdx(a.arg(1), len, 0); val e = relIdx(a.arg(2), len, len)
+            if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype.fill on a detached ArrayBuffer")
+            for (i in s until minOf(e, ta.length)) ta.write(i, v); ta
+        }
+        method(taProto, "filter", 1) { t, a, _ ->
+            val ta = validTA(t); val f = fnArg(a.arg(0), "filter")
+            val kept = ArrayList<Any?>()
+            for (i in 0 until ta.length) { val v = ta.getIndexed(i); if (JS.toBoolean(call(f, a.arg(1), arrayOf(v, i.toDouble(), ta)))) kept.add(v) }
+            val res = speciesCreate(ta, arrayOf(kept.size.toDouble())); for ((i, v) in kept.withIndex()) res.setIndexed(i, v); res
+        }
+        fun findImpl(name: String, fromEnd: Boolean, wantIndex: Boolean) = method(taProto, name, 1) { t, a, _ ->
+            val ta = validTA(t); val f = fnArg(a.arg(0), name); val len = ta.length
+            var res: Any? = if (wantIndex) -1.0 else Undefined
+            val range = if (fromEnd) (len - 1 downTo 0) else (0 until len)
+            for (i in range) { val v = ta.getIndexed(i); if (JS.toBoolean(call(f, a.arg(1), arrayOf(v, i.toDouble(), ta)))) { res = if (wantIndex) i.toDouble() else v; break } }
+            res
+        }
+        findImpl("find", false, false); findImpl("findIndex", false, true); findImpl("findLast", true, false); findImpl("findLastIndex", true, true)
+        method(taProto, "forEach", 1) { t, a, _ -> val ta = validTA(t); val f = fnArg(a.arg(0), "forEach"); for (i in 0 until ta.length) call(f, a.arg(1), arrayOf(ta.getIndexed(i), i.toDouble(), ta)); Undefined }
+        method(taProto, "includes", 1) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length; if (len == 0) return@method false
+            var k = relIdx(a.arg(1), len, 0); var found = false
+            while (k < len) { if (JS.sameValueZero(ta.read(k), a.arg(0))) { found = true; break }; k++ }
+            found
+        }
+        method(taProto, "indexOf", 1) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length; if (len == 0) return@method -1.0
+            var k = relIdx(a.arg(1), len, 0); var res = -1.0
+            while (k < minOf(len, ta.length)) { if (JS.strictEquals(ta.read(k), a.arg(0))) { res = k.toDouble(); break }; k++ }
+            res
+        }
+        method(taProto, "lastIndexOf", 1) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length; if (len == 0) return@method -1.0
+            val n = if (a.size > 1) JS.toIntegerOrInfinity(a[1]) else (len - 1).toDouble()
+            var k = if (n >= 0) minOf(n, (len - 1).toDouble()).toInt() else (len + n).toInt()
+            var res = -1.0
+            while (k >= 0) { if (JS.strictEquals(ta.read(k), a.arg(0))) { res = k.toDouble(); break }; k-- }
+            res
+        }
+        method(taProto, "join", 1) { t, a, _ ->
+            val ta = validTA(t); val sep = if (a.arg(0) === Undefined) "," else JS.toString(a.arg(0))
+            (0 until ta.length).joinToString(sep) { val v = ta.getIndexed(it); if (v === Undefined) "" else JS.toString(v) }
+        }
+        method(taProto, "map", 1) { t, a, _ ->
+            val ta = validTA(t); val f = fnArg(a.arg(0), "map"); val len = ta.length
+            val res = speciesCreate(ta, arrayOf(len.toDouble()))
+            for (i in 0 until len) res.setIndexed(i, call(f, a.arg(1), arrayOf(ta.getIndexed(i), i.toDouble(), ta)))
+            res
+        }
+        method(taProto, "reduce", 1) { t, a, _ ->
+            val ta = validTA(t); val f = fnArg(a.arg(0), "reduce"); var i = 0
+            var acc: Any?
+            if (a.size > 1) acc = a[1] else { if (ta.length == 0) throw typeError("Reduce of empty array with no initial value"); acc = ta.read(0); i = 1 }
+            while (i < ta.length) { acc = call(f, Undefined, arrayOf(acc, ta.getIndexed(i), i.toDouble(), ta)); i++ }
+            acc
+        }
+        method(taProto, "reduceRight", 1) { t, a, _ ->
+            val ta = validTA(t); val f = fnArg(a.arg(0), "reduceRight"); var i = ta.length - 1
+            var acc: Any?
+            if (a.size > 1) acc = a[1] else { if (ta.length == 0) throw typeError("Reduce of empty array with no initial value"); acc = ta.read(i); i-- }
+            while (i >= 0) { acc = call(f, Undefined, arrayOf(acc, ta.getIndexed(i), i.toDouble(), ta)); i-- }
+            acc
+        }
+        method(taProto, "reverse", 0) { t, _, _ -> val ta = validTA(t); val v = vals(ta).reversed(); for ((i, x) in v.withIndex()) ta.write(i, x); ta }
+        method(taProto, "set", 1) { t, a, _ ->
+            val ta = thisTA(t); val off = JS.toIntegerOrInfinity(a.arg(1)); if (off < 0) throw rangeError("offset is out of bounds")
+            if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer")
+            val src = a.arg(0)
+            val items: List<Any?> = if (src is JSTypedArray) { if (src.kind.isBig != ta.kind.isBig) throw typeError("Cannot mix BigInt and other types, use explicit conversions"); vals(src) }
+                else { val o = JS.toObject(src); val n = lengthOf(o).toInt(); List(n) { o.get(it.toString(), o) } }
+            if (off + items.size > ta.length) throw rangeError("offset is out of bounds")
+            for ((i, v) in items.withIndex()) ta.setIndexed(off.toInt() + i, v)
+            Undefined
+        }
+        method(taProto, "slice", 2) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length
+            val s = relIdx(a.arg(0), len, 0); val e = relIdx(a.arg(1), len, len); val count = maxOf(e - s, 0)
+            val res = speciesCreate(ta, arrayOf(count.toDouble()))
+            if (count > 0) { if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype.slice on a detached ArrayBuffer"); for (i in 0 until minOf(count, ta.length - s)) res.setIndexed(i, ta.read(s + i)) }
+            res
+        }
+        method(taProto, "subarray", 2) { t, a, _ ->
+            val ta = thisTA(t); val len = ta.length
+            val s = relIdx(a.arg(0), len, 0); val e = relIdx(a.arg(1), len, len); val count = maxOf(e - s, 0)
+            speciesCreate(ta, arrayOf(ta.buffer, (ta.byteOffset + s * ta.kind.size).toDouble(), count.toDouble()))
+        }
+        fun sorted(ta: JSTypedArray, cmp: Any?): List<Any?> {
+            val items = vals(ta)
+            if (cmp === Undefined) return if (ta.kind.isBig) items.sortedWith { x, y -> (x as BigInteger).compareTo(y as BigInteger) } else items.sortedWith { x, y -> (x as Double).compareTo(y as Double) }
+            return ArrayBuiltins.sortList(r, items, cmp)
+        }
+        method(taProto, "sort", 1) { t, a, _ ->
+            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined")
+            val ta = validTA(t); val s = sorted(ta, cmp); for ((i, v) in s.withIndex()) if (i < ta.length) ta.write(i, v); ta
+        }
+        method(taProto, "toSorted", 1) { t, a, _ ->
+            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined")
+            val ta = validTA(t); fromList(ta.kind, protos[ta.kind]!!, sorted(ta, cmp))
+        }
+        method(taProto, "toReversed", 0) { t, _, _ -> val ta = validTA(t); fromList(ta.kind, protos[ta.kind]!!, vals(ta).reversed()) }
+        method(taProto, "with", 2) { t, a, _ ->
+            val ta = validTA(t); val len = ta.length; val rel = JS.toIntegerOrInfinity(a.arg(0)); val idx = if (rel >= 0) rel else len + rel
+            val v = ta.coerce(a.arg(1))
+            if (idx < 0 || idx >= ta.length) throw rangeError("Invalid typed array index")
+            val items = vals(ta).toMutableList(); items[idx.toInt()] = v; fromList(ta.kind, protos[ta.kind]!!, items)
+        }
+        method(taProto, "toLocaleString", 0) { t, _, _ ->
+            val ta = validTA(t)
+            (0 until ta.length).joinToString(",") { val v = ta.getIndexed(it); val f = JS.toObject(v).get("toLocaleString"); JS.toString(call(f, v, emptyArray())) }
+        }
+        taProto.defineData("toString", arrayProto.getOwnData("toString"), PWC)
+
+        for (kind in TAKind.entries) {
+            val proto = JSObject(taProto)
+            protos[kind] = proto
+            val C = ctor(kind.jsName, 3, proto) { _, a, nt ->
+                if (nt == null) throw typeError("Constructor ${kind.jsName} requires 'new'")
+                val pr = protoFromCtor(nt, proto)
+                val first = a.arg(0)
+                when {
+                    first !is JSObject -> {
+                        val len = JS.toIndex(first)
+                        if (len * kind.size > Int.MAX_VALUE - 8) throw rangeError("Invalid typed array length: $len")
+                        allocate(kind, pr, len.toInt())
+                    }
+                    first is JSArrayBuffer -> {
+                        val off = JS.toIndex(a.arg(1))
+                        if (off % kind.size != 0L) throw rangeError("start offset of ${kind.jsName} should be a multiple of ${kind.size}")
+                        if (first.detached) throw typeError("Cannot perform Construct on a detached ArrayBuffer")
+                        val bufLen = first.data.size
+                        val newLen: Long
+                        if (a.arg(2) === Undefined) {
+                            if (bufLen % kind.size != 0) throw rangeError("byte length of ${kind.jsName} should be a multiple of ${kind.size}")
+                            if (off > bufLen) throw rangeError("Start offset $off is outside the bounds of the buffer")
+                            newLen = (bufLen - off) / kind.size
+                        } else {
+                            newLen = JS.toIndex(a.arg(2))
+                            if (off + newLen * kind.size > bufLen) throw rangeError("Invalid typed array length: $newLen")
+                        }
+                        JSTypedArray(pr, kind, first, off.toInt(), newLen.toInt())
+                    }
+                    first is JSTypedArray -> {
+                        if (first.buffer.detached) throw typeError("Cannot perform Construct on a detached ArrayBuffer")
+                        if (first.kind.isBig != kind.isBig) throw typeError("Cannot mix BigInt and other types, use explicit conversions")
+                        fromList(kind, pr, vals(first))
+                    }
+                    else -> {
+                        val iterM = vm.getMethod(first, symIterator)
+                        val items: List<Any?> = if (iterM != null) {
+                            if (first is JSArray && first.sparseLength < 0 && arrayIterIntact()) first.dense.map { if (it === Hole) Undefined else it }
+                            else { val l = ArrayList<Any?>(); vm.iterate(first) { l.add(it); true }; l }
+                        } else { val n = lengthOf(first).toInt(); List(n) { first.get(it.toString(), first) } }
+                        fromList(kind, pr, items)
+                    }
+                }
+            }
+            C.setProto(TA)
+            ctors[kind] = C
+            C.defineData("BYTES_PER_ELEMENT", kind.size.toDouble(), 0)
+            proto.defineData("BYTES_PER_ELEMENT", kind.size.toDouble(), 0)
+        }
+
+        // ------------------------------------------------------------ DataView
+        val dvProto = JSObject(objectProto)
+        ctor("DataView", 1, dvProto) { _, a, nt ->
+            if (nt == null) throw typeError("Constructor DataView requires 'new'")
+            val buf = a.arg(0) as? JSArrayBuffer ?: throw typeError("First argument to DataView constructor must be an ArrayBuffer")
+            val off = JS.toIndex(a.arg(1))
+            if (buf.detached) throw typeError("Cannot perform DataView on a detached ArrayBuffer")
+            if (off > buf.data.size) throw rangeError("Start offset $off is outside the bounds of the buffer")
+            val len = if (a.arg(2) === Undefined) buf.data.size - off else JS.toIndex(a.arg(2)).also { if (off + it > buf.data.size) throw rangeError("Invalid DataView length $it") }
+            JSDataView(protoFromCtor(nt, dvProto), buf, off.toInt(), len.toInt())
+        }
+        fun thisDV(t: Any?) = t as? JSDataView ?: throw typeError("Receiver is not a DataView")
+        getter(dvProto, "buffer") { t, _, _ -> thisDV(t).buffer }
+        getter(dvProto, "byteLength") { t, _, _ -> thisDV(t).byteLength.toDouble() }
+        getter(dvProto, "byteOffset") { t, _, _ -> thisDV(t).byteOffset.toDouble() }
+        dvProto.defineData(symToStringTag, "DataView", PC)
+        fun dvAccess(name: String, size: Int, kind: TAKind) {
+            method(dvProto, "get$name", 1) { t, a, _ ->
+                val dv = thisDV(t); val idx = JS.toIndex(a.arg(0)); val le = JS.toBoolean(a.arg(1))
+                if (idx + size > dv.byteLength) throw rangeError("Offset is outside the bounds of the DataView")
+                val bb = ByteBuffer.wrap(dv.buffer.data).order(if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN); val p = dv.byteOffset + idx.toInt()
+                when (kind) {
+                    TAKind.Int8 -> bb.get(p).toDouble(); TAKind.Uint8 -> (bb.get(p).toInt() and 0xFF).toDouble()
+                    TAKind.Int16 -> bb.getShort(p).toDouble(); TAKind.Uint16 -> (bb.getShort(p).toInt() and 0xFFFF).toDouble()
+                    TAKind.Int32 -> bb.getInt(p).toDouble(); TAKind.Uint32 -> (bb.getInt(p).toLong() and 0xFFFFFFFFL).toDouble()
+                    TAKind.Float32 -> bb.getFloat(p).toDouble(); TAKind.Float64 -> bb.getDouble(p)
+                    TAKind.BigInt64 -> BigInteger.valueOf(bb.getLong(p))
+                    else -> { val l = bb.getLong(p); if (l >= 0) BigInteger.valueOf(l) else BigInteger.valueOf(l).add(BigInteger.ONE.shiftLeft(64)) }
+                }
+            }
+            method(dvProto, "set$name", 2) { t, a, _ ->
+                val dv = thisDV(t); val idx = JS.toIndex(a.arg(0))
+                val v: Any? = if (kind.isBig) NumberBuiltins.toBigInt(r, a.arg(1)) else JS.toNumber(a.arg(1))
+                val le = JS.toBoolean(a.arg(2))
+                if (idx + size > dv.byteLength) throw rangeError("Offset is outside the bounds of the DataView")
+                val bb = ByteBuffer.wrap(dv.buffer.data).order(if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN); val p = dv.byteOffset + idx.toInt()
+                when (kind) {
+                    TAKind.Int8, TAKind.Uint8 -> bb.put(p, JS.toInt32(v as Double).toByte())
+                    TAKind.Int16, TAKind.Uint16 -> bb.putShort(p, JS.toInt32(v as Double).toShort())
+                    TAKind.Int32, TAKind.Uint32 -> bb.putInt(p, JS.toInt32(v as Double))
+                    TAKind.Float32 -> bb.putFloat(p, (v as Double).toFloat()); TAKind.Float64 -> bb.putDouble(p, v as Double)
+                    else -> bb.putLong(p, (v as BigInteger).toLong())
+                }
+                Undefined
+            }
+        }
+        dvAccess("Int8", 1, TAKind.Int8); dvAccess("Uint8", 1, TAKind.Uint8); dvAccess("Int16", 2, TAKind.Int16); dvAccess("Uint16", 2, TAKind.Uint16)
+        dvAccess("Int32", 4, TAKind.Int32); dvAccess("Uint32", 4, TAKind.Uint32); dvAccess("Float32", 4, TAKind.Float32); dvAccess("Float64", 8, TAKind.Float64)
+        dvAccess("BigInt64", 8, TAKind.BigInt64); dvAccess("BigUint64", 8, TAKind.BigUint64)
+    }
+}
+
+class JSDataView(proto: JSObject?, val buffer: JSArrayBuffer, val byteOffset: Int, val byteLength: Int) : JSObject(proto) { override val className get() = "DataView" }
