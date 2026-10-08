@@ -40,4 +40,35 @@ class ScriptRunnerTest {
         val p = page("<body><script>document.body.setAttribute('ran','1')</script></body>", js = false)
         assertNull(p.doc.body!!.getAttribute("ran"))
     }
+
+    @Test fun lifecycleEventsAndReadyState() {
+        val p = page("<body><script>var log=[]; log.push(document.readyState);" +
+            "document.addEventListener('DOMContentLoaded',()=>log.push('dcl:'+document.readyState));" +
+            "window.addEventListener('load',()=>{log.push('load:'+document.readyState); document.title=log.join(',')});</script></body>")
+        assertEquals("loading,dcl:interactive,load:complete", p.title)
+    }
+
+    private fun titleOf(p: Page) = p.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: ""
+
+    @Test fun clickCapturesBubblesAndCanBePrevented() {
+        val p = page("<body><div id=o><button id=b>x</button></div><script>var log=[];" +
+            "var o=document.getElementById('o'), b=document.getElementById('b');" +
+            "o.addEventListener('click',()=>log.push('o-cap'),true);" +
+            "o.addEventListener('click',e=>log.push('o-bub:'+e.target.id+':'+e.currentTarget.id));" +
+            "b.addEventListener('click',e=>{log.push('b'); e.preventDefault()});" +
+            "window.addEventListener('click',()=>document.title=log.join(','));</script></body>")
+        assertTrue(p.dispatchClick(p.doc.getElementById("b")!!))
+        assertEquals("o-cap,b,o-bub:b:o", titleOf(p))
+        assertFalse(p.dispatchClick(p.doc.getElementById("o")!!))
+    }
+
+    @Test fun onceOnHandlersAndCustomEvents() {
+        val p = page("<body><p id=x></p><script>var log=[]; var x=document.getElementById('x');" +
+            "x.addEventListener('click',()=>log.push('1'),{once:true}); x.onclick=()=>log.push('on');" +
+            "x.addEventListener('custom',e=>log.push('d'+e.detail)); x.dispatchEvent(new CustomEvent('custom',{detail:7}));" +
+            "document.addEventListener('click',()=>document.title=log.join(','));</script></body>")
+        p.dispatchClick(p.doc.getElementById("x")!!)
+        p.dispatchClick(p.doc.getElementById("x")!!)
+        assertEquals("d7,1,on,on", titleOf(p))
+    }
 }

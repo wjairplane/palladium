@@ -34,6 +34,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var dirty = true
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
+    private var scripts: ScriptRunner? = null
+    /** Let page scripts handle a click first; true if they called preventDefault. */
+    fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
 
@@ -66,7 +69,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        if (javascriptEnabled) ScriptRunner(this).run()
+        scripts = null
+        if (javascriptEnabled) scripts = ScriptRunner(this).also { it.run() }
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
         collectStylesheets()
         prefetchImages()
@@ -265,5 +269,5 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
-    fun shutdown() = pool.shutdownNow()
+    fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
 }

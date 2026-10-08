@@ -161,6 +161,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** Handle a tap on [node]; returns true if handled (navigation, control interaction). */
     fun click(node: Node?): Boolean {
+        val v = page.doc.version
+        if (page.dispatchClick(node)) { if (page.doc.version != v) relayout(); return true }
+        if (page.doc.version != v) relayout()
         var n: Node? = node
         var label: Element? = null
         while (n != null) {
