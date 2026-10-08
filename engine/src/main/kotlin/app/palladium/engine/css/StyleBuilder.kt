@@ -45,7 +45,7 @@ object StyleBuilder {
         cs.position = str("position", "static")
         cs.float = str("float", "none").let { if (it == "inline-start") "left" else if (it == "inline-end") "right" else it }
         cs.clear = str("clear", "none")
-        cs.visibility = str("visibility", "visible")
+        cs.visibility = str("visibility", parent?.visibility ?: "visible")
         cs.overflowX = str("overflow-x", "visible").let { if (it == "clip") "hidden" else it }
         cs.overflowY = str("overflow-y", "visible").let { if (it == "clip") "hidden" else it }
         if (cs.overflowX == "visible" && cs.overflowY != "visible") cs.overflowX = "auto"
