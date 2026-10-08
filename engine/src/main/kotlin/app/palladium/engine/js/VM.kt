@@ -121,6 +121,7 @@ class VM(val realm: Realm) {
         depth++
         if (depth > 400) { depth--; Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
         var f = base
+        val savedFrame = currentFrame; val savedInline = inlineDepth
         try {
             while (true) {
                 try {
@@ -133,7 +134,7 @@ class VM(val realm: Realm) {
                     f = unwind(currentFrame ?: f, base, err) ?: throw JSException(err)
                 }
             }
-        } finally { depth--; Realm.leave(prevRealm) }
+        } finally { depth--; currentFrame = savedFrame; inlineDepth = savedInline; Realm.leave(prevRealm) }
     }
 
     @JvmField var currentFrame: Frame? = null
@@ -338,6 +339,8 @@ class VM(val realm: Realm) {
                 Op.JUMP_FALSE_KEEP -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_TRUE_KEEP -> { val t = code[pc++]; if (JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_NOT_NULLISH_KEEP -> { val t = code[pc++]; if (!JS.isNullish(f.stack[f.sp - 1])) pc = t }
+                Op.LOAD_GLOBAL_THIS -> f.push(realm.global)
+                Op.JUMP_NULLISH_CALLEE -> { val t = code[pc++]; if (JS.isNullish(f.stack[f.sp - 2])) { f.sp -= 2; f.push(Undefined); pc = t } }
                 Op.JUMP_NULLISH_UNDEF -> { val t = code[pc++]; if (JS.isNullish(f.stack[f.sp - 1])) { f.stack[f.sp - 1] = Undefined; pc = t } }
                 Op.JUMP_NOT_UNDEF -> { val t = code[pc++]; if (f.stack[f.sp - 1] !== Undefined) pc = t }
                 Op.JUMP_NULLISH -> { val t = code[pc++]; if (JS.isNullish(f.stack[--f.sp])) pc = t }
@@ -848,8 +851,9 @@ class VM(val realm: Realm) {
         val it = rec.iterator as? JSObject ?: return
         val ret = it.get("return", it)
         if (JS.isNullish(ret)) return
-        val r = callValue(ret, it, emptyArray())
-        if (r !is JSObject && !rec.async) throw realm.typeError("Iterator result is not an object")
+        var r = callValue(ret, it, emptyArray())
+        if (rec.async && r is JSObject) r = realm.awaitSync(r)   // for-await closes by awaiting return(); best effort without suspending
+        if (r !is JSObject) throw realm.typeError("Iterator result is not an object")
     }
 
     /** Iterate any iterable; [f] returns false to stop (closing the iterator). */

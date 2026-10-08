@@ -247,6 +247,7 @@ class JSArray(proto: JSObject?, initial: Int = 0) : JSObject(proto) {
     }
 
     override fun set(key: Any, value: Any?, receiver: Any?): Boolean {
+        if (receiver === this && key == "length") return defineOwnProperty("length", Desc(value = value))
         if (receiver === this && sparseLength < 0) {
             val i = JS.arrayIndex(key)
             if (i >= 0 && i < dense.size && dense[i] !== Hole) { dense[i] = value; return true }

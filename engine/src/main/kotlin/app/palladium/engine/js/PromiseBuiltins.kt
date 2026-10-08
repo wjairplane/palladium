@@ -262,6 +262,10 @@ object PromiseBuiltins {
             call(o.get("then", o), t, arrayOf(thenF, catchF))
         }
         proto.defineData(symToStringTag, "Promise", PC)
+        method(global, "queueMicrotask", 1) { _, a, _ ->
+            val fn = a.arg(0); if (!JS.isCallable(fn)) throw typeError("The callback provided as parameter 1 is not a function")
+            enqueueMicrotask { call(fn, Undefined, emptyArray()) }; Undefined
+        }
     }
 
     /** Sequentially await [list] (optionally mapping each result), then call [done]. Used by Array.fromAsync. */
