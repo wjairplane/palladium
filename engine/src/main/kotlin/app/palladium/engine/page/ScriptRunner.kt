@@ -4,6 +4,7 @@ import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
+import app.palladium.engine.js.dom.NetApis
 import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Charsets
@@ -80,11 +81,13 @@ class ScriptRunner(private val page: Page) {
         val h = DomBindings.install(r, page.doc)
         realm = r; host = h
         WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
+        NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
         for (s in scripts) {
             val src = s.getAttribute("src")
             val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline"
-            r.runScript(code, name)
+            h.currentScript = s
+            try { r.runScript(code, name) } finally { h.currentScript = null }
         }
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         fire(r, h, "load", target = r.global, state = "complete")

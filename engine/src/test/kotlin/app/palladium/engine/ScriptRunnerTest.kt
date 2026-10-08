@@ -98,4 +98,10 @@ class ScriptRunnerTest {
             result("", "(i=new Image(50,20)).tagName, i.getAttribute('width'), (localStorage.setItem('k','hello'), localStorage.getItem('k'))," +
                 " localStorage.getItem('zz'), btoa('hi'), atob('aGk='), matchMedia('(min-width:1px)').matches"))
     }
+
+    @Test fun noscriptIsRenderedOnlyWhenScriptsAreOff() {
+        val html = "<body><noscript><p id=ns>no js</p></noscript></body>"
+        assertNotNull(page(html, js = false).doc.getElementById("ns"))
+        assertNull(page(html, js = true).doc.getElementById("ns"))
+    }
 }

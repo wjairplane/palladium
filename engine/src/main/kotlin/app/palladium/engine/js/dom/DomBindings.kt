@@ -3,6 +3,7 @@ package app.palladium.engine.js.dom
 import app.palladium.engine.css.CssParser
 import app.palladium.engine.dom.Comment
 import app.palladium.engine.dom.Document
+import app.palladium.engine.dom.DocumentFragment
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.dom.Text
@@ -36,7 +37,7 @@ object DomBindings {
         }
     }
 
-    class Host(val hub: EventHub, val wrap: (Node?) -> Any?) { var readyState = "loading" }
+    class Host(val hub: EventHub, val wrap: (Node?) -> Any?) { var readyState = "loading"; var currentScript: Element? = null }
 
     fun install(r: Realm, doc: Document): Host = with(r) {
         val nodeProto = JSObject(objectProto)
@@ -90,10 +91,13 @@ object DomBindings {
             }
             Undefined
         }
-        method(nodeProto, "appendChild", 1) { t, a, _ -> self(t).appendChild(nodeOf(a.arg(0))); a.arg(0) }
+        fun insert(parent: Node, n: Node, ref: Node?) {
+            if (n is DocumentFragment) n.children.toList().forEach { parent.insertBefore(it, ref) } else parent.insertBefore(n, ref)
+        }
+        method(nodeProto, "appendChild", 1) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), null); a.arg(0) }
         method(nodeProto, "removeChild", 1) { t, a, _ -> self(t).removeChild(nodeOf(a.arg(0))); a.arg(0) }
-        method(nodeProto, "insertBefore", 2) { t, a, _ -> self(t).insertBefore(nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
-        method(nodeProto, "replaceChild", 2) { t, a, _ -> self(t).replaceChild(nodeOf(a.arg(0)), nodeOf(a.arg(1))); a.arg(1) }
+        method(nodeProto, "insertBefore", 2) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
+        method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old); a.arg(1) }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
         method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
@@ -119,6 +123,8 @@ object DomBindings {
             Undefined
         }
         getter(elementProto, "outerHTML") { t, _, _ -> serialize(el(t)) }
+        method(elementProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(el(t).descendants().filter { e -> want.isNotEmpty() && want.all { it in e.classList } }.toList()) }
+        method(elementProto, "getElementsByTagName", 1) { t, a, _ -> val n = str(a.arg(0)).lowercase(); list(el(t).descendants().filter { n == "*" || it.localName == n }.toList()) }
         method(elementProto, "querySelector", 1) { t, a, _ -> wrap(select(el(t), str(a.arg(0))).firstOrNull()) }
         method(elementProto, "querySelectorAll", 1) { t, a, _ -> list(select(el(t), str(a.arg(0)))) }
         method(elementProto, "matches", 1) { t, a, _ -> val e = el(t); CssParser.parseSelectorList(str(a.arg(0))).any { it.matches(e) } }
@@ -141,6 +147,37 @@ object DomBindings {
             te?.let { e -> e.children.toList().forEach { e.removeChild(it) }; e.appendChild(d.createTextNode(str(a.arg(0)))) }
             Undefined
         }
+        fun collect(d: Node, f: (Element) -> Boolean): List<Element> = (d as? Document)?.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).filter(f).toList() } ?: emptyList()
+        getter(docProto, "currentScript") { _, _, _ -> wrap(host.currentScript) }
+        getter(docProto, "documentURI") { t, _, _ -> (self(t) as Document).url }
+        getter(docProto, "baseURI") { t, _, _ -> (self(t) as Document).url }
+        getter(docProto, "domain") { t, _, _ -> try { java.net.URI((self(t) as Document).url).host ?: "" } catch (e: Exception) { "" } }
+        getter(docProto, "characterSet") { _, _, _ -> "UTF-8" }
+        getter(docProto, "charset") { _, _, _ -> "UTF-8" }
+        getter(docProto, "contentType") { _, _, _ -> "text/html" }
+        getter(docProto, "compatMode") { t, _, _ -> if ((self(t) as Document).quirks) "BackCompat" else "CSS1Compat" }
+        getter(docProto, "hidden") { _, _, _ -> false }
+        getter(docProto, "visibilityState") { _, _, _ -> "visible" }
+        getter(docProto, "defaultView") { _, _, _ -> global }
+        getter(docProto, "scrollingElement") { t, _, _ -> wrap((self(t) as Document).documentElement) }
+        getter(docProto, "activeElement") { t, _, _ -> wrap((self(t) as Document).body) }
+        getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
+        getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }
+        getter(docProto, "links") { t, _, _ -> list(collect(self(t)) { it.isHtml("a", "area") && it.hasAttribute("href") }) }
+        getter(docProto, "scripts") { t, _, _ -> list(collect(self(t)) { it.isHtml("script") }) }
+        method(docProto, "hasFocus", 0) { _, _, _ -> true }
+        method(docProto, "createDocumentFragment", 0) { t, _, _ -> wrap(DocumentFragment().also { it.document = self(t) as Document }) }
+        method(docProto, "createComment", 1) { t, a, _ -> wrap(Comment(str(a.arg(0))).also { it.document = self(t) as Document }) }
+        method(docProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(collect(self(t)) { e -> want.isNotEmpty() && want.all { it in e.classList } }) }
+        method(docProto, "getElementsByName", 1) { t, a, _ -> list(collect(self(t)) { it.getAttribute("name") == str(a.arg(0)) }) }
+        fun write(t: Any?, a: Array<Any?>) {
+            val cs = host.currentScript ?: return          // after load, document.write would replace the page: ignored
+            val parent = cs.parent ?: return
+            val ref = cs.nextSibling
+            Html.fragment(a.joinToString("") { str(it) }).forEach { parent.insertBefore(it, ref) }
+        }
+        method(docProto, "write", 1) { t, a, _ -> write(t, a); Undefined }
+        method(docProto, "writeln", 1) { t, a, _ -> write(t, arrayOf<Any?>(*a, "\n")); Undefined }
         getter(docProto, "readyState") { _, _, _ -> host.readyState }
         method(docProto, "createEvent", 1) { _, a, _ -> hub.create("", false, false, JS.toStringSafe(a.arg(0)).removeSuffix("s").let { if (it == "Event" || it == "Events") "Event" else it }) }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
