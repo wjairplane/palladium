@@ -14,6 +14,8 @@ interface Platform {
     /** Decode image bytes; handle is passed back to Gfx.drawImage. */
     fun decodeImage(bytes: ByteArray, mime: String): ImageInfo?
     fun log(msg: String) {}
+    /** Value of the Accept header for image requests: only formats this platform can decode. */
+    val imageAccept: String get() = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
 }
 
 class Page(val platform: Platform, val http: HttpClient) : Resources {
@@ -164,7 +166,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (cur is ImageInfo) return cur
         if (cur === MISSING) return null
         return try {
-            val r = http.fetch(Request(u, headers = mapOf("Accept" to "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"), referrer = url))
+            val r = http.fetch(Request(u, headers = mapOf("Accept" to platform.imageAccept), referrer = url))
             val mime = r.mimeType.ifEmpty { guessMime(u) }
             if (mime.contains("svg") || u.lowercase().substringBefore('?').endsWith(".svg") || r.body.take(256).toByteArray().toString(kotlin.text.Charsets.UTF_8).trimStart().let { it.startsWith("<svg") || it.startsWith("<?xml") && it.contains("<svg") }) {
                 val svgDoc = Html.parse(Charsets.decode(r.body, "text/xml"), u)
