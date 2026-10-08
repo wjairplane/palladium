@@ -35,6 +35,11 @@ class CssTest {
         assertEquals(Color.parse("#123456"), m[d.q("a")]!!.color)
         assertEquals(20.0, m[d.q("a")]!!.fontSize)
     }
+    @Test fun visibilityInherits() {
+        val (d, m) = styled("<div style='visibility:hidden'><p id=a>x</p><p id=b style='visibility:visible'>y</p></div>")
+        assertEquals("hidden", m[d.q("a")]!!.visibility)
+        assertEquals("visible", m[d.q("b")]!!.visibility)
+    }
     @Test fun emUnitsUseOwnFontSize() {
         val (d, m) = styled("<div style='font-size:20px'><p id=a style='font-size:2em;margin-left:1em'>x</p></div>")
         assertEquals(40.0, m[d.q("a")]!!.fontSize)
