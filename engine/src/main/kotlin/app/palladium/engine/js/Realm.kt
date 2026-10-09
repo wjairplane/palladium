@@ -249,6 +249,16 @@ class Realm {
             try { job() } catch (e: JSException) { reportError(e.value) } finally { leave(prev) }
         }
     }
+    /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
+    @Volatile var interrupted = false
+    @Volatile var deadlineNanos = 0L
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000 }
+    fun clearBudget() { deadlineNanos = 0L }
+    fun checkInterrupt() {
+        if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
+        val d = deadlineNanos
+        if (d != 0L && System.nanoTime() - d > 0) throw ScriptTerminated("script ran too long")
+    }
     var errorReporter: ((Any?) -> Unit)? = null
     fun reportError(v: Any?) { errorReporter?.invoke(v) ?: System.err.println("Uncaught ${JSException.describe(v)}") }
 

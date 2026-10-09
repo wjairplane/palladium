@@ -64,6 +64,7 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
 
 class VM(val realm: Realm) {
     private var depth = 0
+    private var ticks = 0
     private val scopeTemplates = java.util.IdentityHashMap<ScopeInfo, Array<Any?>>()
     var stepBudget: Long = Long.MAX_VALUE
     var interruptCheck: (() -> Boolean)? = null
@@ -281,9 +282,9 @@ class VM(val realm: Realm) {
                     }
                 }
                 Op.THROW -> { f.pc = pc; throw JSException(f.stack[--f.sp]) }
-                Op.JUMP -> pc = code[pc]
+                Op.JUMP -> { val t = code[pc]; if (t < pc && (++ticks and 0x3FFF) == 0) realm.checkInterrupt(); pc = t }
                 Op.JUMP_FALSE -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[--f.sp])) pc = t }
-                Op.JUMP_TRUE -> { val t = code[pc++]; if (JS.toBoolean(f.stack[--f.sp])) pc = t }
+                Op.JUMP_TRUE -> { val t = code[pc++]; if (JS.toBoolean(f.stack[--f.sp])) { if (t < pc && (++ticks and 0x3FFF) == 0) realm.checkInterrupt(); pc = t } }
                 Op.JUMP_FALSE_KEEP -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_TRUE_KEEP -> { val t = code[pc++]; if (JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_NOT_NULLISH_KEEP -> { val t = code[pc++]; if (!JS.isNullish(f.stack[f.sp - 1])) pc = t }

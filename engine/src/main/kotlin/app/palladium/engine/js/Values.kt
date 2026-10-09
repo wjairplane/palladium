@@ -16,6 +16,9 @@ class JSSymbol(val description: String?, val registryKey: String? = null) {
 /** Private class element key (#name); identity-based. */
 class PrivateKey(val name: String) { override fun toString() = "#$name" }
 
+/** Thrown by the VM to abort a runaway or cancelled script. Not an Exception, so neither JS nor Kotlin handlers catch it. */
+class ScriptTerminated(msg: String) : Error(msg, null, false, false)
+
 class JSException(val value: Any?) : RuntimeException(null, null, false, false) {
     override val message: String get() = try { describe(value) } catch (e: Throwable) { "JS exception" }
     companion object {

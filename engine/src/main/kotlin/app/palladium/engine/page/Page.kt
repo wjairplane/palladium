@@ -36,6 +36,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var dirty = true
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
+    /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
+    var scriptBudgetMs = 5000L
     private var scripts: ScriptRunner? = null
     /** Let page scripts handle a click first; true if they called preventDefault. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
