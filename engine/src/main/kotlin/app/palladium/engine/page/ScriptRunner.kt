@@ -22,6 +22,8 @@ import java.util.concurrent.TimeoutException
 class ScriptRunner(private val page: Page) {
     private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?) { var runs = 0 }
 
+    private val SCRIPT_BUDGET_MS get() = page.scriptBudgetMs
+    private val CALLBACK_BUDGET_MS get() = maxOf(page.scriptBudgetMs / 2, 1L)
     private val jsTypes = setOf("", "text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript")
     private val timers = PriorityQueue<Timer>(compareBy<Timer>({ it.at }, { it.seq }))
     private val cancelled = HashSet<Int>()
@@ -48,7 +50,7 @@ class ScriptRunner(private val page: Page) {
         catch (e: Exception) { null }
     }
 
-    fun shutdown() { executor.shutdownNow() }
+    fun shutdown() { realm?.interrupted = true; executor.shutdownNow() }
 
     /** Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault. */
     fun dispatchClick(node: Node?, timeoutMs: Long = 5000): Boolean {
@@ -58,12 +60,13 @@ class ScriptRunner(private val page: Page) {
         val target = (n ?: return false)
         return submit(timeoutMs) {
             val prev = Realm.enter(r)
+            r.setBudget(CALLBACK_BUDGET_MS)
             try {
                 val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
                 val ok = h.hub.dispatch(h.wrap(target) as JSObject, ev)
                 r.runMicrotasks(); drainTimers(r)
                 !ok
-            } finally { Realm.leave(prev) }
+            } catch (e: ScriptTerminated) { page.platform.log("js: click handler: ${e.message}"); false } finally { r.clearBudget(); Realm.leave(prev) }
         } ?: false
     }
 
@@ -87,7 +90,8 @@ class ScriptRunner(private val page: Page) {
             val src = s.getAttribute("src")
             val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline"
             h.currentScript = s
-            try { r.runScript(code, name) } finally { h.currentScript = null }
+            r.setBudget(SCRIPT_BUDGET_MS)
+            try { r.runScript(code, name) } catch (e: ScriptTerminated) { page.platform.log("js: $name: ${e.message}") } finally { h.currentScript = null; r.clearBudget() }
         }
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         fire(r, h, "load", target = r.global, state = "complete")
@@ -153,7 +157,9 @@ class ScriptRunner(private val page: Page) {
             if (t.at > deadline || ran >= 500) { timers.add(t); break }
             if (t.id in cancelled) continue
             now = maxOf(now, t.at); ran++; t.runs++
-            if (JS.isCallable(t.fn)) try { r.call(t.fn, Undefined, t.args) } catch (e: JSException) { r.reportError(e.value) }
+            r.setBudget(CALLBACK_BUDGET_MS)
+            if (JS.isCallable(t.fn)) try { r.call(t.fn, Undefined, t.args) } catch (e: JSException) { r.reportError(e.value) } catch (e: ScriptTerminated) { page.platform.log("js: timer: ${e.message}") }
+            r.clearBudget()
             r.runMicrotasks()
             if (t.interval != null && t.runs < 20 && t.id !in cancelled) timers.add(Timer(t.id, now + t.interval, seq++, t.fn, t.args, t.interval).also { it.runs = t.runs })
         }

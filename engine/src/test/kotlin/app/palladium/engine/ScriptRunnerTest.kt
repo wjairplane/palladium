@@ -104,4 +104,24 @@ class ScriptRunnerTest {
         assertNotNull(page(html, js = false).doc.getElementById("ns"))
         assertNull(page(html, js = true).doc.getElementById("ns"))
     }
+
+    @Test fun runawayScriptsAreAbortedAndLaterScriptsStillRun() {
+        val p = Page(platform, HttpClient())
+        p.javascriptEnabled = true; p.scriptBudgetMs = 300
+        p.loadHtml("<body><p id=a>x</p><script>for(;;){}</script><script>document.getElementById('a').textContent='after'; setTimeout(function(){ while(true){} },1); setTimeout(function(){ document.title='timer-ok' },5)</script></body>", "https://example.test/")
+        assertEquals("after", p.doc.getElementById("a")!!.textContent)
+        assertEquals("timer-ok", p.title)
+        assertTrue(logs.any { it.contains("ran too long") }, logs.toString())
+    }
+
+    @Test fun shutdownStopsARunningScript() {
+        val r = app.palladium.engine.js.Realm()
+        var err: Throwable? = null
+        val t = Thread { try { r.runScript("while(true){}", "x") } catch (e: Throwable) { err = e } }
+        t.start(); Thread.sleep(200)
+        r.interrupted = true
+        t.join(5000)
+        assertFalse(t.isAlive)
+        assertTrue(err is app.palladium.engine.js.ScriptTerminated, err.toString())
+    }
 }
