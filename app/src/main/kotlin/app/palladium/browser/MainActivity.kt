@@ -70,6 +70,7 @@ class MainActivity : Activity(), TabListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashReporter.install(this)
         store = Store(this)
         restoreCookies()
         cookies.persist = { list -> main.post { persistCookies(list) } }
@@ -78,6 +79,7 @@ class MainActivity : Activity(), TabListener {
         val initial = intentUrl(intent)
         if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
         if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
+        CrashReporter.showIfPending(this)
     }
 
     override fun onNewIntent(intent: Intent) {

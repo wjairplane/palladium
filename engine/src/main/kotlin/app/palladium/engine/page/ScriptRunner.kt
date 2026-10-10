@@ -31,7 +31,7 @@ class ScriptRunner(private val page: Page) {
     private var seq = 0L
     private var now = 0L
 
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "palladium-js", 256L * 1024 * 1024).also { it.isDaemon = true } }
+    private val executor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }
     private var realm: Realm? = null
     private var host: DomBindings.Host? = null
 
@@ -44,7 +44,8 @@ class ScriptRunner(private val page: Page) {
     }
 
     private fun <T> submit(timeoutMs: Long, task: () -> T): T? {
-        val f = executor.submit<T> { try { task() } catch (e: Throwable) { page.platform.log("js: $e"); throw e } }
+        val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { page.platform.log("js: $e"); throw e } } }
+            catch (e: Throwable) { page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
         catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, continuing without waiting"); null }
         catch (e: Exception) { null }
