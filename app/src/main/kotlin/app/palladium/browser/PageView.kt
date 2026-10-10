@@ -127,8 +127,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         }
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
             val t = tab ?: return false
-            val node = hit(e.x, e.y)
-            if (!t.click(node)) { if (t.focused != null) t.focus(null) }
+            try {
+                val node = hit(e.x, e.y)
+                if (!t.click(node)) { if (t.focused != null) t.focus(null) }
+            } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex) }
             invalidate(); return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
