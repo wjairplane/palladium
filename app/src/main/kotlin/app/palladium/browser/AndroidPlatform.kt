@@ -53,6 +53,7 @@ class AndroidMeasurer : TextMeasurer {
 
 class AndroidPlatform : Platform {
     override val measurer = AndroidMeasurer()
+    private companion object { const val MIN_HEADROOM = 96L * 1024 * 1024 }
     override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? {
         return try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -60,9 +61,14 @@ class AndroidPlatform : Platform {
             if (opts.outWidth <= 0) return null
             // downsample huge images to bound memory (max 2048px on the long side)
             var sample = 1
-            while (maxOf(opts.outWidth, opts.outHeight) / sample > 2048) sample *= 2
+            while (maxOf(opts.outWidth, opts.outHeight) / sample > 1280) sample *= 2
+            val cost = (opts.outWidth / sample).toLong() * (opts.outHeight / sample) * 4
+            // image-heavy pages must not exhaust the heap: skip the decode when it would leave too little headroom
+            val rt = Runtime.getRuntime()
+            if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) < cost * 2 + MIN_HEADROOM) { System.gc(); if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) < cost * 2 + MIN_HEADROOM) { Log.w("Palladium", "image skipped: low memory"); return null } }
             val o2 = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2) ?: return null
+            val bmp = try { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2) } catch (e: Throwable) { null }
+            if (bmp == null) return null
             ImageInfo(opts.outWidth.toDouble(), opts.outHeight.toDouble(), bmp)
         } catch (e: Throwable) { null }
     }
