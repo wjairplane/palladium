@@ -89,10 +89,14 @@ object CrashReporter {
 
     fun showIfPending(a: Activity) {
         val text = takePending(a) ?: return
+        show(a, "Palladium closed unexpectedly", text)
+    }
+
+    fun show(a: Activity, title: String, text: String) {
         val tv = TextView(a).apply { this.text = text; textSize = 11f; typeface = android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true); val p = (16 * a.resources.displayMetrics.density).toInt(); setPadding(p, p, p, p) }
-        AlertDialog.Builder(a).setTitle("Palladium closed unexpectedly").setView(ScrollView(a).apply { addView(tv) })
+        AlertDialog.Builder(a).setTitle(title).setView(ScrollView(a).apply { addView(tv) })
             .setPositiveButton("Copy") { _, _ -> (a.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("crash", text)) }
-            .setNeutralButton("Share") { _, _ -> a.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share crash info")) }
+            .setNeutralButton("Share") { _, _ -> a.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share")) }
             .setNegativeButton("Close", null).show()
     }
 }

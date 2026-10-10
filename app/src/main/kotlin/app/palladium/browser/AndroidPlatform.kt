@@ -72,5 +72,11 @@ class AndroidPlatform : Platform {
             ImageInfo(opts.outWidth.toDouble(), opts.outHeight.toDouble(), bmp)
         } catch (e: Throwable) { null }
     }
-    override fun log(msg: String) { Log.d("Palladium", msg) }
+    private val lines = java.util.ArrayDeque<String>()
+    override fun log(msg: String) {
+        Log.d("Palladium", msg)
+        synchronized(lines) { if (lines.size >= 300) lines.removeFirst(); lines.addLast(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + " " + msg.take(300)) }
+    }
+    /** Recent engine log lines, newest first, for the in-app diagnostics view. */
+    fun recentLog(): String = synchronized(lines) { lines.descendingIterator().asSequence().joinToString("\n") }
 }

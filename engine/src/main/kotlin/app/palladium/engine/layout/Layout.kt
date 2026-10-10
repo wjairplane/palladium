@@ -538,8 +538,9 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         else if (h == null) { h = if (ratio != null) w / ratio else ih ?: 150.0 }
         // max/min constraints (preserve ratio)
         var ww = w!!; var hh = h!!
-        val maxW = s.maxWidth?.let { if (it is Len.Keyword) null else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
-        val minW = s.minWidth.let { if (it is Len.Auto || it is Len.Keyword) 0.0 else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
+        // cbW == 0 is the intrinsic-size probe (shrink-to-fit, table cells): percentage limits have no base there and must not collapse the image
+        val maxW = s.maxWidth?.let { if (it is Len.Keyword || (it.hasPct && cbW <= 0.0)) null else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
+        val minW = s.minWidth.let { if (it is Len.Auto || it is Len.Keyword || (it.hasPct && cbW <= 0.0)) 0.0 else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
         val maxH = s.maxHeight?.let { if (it is Len.Keyword || it.hasPct) null else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
         val minH = s.minHeight.let { if (it is Len.Auto || it is Len.Keyword || it.hasPct) 0.0 else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
         val autoBoth = (wSpec is Len.Auto) && (hSpec is Len.Auto)
