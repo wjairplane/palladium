@@ -108,12 +108,13 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             }
         }
         for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { sheets.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+        platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
 
     private fun fetchCss(abs: String, depth: Int): Stylesheet? {
         return try {
             val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
-            if (!r.ok) return null
+            if (!r.ok) { platform.log("css $abs: HTTP ${r.status}"); return null }
             val text = Charsets.decode(r.body, r.contentType.ifEmpty { "text/css" })
             val sheet = CssParser.parse(text)
             // inline @import
