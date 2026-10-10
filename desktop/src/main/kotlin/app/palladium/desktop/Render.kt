@@ -34,8 +34,9 @@ fun main(args: Array<String>) {
     page.prefetchCssImages()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()
+    System.getenv("PALLADIUM_DEBUG_IMG")?.let { k -> for ((u, v) in page.images) if (k in u) System.err.println("image $u -> ${if (v is app.palladium.engine.layout.ImageInfo) "${v.width}x${v.height}" else v.toString().take(40)}") }
     System.getenv("PALLADIUM_DEBUG_CLASS")?.let { cls ->
-        for ((e, cs) in tree.styles) if (cls in (e.getAttribute("class") ?: "").split(' ')) System.err.println("<${e.tagName} .$cls> display=${cs.display} position=${cs.position} visibility=${cs.visibility} overflow=${cs.overflowX}")
+        for ((e, cs) in tree.styles) if (cls in (e.getAttribute("class") ?: "").split(' ')) { val bx = tree.boxes[e]; System.err.println("<${e.tagName} .$cls> display=${cs.display} position=${cs.position} float=${cs.float} width=${cs.width} visibility=${cs.visibility} overflow=${cs.overflowX} box=${bx?.let { "x=${it.x} y=${it.y} w=${it.w} h=${it.h}" }}"); var q = e.parent; while (q is app.palladium.engine.dom.Element) { val b2 = tree.boxes[q]; val c2 = tree.styles[q]; System.err.println("    ^ <${q.tagName} class='${q.getAttribute("class") ?: ""}'> display=${c2?.display} float=${c2?.float} width=${c2?.width} box=${b2?.let { "w=${it.w} h=${it.h}" }}"); q = q.parent; if (q is app.palladium.engine.dom.Element && q.tagName.equals("section", true)) break } }
     }
     val scale = page.initialScale
     val h = minOf(maxH, page.contentHeight * scale).toInt().coerceAtLeast(100)

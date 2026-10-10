@@ -112,4 +112,13 @@ class LayoutTest {
         val frags = listOf("<div>", "</div>", "<p>", "<span>", "text ", "<br>", "<table>", "<tr>", "<td>", "<ul>", "<li>", "<img>", "<b>", "</b>", "<div style='float:left;width:30px'>", "<div style='position:absolute'>", "<a href=x>", "<input>", "<button>", "<h1>", "long long long words here ", "<div style='display:flex'>", "<div style='display:grid'>", "<div style='display:inline-block'>")
         repeat(300) { val sb = StringBuilder(); repeat(r.nextInt(40)) { sb.append(frags[r.nextInt(frags.size)]) }; lay(sb.toString()) }
     }
+
+    @Test fun percentMaxWidthImageDoesNotCollapseInShrinkToFitTable() {
+        val res = object : Resources { override fun image(url: String) = ImageInfo(250.0, 163.0, null) }
+        val doc = app.palladium.engine.html.Html.parse("<!doctype html><style>body{margin:0}</style><figure id=f style='display:table;margin:0'><img id=i src='a.png' style='max-width:100%;height:auto'></figure>")
+        val t = Pipeline.layout(doc, 800.0, 600.0, FixedMeasurer, res)
+        val img = t.boxes[doc.getElementById("i")!!]!!
+        assertEquals(250.0, img.w, 0.01)
+        assertTrue(t.box("f").w >= 250.0, "figure ${t.box("f").w}")
+    }
 }
