@@ -400,7 +400,10 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         val t = current ?: return
         val isArea = e.isHtml("textarea")
         val type = Forms.inputType(e)
+        for (i in content.childCount - 1 downTo 0) if (content.getChildAt(i).tag == "palladium-editor") content.removeViewAt(i)
         val ed = EditText(this)
+        ed.tag = "palladium-editor"
+        ed.setTextColor(Color.BLACK); ed.setHintTextColor(0xFF757575.toInt())
         ed.setText(Forms.value(e))
         ed.setTextSize(TypedValue.COMPLEX_UNIT_PX, (13.333 * pageView.scale).toFloat().coerceAtLeast(12 * dp))
         ed.setPadding((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
@@ -439,7 +442,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         val ed = editor ?: return; val e = editing ?: return
         val r = pageView.screenRectOf(e) ?: return
         val lp = ed.layoutParams as FrameLayout.LayoutParams
-        lp.leftMargin = r[0].toInt(); lp.topMargin = r[1].toInt(); lp.width = maxOf((40 * dp).toInt(), r[2].toInt()); lp.height = maxOf((36 * dp).toInt(), r[3].toInt())
+        lp.leftMargin = (pageView.left + r[0]).toInt(); lp.topMargin = (pageView.top + r[1]).toInt(); lp.width = maxOf((40 * dp).toInt(), r[2].toInt()); lp.height = maxOf((36 * dp).toInt(), r[3].toInt())
         ed.layoutParams = lp
     }
 
