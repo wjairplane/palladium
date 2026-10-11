@@ -459,7 +459,11 @@ object UrlUtil {
         if (ref.startsWith("data:") || ref.startsWith("blob:") || ref.startsWith("javascript:") || ref.startsWith("about:")) return ref
         return try {
             if (base == "about:blank" || base.isEmpty()) java.net.URI(ref).toString()
-            else java.net.URI(base.substringBefore('#')).resolve(java.net.URI(encode(ref))).toString()
+            else {
+                val b = java.net.URI(base.substringBefore('#'))
+                val fixed = if (b.host != null && b.rawPath.isNullOrEmpty()) java.net.URI(b.scheme + "://" + b.rawAuthority + "/" + (b.rawQuery?.let { "?$it" } ?: "")) else b
+                fixed.resolve(java.net.URI(encode(ref))).toString()
+            }
         } catch (e: Exception) { ref }
     }
     private fun encode(s: String): String {

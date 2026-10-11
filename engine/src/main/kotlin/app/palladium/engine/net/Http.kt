@@ -27,7 +27,7 @@ class CookieJar {
 
     @Synchronized fun all(): List<Cookie> = cookies.toList()
     @Synchronized fun load(list: List<Cookie>) { cookies.clear(); cookies.addAll(list) }
-    @Synchronized fun clear() { cookies.clear(); persist?.invoke(cookies) }
+    @Synchronized fun clear() { cookies.clear(); persist?.invoke(cookies.toList()) }
 
     @Synchronized fun set(url: String, header: String, fromScript: Boolean = false) {
         val u = try { URI(url) } catch (e: Exception) { return }
@@ -52,9 +52,9 @@ class CookieJar {
         }
         if (fromScript && httpOnly) return
         cookies.removeAll { it.name == name && it.domain == domain && it.path == path }
-        if (expires != null && expires!! < System.currentTimeMillis()) { persist?.invoke(cookies); return }
+        if (expires != null && expires!! < System.currentTimeMillis()) { persist?.invoke(cookies.toList()); return }
         cookies.add(Cookie(name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite))
-        persist?.invoke(cookies)
+        persist?.invoke(cookies.toList())
     }
 
     @Synchronized fun header(url: String, fromScript: Boolean = false): String? {

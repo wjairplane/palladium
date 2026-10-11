@@ -73,7 +73,7 @@ class MainActivity : Activity(), TabListener {
         CrashReporter.install(this)
         store = Store(this)
         restoreCookies()
-        cookies.persist = { list -> main.post { persistCookies(list) } }
+        cookies.persist = { list -> main.post { persistCookies(list.toList()) } }
         buildUi()
         val saved = store.savedTabs()
         val initial = intentUrl(intent)
