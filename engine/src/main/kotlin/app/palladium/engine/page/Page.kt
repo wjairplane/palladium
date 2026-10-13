@@ -194,9 +194,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 }
             }
             val info = if (r.ok) platform.decodeImage(r.body, mime) else null
+            if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed ($mime, ${r.body.size} bytes)" else "HTTP ${r.status}"}")
             images[u] = info ?: MISSING
             info
-        } catch (e: Exception) { images[u] = MISSING; null }
+        } catch (e: Exception) { platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null }
     }
     private fun guessMime(u: String) = when (u.substringBefore('?').substringAfterLast('.').lowercase()) { "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"; "webp" -> "image/webp"; "svg" -> "image/svg+xml"; else -> "" }
 
