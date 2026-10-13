@@ -567,13 +567,18 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                     }
                 }
                 is BgImage.Url -> {
-                    val handle = host.image(UrlUtil.resolve(tree.doc.url, img.url))
-                    val isz = handle?.let { g.imageSize(it) }
-                    if (handle == null || isz == null) { g.restore(); continue }
+                    val url = UrlUtil.resolve(tree.doc.url, img.url)
+                    val svg = host.svgImage(url)
+                    val handle = if (svg == null) host.image(url) else null
+                    val isz = if (svg != null) svgSize(svg) else handle?.let { g.imageSize(it) }
+                    if (isz == null || (svg == null && handle == null)) { g.restore(); continue }
                     val (tw, th) = tileSize(layer, ow, oh, isz)
                     if (tw <= 0 || th <= 0) { g.restore(); continue }
                     val tx = ox + layer.posX.resolve(ow - tw); val ty = oy + layer.posY.resolve(oh - th)
-                    tile(cx, cy, cw, ch, tx, ty, tw, th, layer) { x, y -> g.drawImage(handle, 0.0, 0.0, isz.first, isz.second, x, y, tw, th) }
+                    tile(cx, cy, cw, ch, tx, ty, tw, th, layer) { x, y ->
+                        if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th)
+                        else g.drawImage(handle!!, 0.0, 0.0, isz.first, isz.second, x, y, tw, th)
+                    }
                 }
             }
             g.restore()

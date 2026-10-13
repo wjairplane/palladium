@@ -438,8 +438,8 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val hPad = a.pl + a.pr + a.bl + a.br; val vPad = a.pt + a.pb + a.bt + a.bb
         var bw: Double? = null
         val specW = s.width
-        if (specW !is Len.Auto && specW !is Len.Keyword) bw = specW.resolve(cbW).let { if (s.borderBoxSizing) it else it + hPad }
-        else if (a is ReplacedBox) { sizeReplaced(a, cbW); bw = a.w }
+        if (a is ReplacedBox) { sizeReplaced(a, cbW); bw = a.w }
+        else if (specW !is Len.Auto && specW !is Len.Keyword) bw = specW.resolve(cbW).let { if (s.borderBoxSizing) it else it + hPad }
         else if (!left.isAuto && !right.isAuto) bw = cbW - left.resolve(cbW) - right.resolve(cbW) - a.ml - a.mr
         if (a is BlockBox) {
             if (bw == null) {
