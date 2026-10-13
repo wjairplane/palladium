@@ -430,6 +430,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
         editor = ed; editing = e
+        pageView.hideFocusedControl = true
+        platform.log("editor: start <${e.tagName} class='${e.getAttribute("class") ?: ""}'> rect=${pageView.screenRectOf(e)?.joinToString(",") { it.toInt().toString() }}")
         content.addView(ed, FrameLayout.LayoutParams(100, 100))
         pageView.ensureVisible(e)
         updateEditorPosition()
@@ -451,6 +453,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         editing?.let { it.formValue = ed.text.toString() }
         content.removeView(ed)
         editor = null; editing = null
+        pageView.hideFocusedControl = false; pageView.invalidate()
+        platform.log("editor: commit")
         current?.relayout()
     }
 

@@ -27,6 +27,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     var tab: Tab? = null
         set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; requestLayoutAsync(); invalidate() }
     var scrollXc = 0.0; var scrollYc = 0.0
+    /** true while a native text editor is shown over the focused control */
+    var hideFocusedControl = false
     var userZoom = 1.0
     var highlights: List<Highlight> = emptyList()
     var onLongPressNode: ((Node?, Float, Float) -> Unit)? = null
@@ -79,7 +81,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     fun scrollToY(y: Double) { scroller.forceFinished(true); scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
 
-    private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false)
+    private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false, hideFocusedControl)
 
     override fun onDraw(canvas: Canvas) {
         val t = tab ?: return

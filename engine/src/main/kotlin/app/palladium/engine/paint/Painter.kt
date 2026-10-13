@@ -13,6 +13,8 @@ class PaintOptions(
     var focus: Element? = null, var caretOn: Boolean = true,
     var highlights: List<Highlight> = emptyList(),
     var darkMode: Boolean = false,
+    /** the host shows a native editor over the focused text control, so don't paint the control's own text, caret and ring */
+    var hideFocusedControl: Boolean = false,
 )
 
 /** Host-provided rendering of special content. */
@@ -838,6 +840,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val type = (e.getAttribute("type") ?: "text").lowercase()
         val cx = r.bl + r.pl; val cy = r.bt + r.pt; val cw = r.contentW; val ch = r.contentH
         val focused = opts.focus === e
+        if (focused && opts.hideFocusedControl && type !in setOf("checkbox", "radio", "button", "submit", "reset", "image", "range", "color", "file")) return
         when (type) {
             "checkbox" -> {
                 val checked = e.checked ?: e.hasAttribute("checked")
@@ -898,6 +901,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintTextArea(g: Gfx, r: ReplacedBox) {
         val e = r.element!!; val s = r.style; val font = fontOf(s)
+        if (opts.hideFocusedControl && opts.focus === e) return
         val cx = r.bl + r.pl; val cy = r.bt + r.pt; val cw = r.contentW; val ch = r.contentH
         val value = e.formValue ?: e.textContent
         val placeholder = e.getAttribute("placeholder")
