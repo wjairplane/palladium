@@ -121,4 +121,11 @@ class LayoutTest {
         assertEquals(250.0, img.w, 0.01)
         assertTrue(t.box("f").w >= 250.0, "figure ${t.box("f").w}")
     }
+
+    @Test fun absoluteInputWithExplicitWidthStillGetsAHeight() {
+        val t = lay("<form style='position:relative;height:40px'><input id=b type=submit value='' style='position:absolute;top:0;bottom:0;margin:auto;width:18px;min-height:30px'></form>")
+        val b = t.boxes[t.doc.getElementById("b")!!]!!
+        assertTrue(b.h >= 30.0, "button height ${b.h}")
+        assertEquals((40.0 - b.h) / 2, b.absY(), 0.01)
+    }
 }
