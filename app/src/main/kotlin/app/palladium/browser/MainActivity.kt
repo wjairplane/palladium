@@ -143,6 +143,7 @@ class MainActivity : Activity(), TabListener {
         pageView = PageView(this, platform.measurer)
         pageView.onLongPressNode = { n, x, y -> longPress(n) }
         pageView.onScrollChanged = { updateEditorPosition() }
+        pageView.onPainted = { updateEditorPosition() }
         content.addView(pageView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         pageView.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob -> if (r - l != or - ol || b - t != ob - ot) onViewportChanged() }
         // find bar
@@ -444,7 +445,10 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         val ed = editor ?: return; val e = editing ?: return
         val r = pageView.screenRectOf(e) ?: return
         val lp = ed.layoutParams as FrameLayout.LayoutParams
-        lp.leftMargin = (pageView.left + r[0]).toInt(); lp.topMargin = (pageView.top + r[1]).toInt(); lp.width = maxOf((40 * dp).toInt(), r[2].toInt()); lp.height = maxOf((36 * dp).toInt(), r[3].toInt())
+        val left = (pageView.left + r[0]).toInt(); val top = (pageView.top + r[1]).toInt()
+        val w = maxOf((40 * dp).toInt(), r[2].toInt()); val h = maxOf((36 * dp).toInt(), r[3].toInt())
+        if (lp.leftMargin == left && lp.topMargin == top && lp.width == w && lp.height == h) return
+        lp.leftMargin = left; lp.topMargin = top; lp.width = w; lp.height = h
         ed.layoutParams = lp
     }
 
