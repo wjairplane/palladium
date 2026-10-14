@@ -33,6 +33,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     var highlights: List<Highlight> = emptyList()
     var onLongPressNode: ((Node?, Float, Float) -> Unit)? = null
     var onScrollChanged: ((Double) -> Unit)? = null
+    /** called after every draw so overlays (the text editor) can follow the page when scroll or layout changes without a scroll event */
+    var onPainted: (() -> Unit)? = null
     var caretOn = true
 
     private val density = resources.displayMetrics.density.toDouble()
@@ -93,6 +95,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         canvas.scale(s, s)
         try { page.paintTree(tr, AndroidGfx(canvas, measurer), opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e) }
         canvas.restore()
+        onPainted?.invoke()
         // scroll indicator
         val ch = contentHeight()
         if (ch > viewportHc + 1) {
