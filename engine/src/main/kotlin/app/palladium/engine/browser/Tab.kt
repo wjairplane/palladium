@@ -23,6 +23,8 @@ interface TabListener {
     fun onFocusInput(tab: Tab, e: Element?) {}
     fun onSelectRequested(tab: Tab, e: Element) {}
     fun onScrollTo(tab: Tab, y: Double) {}
+    /** A script scrolled the page to (x, y); hosts that can scroll horizontally override this. */
+    fun onScrollTo(tab: Tab, x: Double, y: Double) = onScrollTo(tab, y)
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
@@ -45,7 +47,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     val canGoBack get() = index > 0
     val canGoForward get() = index < history.size - 1
 
-    private fun newPage() = Page(platform, http).also { p -> p.onInvalidate = { listener?.onInvalidate(this) } }
+    private fun newPage() = Page(platform, http).also { p ->
+        p.onInvalidate = { listener?.onInvalidate(this) }
+        p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts
+    }
 
     /** Turn URL-bar input into a URL. */
     fun resolveInput(input: String): String {
@@ -132,7 +137,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
     }
 
+    /** Scroll position of the view, reported by the UI; the page forwards changes to its scripts (scrollY, `scroll` events). */
     var lastScrollY = 0.0
+        set(v) { field = v; page.scrollY = v }
+    var lastScrollX = 0.0
+        set(v) { field = v; page.scrollX = v }
 
     private fun truncateForward() { while (history.size > index + 1) history.removeAt(history.size - 1) }
 
