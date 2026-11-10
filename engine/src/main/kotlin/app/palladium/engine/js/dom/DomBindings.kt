@@ -37,9 +37,14 @@ object DomBindings {
         }
     }
 
-    class Host(val hub: EventHub, val wrap: (Node?) -> Any?) { var readyState = "loading"; var currentScript: Element? = null }
+    class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
+        var readyState = "loading"; var currentScript: Element? = null
+        /** Layout geometry for this realm's scripts (see [ScriptLayout]). */
+        val geo = GeoCache(layout)
+        var rects: DomRects? = null
+    }
 
-    fun install(r: Realm, doc: Document): Host = with(r) {
+    fun install(r: Realm, doc: Document, layout: ScriptLayout = NoLayout): Host = with(r) {
         val nodeProto = JSObject(objectProto)
         val elementProto = JSObject(nodeProto)
         val textProto = JSObject(nodeProto)
@@ -66,8 +71,8 @@ object DomBindings {
         val hub = EventHub(r, ::wrap)
         hub.install()
         hub.installTargetMethods(nodeProto)
-        val host = Host(hub, ::wrap)
-        ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub)
+        val host = Host(hub, ::wrap, layout)
+        ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub, host)
 
         // ---- Node
         getter(nodeProto, "nodeType") { t, _, _ -> self(t).nodeType.toDouble() }
@@ -159,7 +164,8 @@ object DomBindings {
         getter(docProto, "hidden") { _, _, _ -> false }
         getter(docProto, "visibilityState") { _, _, _ -> "visible" }
         getter(docProto, "defaultView") { _, _, _ -> global }
-        getter(docProto, "scrollingElement") { t, _, _ -> wrap((self(t) as Document).documentElement) }
+        getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
+        GeometryApis.installDocument(r, docProto, host) { wrap(it) }
         getter(docProto, "activeElement") { t, _, _ -> wrap((self(t) as Document).body) }
         getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
         getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }

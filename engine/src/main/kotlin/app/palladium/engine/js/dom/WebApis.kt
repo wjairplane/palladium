@@ -129,24 +129,14 @@ object WebApis {
         g.defineData("sessionStorage", storage("sessionStorage", LinkedHashMap()), PWC)
 
         // ---- viewport, media queries, performance, observers, base64
-        g.defineData("innerWidth", viewportW, PWEC); g.defineData("innerHeight", viewportH, PWEC)
-        g.defineData("outerWidth", viewportW, PWEC); g.defineData("outerHeight", viewportH, PWEC)
-        g.defineData("devicePixelRatio", 1.0, PWEC)
-        g.defineData("scrollX", 0.0, PWEC); g.defineData("scrollY", 0.0, PWEC); g.defineData("pageXOffset", 0.0, PWEC); g.defineData("pageYOffset", 0.0, PWEC)
-        for (n in listOf("scrollTo", "scrollBy", "scroll", "focus", "blur", "alert", "print")) method(g, n, 0) { _, _, _ -> Undefined }
-        method(g, "matchMedia", 1) { _, a, _ ->
-            val m = JSObject(objectProto); val q = str(a.arg(0))
-            m.defineData("media", q, PWEC); m.defineData("matches", false, PWEC)
-            for (n in listOf("addListener", "removeListener", "addEventListener", "removeEventListener")) method(m, n, 1) { _, _, _ -> Undefined }
-            m
-        }
+        WindowApis.install(r, doc, host)   // viewport, screen, scrolling, matchMedia and the layout observers: real values from the page's layout
         val t0 = System.nanoTime()
         val perf = JSObject(objectProto)
         method(perf, "now", 0) { _, _, _ -> (System.nanoTime() - t0) / 1e6 }
         perf.defineData("timeOrigin", System.currentTimeMillis().toDouble(), PWEC)
         for (n in listOf("mark", "measure", "clearMarks", "clearMeasures")) method(perf, n, 1) { _, _, _ -> Undefined }
         g.defineData("performance", perf, PWC)
-        for (name in listOf("MutationObserver", "IntersectionObserver", "ResizeObserver", "PerformanceObserver")) {
+        for (name in listOf("MutationObserver", "PerformanceObserver")) {
             val p = JSObject(objectProto)
             for (n in listOf("observe", "unobserve", "disconnect")) method(p, n, 1) { _, _, _ -> Undefined }
             method(p, "takeRecords", 0) { _, _, _ -> newArray() }
