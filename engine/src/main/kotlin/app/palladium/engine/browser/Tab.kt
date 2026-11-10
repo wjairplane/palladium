@@ -45,7 +45,15 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     val canGoBack get() = index > 0
     val canGoForward get() = index < history.size - 1
 
-    private fun newPage() = Page(platform, http).also { p -> p.onInvalidate = { listener?.onInvalidate(this) } }
+    /** False while the tab is in the background or the app isn't on screen: its page's timers wait. */
+    @Volatile var visible = true
+        set(v) { field = v; page.setScriptsVisible(v) }
+    /** True while the page's scripts still have timers or animation frames pending. */
+    val scriptsBusy: Boolean get() = page.scriptsBusy
+    /** Stops the page's scripts (timers, animation frames, a runaway loop). The page stays as it is until reloaded. */
+    fun stopScripts() = page.stopScripts()
+
+    private fun newPage() = Page(platform, http).also { p -> p.liveScripts = true; p.onInvalidate = { listener?.onInvalidate(this) } }
 
     /** Turn URL-bar input into a URL. */
     fun resolveInput(input: String): String {
@@ -108,6 +116,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.layout()
                 page.shutdown()
                 page = p
+                p.setScriptsVisible(visible); p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 p.prefetchCssImages(4000)
                 p.dirty = true
