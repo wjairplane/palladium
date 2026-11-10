@@ -26,6 +26,7 @@ fun main(args: Array<String>) {
     val maxH = args.getOrNull(3)?.toDouble() ?: 2400.0
     val page = Page(AwtPlatform, HttpClient())
     page.javascriptEnabled = System.getenv("PALLADIUM_JS") == "1"
+    System.getenv("PALLADIUM_JS_MS")?.toLongOrNull()?.let { page.virtualTimerMs = it }   // how many virtual ms of timers to run (default 3000)
     page.deviceWidth = dw; page.deviceHeight = 900.0
     val t0 = System.currentTimeMillis()
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)

@@ -125,9 +125,9 @@ object DateBuiltins {
         val P = JSObject(objectProto)
         dateProto = P
         val D = ctor("Date", 7, P) { _, a, nt ->
-            if (nt == null) return@ctor dateString(System.currentTimeMillis().toDouble()) + " " + timeString(System.currentTimeMillis().toDouble())
+            if (nt == null) return@ctor dateString(currentTimeMillis()) + " " + timeString(currentTimeMillis())
             val t: Double = when (a.size) {
-                0 -> System.currentTimeMillis().toDouble()
+                0 -> currentTimeMillis()
                 1 -> {
                     val v = a[0]
                     if (v is JSDate) v.time else {
@@ -143,7 +143,7 @@ object DateBuiltins {
             }
             JSDate(protoFromCtor(nt, P), t)
         }
-        method(D, "now", 0) { _, _, _ -> System.currentTimeMillis().toDouble() }
+        method(D, "now", 0) { _, _, _ -> currentTimeMillis() }
         method(D, "parse", 1) { _, a, _ -> parse(JS.toString(a.arg(0))) }
         method(D, "UTC", 7) { _, a, _ ->
             val n = a.map { JS.toNumber(it) }

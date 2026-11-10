@@ -52,13 +52,13 @@ object StringBuiltins {
         fun pad(t: Any?, a: Array<Any?>, start: Boolean): String {
             val s = str(t, "pad"); val max = JS.toLength(a.arg(0)); if (max <= s.length) return s
             val filler = if (a.arg(1) === Undefined) " " else JS.toString(a.arg(1)); if (filler.isEmpty()) return s
-            if (max > 1 shl 29) throw rangeError("Invalid string length")
+            if (max > JS.MAX_STRING) throw rangeError("Invalid string length")
             val need = (max - s.length).toInt(); val sb = StringBuilder(); while (sb.length < need) sb.append(filler); sb.setLength(need)
             return if (start) sb.toString() + s else s + sb.toString()
         }
         method(P, "padStart", 2) { t, a, _ -> pad(t, a, true) }
         method(P, "padEnd", 2) { t, a, _ -> pad(t, a, false) }
-        method(P, "repeat", 1) { t, a, _ -> val s = str(t, "repeat"); val n = JS.toIntegerOrInfinity(a.arg(0)); if (n < 0 || n.isInfinite()) throw rangeError("Invalid count value: ${JS.toStringSafe(a.arg(0))}"); if (s.length * n > (1 shl 29)) throw rangeError("Invalid string length"); s.repeat(n.toInt()) }
+        method(P, "repeat", 1) { t, a, _ -> val s = str(t, "repeat"); val n = JS.toIntegerOrInfinity(a.arg(0)); if (n < 0 || n.isInfinite()) throw rangeError("Invalid count value: ${JS.toStringSafe(a.arg(0))}"); if (s.length * n > JS.MAX_STRING) throw rangeError("Invalid string length"); s.repeat(n.toInt()) }
         method(P, "concat", 1) { t, a, _ -> val sb = StringBuilder(str(t, "concat")); for (v in a) sb.append(JS.toString(v)); sb.toString() }
         method(P, "localeCompare", 1) { t, a, _ -> val c = java.text.Collator.getInstance(); c.compare(str(t, "localeCompare"), JS.toString(a.arg(0))).toDouble().let { if (it < 0) -1.0 else if (it > 0) 1.0 else 0.0 } }
         method(P, "normalize", 0) { t, a, _ -> val s = str(t, "normalize"); val f = if (a.arg(0) === Undefined) "NFC" else JS.toString(a.arg(0)); val form = when (f) { "NFC" -> Normalizer.Form.NFC; "NFD" -> Normalizer.Form.NFD; "NFKC" -> Normalizer.Form.NFKC; "NFKD" -> Normalizer.Form.NFKD; else -> throw rangeError("The normalization form should be one of NFC, NFD, NFKC, NFKD.") }; Normalizer.normalize(s, form) }
