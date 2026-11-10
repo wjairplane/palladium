@@ -94,10 +94,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts = null
+        scripts = null; cssCache.clear()
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
-            if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) { cssCache.clear(); collectStylesheets() }
+            if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) collectStylesheets()
             scripts = ScriptRunner(this).also { it.run() }
         }
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
@@ -128,7 +128,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val href = e.getAttribute("href") ?: continue
                 val abs = UrlUtil.resolve(doc.url, href.trim())
                 val media = e.getAttribute("media") ?: ""
-                entries.add(pool.submit<Pair<Stylesheet, String>?> { (cssCache[abs] ?: fetchCss(abs, 0)?.also { cssCache[abs] = it })?.let { it to media } })
+                entries.add(pool.submit<Pair<Stylesheet, String>?> { (cssCache[abs] ?: (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it }) to media })   // a failed fetch is remembered as an empty sheet, not retried
             }
         }
         for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { out.add(it) } } catch (e: Exception) { platform.log("css: $e") }
