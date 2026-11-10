@@ -38,7 +38,22 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var javascriptEnabled = false
     /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
     var scriptBudgetMs = 5000L
+    /** Longest the page's initial scripts may take all together; whatever still runs then is stopped. */
+    var scriptTimeoutMs = 15000L
+    /** Real-time timers: set by a browser tab, which calls [startTimers] once the page is on screen. A bare Page keeps the deterministic virtual clock. */
+    var liveScripts = false
+    /** How far (in virtual ms) a page without [liveScripts] runs its timers after loading. */
+    var virtualTimerMs = 3000L
     private var scripts: ScriptRunner? = null
+    fun startTimers() { if (liveScripts) scripts?.startLive() }
+    /** Timers and animation frames wait while the page isn't visible. */
+    fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
+    /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. */
+    fun stopScripts() { scripts?.shutdown() }
+    /** True while scripts still have timers or animation frames pending. */
+    val scriptsBusy: Boolean get() = scripts?.busy == true
+    /** Called by the script runner (off the UI thread) after scripts changed the DOM. */
+    internal fun scriptsChanged() { dirty = true; onInvalidate?.invoke() }
     /** Let page scripts handle a click first; true if they called preventDefault. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
@@ -74,8 +89,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts = null
-        if (javascriptEnabled) scripts = ScriptRunner(this).also { it.run() }
+        scripts?.shutdown(); scripts = null
+        // assigned before running, so shutdown() can reach scripts that are still loading
+        if (javascriptEnabled) { val sr = ScriptRunner(this); scripts = sr; sr.run(scriptTimeoutMs) }
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
         collectStylesheets()
         prefetchImages()
