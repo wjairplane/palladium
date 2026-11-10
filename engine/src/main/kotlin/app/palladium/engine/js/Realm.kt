@@ -246,7 +246,12 @@ class Realm {
         while (microtasks.isNotEmpty() && n++ < limit) {
             val job = microtasks.removeFirst()
             val prev = enter(this)
-            try { job() } catch (e: JSException) { reportError(e.value) } finally { leave(prev) }
+            try {
+                if (n and 15 == 0) checkInterrupt()
+                job()
+            } catch (e: JSException) { reportError(e.value) }
+            catch (e: ScriptTerminated) { microtasks.clear(); throw e }   // a killed promise chain must not restart on the next drain
+            finally { leave(prev) }
         }
     }
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
@@ -254,6 +259,11 @@ class Realm {
     @Volatile var deadlineNanos = 0L
     fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000 }
     fun clearBudget() { deadlineNanos = 0L }
+    private var pollCount = 0
+    /** Amortized [checkInterrupt] for native loops that run no script (array methods, regex matching). */
+    fun poll() { if ((++pollCount and 0x3FF) == 0) checkInterrupt() }
+    /** Wall-clock source for `Date`; the page's script runner swaps in one that also counts skipped virtual time. */
+    @JvmField var currentTimeMillis: () -> Double = { System.currentTimeMillis().toDouble() }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
         val d = deadlineNanos
@@ -305,6 +315,8 @@ class Realm {
 
     /** Compile and run, reporting uncaught exceptions instead of throwing. Runs microtasks after. */
     fun runScript(src: String, fileName: String = "script"): Any? {
-        try { return evalScript(src, fileName) } catch (e: JSException) { reportError(e.value); return Undefined } finally { runMicrotasks() }
+        val v = try { evalScript(src, fileName) } catch (e: JSException) { reportError(e.value); Undefined } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        runMicrotasks()
+        return v
     }
 }

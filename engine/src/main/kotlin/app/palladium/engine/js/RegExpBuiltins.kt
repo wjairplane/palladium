@@ -189,6 +189,15 @@ object RegexTranslator {
     private fun appendCpRaw(out: StringBuilder, cp: Int) { out.append("\\x{").append(Integer.toHexString(cp)).append('}') }
 }
 
+/** Lets a backtracking match be interrupted: java.util.regex only reads its input through charAt, so poll the realm there. */
+private class InterruptibleChars(private val s: String, private val r: Realm) : CharSequence {
+    private var n = 0
+    override val length get() = s.length
+    override fun get(index: Int): Char { if ((++n and 0x3FFF) == 0) r.checkInterrupt(); return s[index] }
+    override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = s.substring(startIndex, endIndex)
+    override fun toString() = s
+}
+
 object RegExpBuiltins {
     private val cache = object : LinkedHashMap<String, Pair<Pattern, List<String?>>>(256, 0.75f, true) { override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<Pattern, List<String?>>>?) = size > 512 }
 
@@ -284,7 +293,7 @@ object RegExpBuiltins {
             val out = ArrayList<Any?>()
             if (lim == 0L) return@method newArray()
             if (s.isEmpty()) { return@method if (exec(r, create(rx.source, rx.flags.replace("g", "") + "y"), s) === JSNull) newArray(listOf(s)) else newArray() }
-            val m = rx.pattern.matcher(s)
+            val m = rx.pattern.matcher(InterruptibleChars(s, r))
             var p = 0; var q = 0
             while (q < s.length) {
                 m.region(q, s.length); m.useTransparentBounds(true); m.useAnchoringBounds(false)
@@ -356,7 +365,7 @@ object RegExpBuiltins {
         val globalOrSticky = rx.global || rx.sticky
         var last = if (globalOrSticky) JS.toLength(rx.get("lastIndex", rx)) else 0L
         if (last > s.length) { if (globalOrSticky) rx.put("lastIndex", 0.0); return JSNull }
-        val m = rx.pattern.matcher(s)
+        val m = rx.pattern.matcher(InterruptibleChars(s, r))
         m.useTransparentBounds(true); m.useAnchoringBounds(false)
         val found: Boolean
         if (rx.sticky) { m.region(last.toInt(), s.length); found = m.lookingAt() }
