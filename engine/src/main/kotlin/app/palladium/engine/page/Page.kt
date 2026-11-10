@@ -29,9 +29,29 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val svgDocs = ConcurrentHashMap<String, Any>()
     var tree: RenderTree? = null
     var layoutWidth = 980.0; var layoutHeight = 1600.0
-    var deviceWidth = 400.0; var deviceHeight = 800.0
+    /** The screen in CSS px; a change (rotation, desktop mode) reaches scripts as `resize` and media query `change` events. */
+    var deviceWidth = 400.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+    var deviceHeight = 800.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
     var initialScale = 1.0
     var darkMode = false
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+    /** Screen pixels per CSS pixel: what media queries' `resolution` and `devicePixelRatio` report. */
+    var devicePixelRatio = 2.0
+    /** Page scroll in CSS px, kept up to date by the host (Tab.lastScrollX/Y); changes reach scripts as `scroll` events. */
+    @Volatile var scrollX = 0.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
+    @Volatile var scrollY = 0.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
+    /** A script asked to scroll the page (x, y): the host moves its view. */
+    var onScrollRequest: ((Double, Double) -> Unit)? = null
+    /** The document version the current [tree] was built from. */
+    @Volatile var layoutDocVersion = -1
+    /** Layouts that page scripts' geometry reads had to build themselves (diagnostic). */
+    val scriptLayouts: Int get() = scripts?.layoutBridge?.layouts ?: 0
+    /** Parsed linked stylesheets by absolute URL, so scripts' layouts and the final collection don't fetch twice. */
+    val cssCache = ConcurrentHashMap<String, Stylesheet>()
     var onInvalidate: (() -> Unit)? = null
     var dirty = true
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
@@ -75,7 +95,11 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
         scripts = null
-        if (javascriptEnabled) scripts = ScriptRunner(this).also { it.run() }
+        if (javascriptEnabled) {
+            // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
+            if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) { cssCache.clear(); collectStylesheets() }
+            scripts = ScriptRunner(this).also { it.run() }
+        }
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
         collectStylesheets()
         prefetchImages()
@@ -88,8 +112,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. */
     fun collectStylesheets() {
-        sheets.clear()
-        if (javascriptEnabled) sheets.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
+        val out = ArrayList<Pair<Stylesheet, String>>()
+        if (javascriptEnabled) out.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
         val root = doc.documentElement ?: return
         val entries = ArrayList<Future<Pair<Stylesheet, String>?>>()
         for (e in sequenceOf(root) + root.descendants()) {
@@ -104,10 +128,11 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val href = e.getAttribute("href") ?: continue
                 val abs = UrlUtil.resolve(doc.url, href.trim())
                 val media = e.getAttribute("media") ?: ""
-                entries.add(pool.submit<Pair<Stylesheet, String>?> { fetchCss(abs, 0)?.let { it to media } })
+                entries.add(pool.submit<Pair<Stylesheet, String>?> { (cssCache[abs] ?: fetchCss(abs, 0)?.also { cssCache[abs] = it })?.let { it to media } })
             }
         }
-        for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { sheets.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+        for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { out.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+        synchronized(this) { sheets.clear(); sheets.addAll(out) }   // swapped in one go: a script's forced layout never sees a half-filled list
         platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
 
@@ -236,12 +261,19 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         layoutHeight = deviceHeight / initialScale
     }
 
+    /** The environment the page is styled with; the one source for `@media` rules and scripts (`matchMedia`, `innerWidth`...). */
+    @Synchronized fun env(): Env {
+        computeViewport()
+        return Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+    }
+
     // ------------------------------------------------------------------ layout & paint
     @Synchronized fun layout(): RenderTree {
-        computeViewport()
-        val env = Env(layoutWidth, layoutHeight, darkMode, 2.0)
+        val v = doc.version
+        val env = env()
         val t = Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false)
         tree = t
+        layoutDocVersion = v
         dirty = false
         return t
     }

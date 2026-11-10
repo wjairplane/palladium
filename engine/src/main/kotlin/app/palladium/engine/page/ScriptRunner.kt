@@ -34,6 +34,24 @@ class ScriptRunner(private val page: Page) {
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }
     private var realm: Realm? = null
     private var host: DomBindings.Host? = null
+    /** Layout geometry, page environment and scroll/resize delivery for this page's scripts (see PageLayout). */
+    val layoutBridge = PageLayout(page) { runEvent(it) }
+
+    /** Run [task] on the script thread like an event callback (callback budget, then microtasks and timers); does not wait for it. */
+    fun runEvent(task: () -> Unit) {
+        try {
+            executor.execute {
+                val r = realm ?: return@execute
+                val prev = Realm.enter(r)
+                r.setBudget(CALLBACK_BUDGET_MS)
+                try { task(); r.runMicrotasks(); drainTimers(r) }
+                catch (e: JSException) { r.reportError(e.value) }
+                catch (e: ScriptTerminated) { page.platform.log("js: event: ${e.message}") }
+                catch (e: Throwable) { page.platform.log("js: event: $e") }
+                finally { r.clearBudget(); Realm.leave(prev) }
+            }
+        } catch (e: java.util.concurrent.RejectedExecutionException) {}
+    }
 
     /** Run the page's scripts, fire DOMContentLoaded/load, then drain timers. Gives up waiting after [timeoutMs]. */
     fun run(timeoutMs: Long = 15000) {
@@ -82,7 +100,7 @@ class ScriptRunner(private val page: Page) {
         val r = Realm()
         r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
         JsShell.installConsole(r) { page.platform.log("console: $it") }
-        val h = DomBindings.install(r, page.doc)
+        val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
         WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
         NetApis.install(r, page.doc, h, page.http, page.referrer)
