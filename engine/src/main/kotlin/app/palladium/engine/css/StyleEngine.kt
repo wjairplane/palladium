@@ -6,7 +6,8 @@ object MediaEval {
     fun matches(query: String, env: Env): Boolean {
         val q = query.trim().lowercase()
         if (q.isEmpty() || q == "all") return true
-        return TopLevel.splitComma(q).any { single(it.trim(), env) }
+        // a query that doesn't parse or names an unknown feature is "not all": false even under `not`
+        return TopLevel.splitComma(q).any { MediaQueries.item(it.trim()) != null && single(it.trim(), env) }
     }
 
     private fun single(q0: String, env: Env): Boolean {
@@ -62,13 +63,13 @@ object MediaEval {
         c = c.substring(1, c.lastIndexOf(')')).trim()
         if (c.startsWith("(") || c.startsWith("not ")) return evalItems(splitLogic(c), env)
         // range syntax: width >= 600px, 400px <= width <= 800px
-        val range = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$").find(c)
+        val range = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution|device-width|device-height|device-aspect-ratio|color|monochrome|color-index)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$").find(c)
         if (range != null && (range.groupValues[1].isNotEmpty() || range.groupValues[5].isNotEmpty())) {
             val feat = range.groupValues[3]
             val cur = featureValue(feat, env)
             var ok = true
-            if (range.groupValues[1].isNotEmpty()) ok = ok && cmp(parseNum(range.groupValues[1], env), cur, flip(range.groupValues[2]))
-            if (range.groupValues[5].isNotEmpty()) ok = ok && cmp(cur, parseNum(range.groupValues[5], env), range.groupValues[4])
+            if (range.groupValues[1].isNotEmpty()) ok = ok && cmp(cur, parseFor(feat, range.groupValues[1], env), flip(range.groupValues[2]))
+            if (range.groupValues[5].isNotEmpty()) ok = ok && cmp(cur, parseFor(feat, range.groupValues[5], env), range.groupValues[4])
             return ok
         }
         val name = c.substringBefore(':').trim()
@@ -88,25 +89,52 @@ object MediaEval {
             "prefers-reduced-motion" -> value == "no-preference"
             "prefers-contrast" -> value == "no-preference"
             "prefers-reduced-transparency" -> value == "no-preference"
-            "hover", "any-hover" -> value == null || value == "none"
+            "hover", "any-hover" -> value == "none"                    // touch device: no hover; `(hover)` alone is false
             "pointer", "any-pointer" -> value == null || value == "coarse"
-            "min-resolution", "-webkit-min-device-pixel-ratio", "min--moz-device-pixel-ratio" -> env.resolution >= resNum(value!!)
-            "max-resolution", "-webkit-max-device-pixel-ratio" -> env.resolution <= resNum(value!!)
+            "min-resolution" -> env.resolution >= resNum(value!!)
+            "max-resolution" -> env.resolution <= resNum(value!!)
             "resolution" -> value?.let { env.resolution == resNum(it) } ?: true
-            "color" -> true
-            "min-color" -> true
-            "color-gamut" -> value == "srgb"
+            "device-width" -> value?.let { env.deviceW == parseNum(it, env) } ?: true
+            "min-device-width" -> env.deviceW >= parseNum(value!!, env)
+            "max-device-width" -> env.deviceW <= parseNum(value!!, env)
+            "device-height" -> value?.let { env.deviceH == parseNum(it, env) } ?: true
+            "min-device-height" -> env.deviceH >= parseNum(value!!, env)
+            "max-device-height" -> env.deviceH <= parseNum(value!!, env)
+            "device-aspect-ratio" -> value?.let { Math.abs(env.deviceW / env.deviceH - ratio(it)) < 0.01 } ?: true
+            "min-device-aspect-ratio" -> env.deviceW / env.deviceH >= ratio(value!!)
+            "max-device-aspect-ratio" -> env.deviceW / env.deviceH <= ratio(value!!)
+            "-webkit-device-pixel-ratio", "-moz-device-pixel-ratio" -> value?.let { env.resolution == it.toDouble() } ?: true
+            "-webkit-min-device-pixel-ratio", "min--moz-device-pixel-ratio" -> env.resolution >= value!!.toDouble()
+            "-webkit-max-device-pixel-ratio", "max--moz-device-pixel-ratio" -> env.resolution <= value!!.toDouble()
+            "color" -> value?.let { it.toIntOrNull() == 8 } ?: true
+            "min-color" -> 8 >= value!!.toInt()
+            "max-color" -> 8 <= value!!.toInt()
+            "color-index" -> value == "0"
+            "min-color-index" -> value!!.toInt() == 0
+            "max-color-index" -> true
+            "min-monochrome" -> value!!.toInt() == 0
+            "max-monochrome" -> true
+            "scan" -> value == "progressive"
+            "overflow-block", "overflow-inline" -> value == "scroll"
+            "dynamic-range", "video-dynamic-range" -> value == "standard"
+            "prefers-reduced-data" -> value == "no-preference"
+            "color-gamut" -> value == null || value == "srgb"
             "display-mode" -> value == "browser"
-            "forced-colors", "inverted-colors", "scripting" -> value == "none" || value == "enabled" && name == "scripting"
-            "update" -> value == "fast"
+            "forced-colors", "inverted-colors" -> value == "none"
+            "scripting" -> value == (if (env.scripting) "enabled" else "none")
+            "update" -> value == null || value == "fast"
             "grid" -> value == "0"
-            "monochrome" -> value == "0" || value == null && false
+            "monochrome" -> value == "0"
             else -> false
         }
     }
     private fun flip(op: String) = when (op) { "<" -> ">"; ">" -> "<"; "<=" -> ">="; ">=" -> "<="; else -> op }
     private fun cmp(a: Double, b: Double, op: String) = when (op) { "<" -> a < b; ">" -> a > b; "<=" -> a <= b; ">=" -> a >= b; else -> a == b }
-    private fun featureValue(f: String, env: Env) = when (f) { "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; else -> env.resolution }
+    private fun featureValue(f: String, env: Env) = when (f) {
+        "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; "device-width" -> env.deviceW; "device-height" -> env.deviceH
+        "device-aspect-ratio" -> env.deviceW / env.deviceH; "color" -> 8.0; "monochrome", "color-index" -> 0.0; else -> env.resolution
+    }
+    private fun parseFor(f: String, s: String, env: Env) = when (f) { "resolution" -> resNum(s); "color", "monochrome", "color-index" -> s.trim().toDoubleOrNull() ?: 0.0; else -> parseNum(s, env) }
     private fun ratio(s: String): Double { val p = s.split('/'); return p[0].trim().toDouble() / (p.getOrNull(1)?.trim()?.toDouble() ?: 1.0) }
     private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleOrNull() ?: 1.0 } }
     private fun parseNum(s: String, env: Env): Double {
