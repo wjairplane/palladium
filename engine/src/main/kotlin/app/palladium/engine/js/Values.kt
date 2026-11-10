@@ -120,6 +120,8 @@ object JSNumber {
 
 /** Core abstract operations. */
 object JS {
+    /** Longest string a script can build; beyond it a RangeError, so `s += s` can't exhaust the app's memory. */
+    const val MAX_STRING = 1 shl 26
     fun typeOf(v: Any?): String = when (v) {
         Undefined, null -> "undefined"
         JSNull -> "object"

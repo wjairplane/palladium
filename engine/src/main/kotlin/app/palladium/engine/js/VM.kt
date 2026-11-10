@@ -65,6 +65,8 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
 class VM(val realm: Realm) {
     private var depth = 0
     private var ticks = 0
+    /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
+    private fun tick() { if ((++ticks and 0x3FF) == 0) realm.checkInterrupt() }
     private val scopeTemplates = java.util.IdentityHashMap<ScopeInfo, Array<Any?>>()
     var stepBudget: Long = Long.MAX_VALUE
     var interruptCheck: (() -> Boolean)? = null
@@ -118,6 +120,7 @@ class VM(val realm: Realm) {
 
     // ================================================================== interpreter loop
     fun run(base: Frame): Any? {
+        tick()
         val outermost = depth == 0
         val prevRealm = if (outermost) Realm.enter(realm) else null
         depth++
@@ -226,7 +229,7 @@ class VM(val realm: Realm) {
                     f.pc = pc
                     if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
                         val nf = newFrame(fn, thisV, args, Undefined)
-                        nf.caller = f; inlineDepth++
+                        nf.caller = f; inlineDepth++; tick()
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
                     } else f.push(callValue(fn, thisV, args))
                 }
@@ -239,7 +242,7 @@ class VM(val realm: Realm) {
                     if (!JS.isConstructor(ctor)) throw realm.typeError("${describeCallee(ctor)} is not a constructor")
                     if (ctor is Closure && inlineDepth < 2000) {
                         val nf = newConstructFrame(ctor, args, ctor)
-                        nf.caller = f; inlineDepth++
+                        nf.caller = f; inlineDepth++; tick()
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
                     } else f.push(realm.construct(ctor as JSObject, args, ctor))
                 }
@@ -254,7 +257,7 @@ class VM(val realm: Realm) {
                     val nt = ctorFrame(f).newTarget as? JSObject ?: throw realm.syntaxError("'super' keyword unexpected here")
                     if (parent is Closure && inlineDepth < 2000) {
                         val nf = newConstructFrame(parent, args, nt)
-                        nf.caller = f; inlineDepth++
+                        nf.caller = f; inlineDepth++; tick()
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
                     } else f.push(realm.construct(parent, args, nt))
                 }
@@ -282,9 +285,9 @@ class VM(val realm: Realm) {
                     }
                 }
                 Op.THROW -> { f.pc = pc; throw JSException(f.stack[--f.sp]) }
-                Op.JUMP -> { val t = code[pc]; if (t < pc && (++ticks and 0x3FFF) == 0) realm.checkInterrupt(); pc = t }
+                Op.JUMP -> { val t = code[pc]; if (t < pc) tick(); pc = t }
                 Op.JUMP_FALSE -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[--f.sp])) pc = t }
-                Op.JUMP_TRUE -> { val t = code[pc++]; if (JS.toBoolean(f.stack[--f.sp])) { if (t < pc && (++ticks and 0x3FFF) == 0) realm.checkInterrupt(); pc = t } }
+                Op.JUMP_TRUE -> { val t = code[pc++]; if (JS.toBoolean(f.stack[--f.sp])) { if (t < pc) tick(); pc = t } }
                 Op.JUMP_FALSE_KEEP -> { val t = code[pc++]; if (!JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_TRUE_KEEP -> { val t = code[pc++]; if (JS.toBoolean(f.stack[f.sp - 1])) pc = t }
                 Op.JUMP_NOT_NULLISH_KEEP -> { val t = code[pc++]; if (!JS.isNullish(f.stack[f.sp - 1])) pc = t }
@@ -294,7 +297,7 @@ class VM(val realm: Realm) {
                 Op.JUMP_NOT_UNDEF -> { val t = code[pc++]; if (f.stack[f.sp - 1] !== Undefined) pc = t }
                 Op.JUMP_NULLISH -> { val t = code[pc++]; if (JS.isNullish(f.stack[--f.sp])) pc = t }
 
-                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a + b else if (a is String && b is String) a + b else { f.pc = pc; Ops.add(a, b) } }
+                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a + b else if (a is String && b is String) { if (a.length + b.length > JS.MAX_STRING) throw realm.rangeError("Invalid string length"); a + b } else { f.pc = pc; Ops.add(a, b) } }
                 Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a - b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.MUL -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a * b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.DIV -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a / b else { f.pc = pc; Ops.arith(op, a, b) } }
@@ -359,7 +362,7 @@ class VM(val realm: Realm) {
                                 f.push(rv)
                             }
                         }
-                        Completion.JUMP -> { f.pc = pc; pc = jumpViaFinally(f, p.target, p.hDepth, p.sDepth, p.stDepth) }
+                        Completion.JUMP -> { f.pc = pc; tick(); pc = jumpViaFinally(f, p.target, p.hDepth, p.sDepth, p.stDepth) }
                     }
                 }
                 Op.GEN_START -> { f.pc = pc; return Suspended(Undefined, false) }
@@ -551,6 +554,7 @@ class VM(val realm: Realm) {
                 Op.JUMP_VIA_FINALLY -> {
                     val target = code[pc++]; val hd = code[pc++]; val sd = code[pc++]; val st = code[pc++]
                     f.pc = pc
+                    tick()
                     pc = jumpViaFinally(f, target, hd, sd, st)
                 }
                 Op.CREATE_ARGUMENTS -> f.push(realm.createArguments(f.args, f.fn, f.code.strict || !f.code.hasSimpleParams))
@@ -1057,7 +1061,9 @@ object Ops {
         val pb = if (b is JSObject) JS.toPrimitive(b) else b
         if (pa is String || pb is String) {
             if (pa is JSSymbol || pb is JSSymbol) throw realm.typeError("Cannot convert a Symbol value to a string")
-            return JS.toString(pa) + JS.toString(pb)
+            val sa = JS.toString(pa); val sb = JS.toString(pb)
+            if (sa.length + sb.length > JS.MAX_STRING) throw realm.rangeError("Invalid string length")
+            return sa + sb
         }
         val na = JS.toNumeric(pa); val nb = JS.toNumeric(pb)
         if (na is BigInteger && nb is BigInteger) return na.add(nb)

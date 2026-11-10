@@ -51,9 +51,9 @@ object ArrayBuiltins {
 
         fun obj(t: Any?, m: String) = toObj(t, "Array.prototype.$m")
         fun dense(o: JSObject): JSArray? = if (o is JSArray && o.sparseLength < 0 && o.proto === arrayProto && !arrayProtoHasIndices) o else null
-        fun get(o: JSObject, i: Long): Any? { val d = dense(o); if (d != null && i < d.dense.size) { val v = d.dense[i.toInt()]; if (v !== Hole) return v }; return o.get(i.toString(), o) }
-        fun has(o: JSObject, i: Long): Boolean { val d = dense(o); if (d != null) return i < d.dense.size && d.dense[i.toInt()] !== Hole; return o.hasProperty(i.toString()) }
-        fun set(o: JSObject, i: Long, v: Any?) { val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw typeError("Cannot assign to read only property '$i' of object") }
+        fun get(o: JSObject, i: Long): Any? { poll(); val d = dense(o); if (d != null && i < d.dense.size) { val v = d.dense[i.toInt()]; if (v !== Hole) return v }; return o.get(i.toString(), o) }
+        fun has(o: JSObject, i: Long): Boolean { poll(); val d = dense(o); if (d != null) return i < d.dense.size && d.dense[i.toInt()] !== Hole; return o.hasProperty(i.toString()) }
+        fun set(o: JSObject, i: Long, v: Any?) { poll(); val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw typeError("Cannot assign to read only property '$i' of object") }
         fun del(o: JSObject, i: Long) { if (!o.delete(i.toString())) throw typeError("Cannot delete property '$i'") }
         fun relIndex(v: Any?, len: Long, def: Long): Long { if (v === Undefined) return def; val d = JS.toIntegerOrInfinity(v); return if (d < 0) maxOf(0.0, len + d).toLong() else minOf(d, len.toDouble()).toLong() }
 
@@ -142,7 +142,7 @@ object ArrayBuiltins {
             if (!joinStack.add(o)) return@method ""
             try {
                 val len = lengthOf(o); val sb = StringBuilder()
-                for (k in 0 until len) { if (k > 0) sb.append(sep); val v = get(o, k); if (!JS.isNullish(v)) sb.append(JS.toString(v)) }
+                for (k in 0 until len) { if (k > 0) sb.append(sep); val v = get(o, k); if (!JS.isNullish(v)) sb.append(JS.toString(v)); if (sb.length > JS.MAX_STRING) throw rangeError("Invalid string length") }
                 sb.toString()
             } finally { joinStack.remove(o) }
         }
@@ -199,15 +199,15 @@ object ArrayBuiltins {
         iterFn("forEach", 0); iterFn("map", 1); iterFn("filter", 2); iterFn("some", 3); iterFn("every", 4); iterFn("find", 5); iterFn("findIndex", 6); iterFn("findLast", 7); iterFn("findLastIndex", 8)
         fun reduce(name: String, right: Boolean) = method(P, name, 1) { t, a, _ ->
             val o = obj(t, name); val len = lengthOf(o); val fn = fnArg(a.arg(0), name)
-            val idx = if (right) (len - 1 downTo 0).toList() else (0 until len).toList()
-            var i = 0
+            fun at(i: Long) = if (right) len - 1 - i else i   // no index list: len can be 1e9
+            var i = 0L
             var acc: Any?
             if (a.size > 1) acc = a[1] else {
-                while (i < idx.size && !has(o, idx[i])) i++
-                if (i >= idx.size) throw typeError("Reduce of empty array with no initial value")
-                acc = get(o, idx[i]); i++
+                while (i < len && !has(o, at(i))) i++
+                if (i >= len) throw typeError("Reduce of empty array with no initial value")
+                acc = get(o, at(i)); i++
             }
-            while (i < idx.size) { val k = idx[i]; if (has(o, k)) acc = call(fn, Undefined, arrayOf(acc, get(o, k), k.toDouble(), o)); i++ }
+            while (i < len) { val k = at(i); if (has(o, k)) acc = call(fn, Undefined, arrayOf(acc, get(o, k), k.toDouble(), o)); i++ }
             acc
         }
         reduce("reduce", false); reduce("reduceRight", true)
