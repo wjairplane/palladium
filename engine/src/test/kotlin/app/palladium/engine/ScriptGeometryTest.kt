@@ -49,8 +49,8 @@ class ScriptGeometryTest {
         // quirks mode: the body is the page scroller, so its client size is the viewport's
         assertEquals("400|800|3000", run("<div style='height:3000px'></div>", "document.body.clientWidth, document.body.clientHeight, document.body.scrollHeight", head = "<style>body{margin:0}</style>", quirks = true))
         // no <meta viewport>: a phone lays the page out at 980px and shows it scaled down (400/980); the viewport is 980 x 1960 CSS px
-        val p = page("<head><title></title></head><body><script>document.title = [innerWidth, innerHeight, document.documentElement.clientWidth, screen.width, devicePixelRatio, visualViewport.width].join('|')</script></body>")
-        assertEquals("980|1960|980|400|2|980", title(p))
+        val p = page("<head><title></title></head><body><script>document.title = [innerWidth, innerHeight, document.documentElement.clientWidth, screen.width, devicePixelRatio, visualViewport.width, document.body.offsetWidth, matchMedia('(max-width: 600px)').matches].join('|')</script></body>")
+        assertEquals("980|1960|980|400|2|980|964|false", title(p))
     }
 
     @Test fun rootAndBodySizes() {
