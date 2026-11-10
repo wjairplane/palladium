@@ -94,10 +94,17 @@ class MainActivity : Activity(), TabListener {
         else -> null
     }
 
+    override fun onResume() { super.onResume(); onScreen = true; applyVisibility() }
+
     override fun onPause() {
         super.onPause()
+        onScreen = false; applyVisibility()
         store.saveTabs(tabs.filter { !it.private }.map { it.url })
     }
+
+    /** Page timers run only for the selected tab while the app is on screen. */
+    private var onScreen = false
+    private fun applyVisibility() { for (x in tabs) x.visible = onScreen && x === current }
 
     // ------------------------------------------------------------------ UI
     private fun btn(label: String, desc: String, onClick: (View) -> Unit): TextView = TextView(this).apply {
@@ -198,6 +205,7 @@ class MainActivity : Activity(), TabListener {
         t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
         t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
+        t.visible = false
         tabs.add(t)
         if (url == null || url == "about:home") showHome(t) else t.load(t.resolveInput(url))
         if (select) selectTab(t)
@@ -228,6 +236,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     private fun selectTab(t: Tab) {
         current = t
+        applyVisibility()
         pageView.tab = t
         commitEditor()
         updateChrome()
@@ -268,6 +277,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         m.menu.add(0, 8, 0, "Desktop site").apply { isCheckable = true; isChecked = store.desktopMode }
         m.menu.add(0, 9, 0, "Dark pages").apply { isCheckable = true; isChecked = store.darkMode }
         m.menu.add(0, 12, 0, "JavaScript (experimental)").apply { isCheckable = true; isChecked = store.javascript }
+        if (t?.scriptsBusy == true) m.menu.add(0, 13, 0, "Stop page scripts")
         m.menu.add(0, 10, 0, "View source"); m.menu.add(0, 11, 0, "Settings")
         m.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -281,6 +291,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient().userAgent; onViewportChanged(); t?.reload() }
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
                 12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
+                13 -> { t?.stopScripts(); toast("Page scripts stopped") }
                 10 -> t?.let { val u = it.url; newTab(null).also { nt -> nt.load("data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(it), "UTF-8").replace("+", "%20")) } }
                 11 -> showSettings()
             }
