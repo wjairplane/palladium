@@ -106,12 +106,14 @@ object ElementApis {
         GeometryApis.install(r, elementProto, host, wrapObj)
         method(elementProto, "append", 1) { t, a, _ ->
             val e = el(t); val d = e.document
-            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.appendChild(it) } else e.appendChild(n) }
+            fun go() { for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.appendChild(it) } else e.appendChild(n) } }
+            if (d != null) d.batch { go() } else go()
             Undefined
         }
         method(elementProto, "prepend", 1) { t, a, _ ->
             val e = el(t); val d = e.document; val first = e.firstChild
-            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.insertBefore(it, first) } else e.insertBefore(n, first) }
+            fun go() { for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.insertBefore(it, first) } else e.insertBefore(n, first) } }
+            if (d != null) d.batch { go() } else go()
             Undefined
         }
     }

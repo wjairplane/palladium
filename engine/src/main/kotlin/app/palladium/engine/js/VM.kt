@@ -598,7 +598,7 @@ class VM(val realm: Realm) {
 
     /** "el.replaceChildren is not a function": names the callee from the source when the call op at [f]'s pc has one. */
     private fun notCallable(f: Frame, v: Any?, what: String): JSException {
-        val name = f.code.calleeText(f.pc)
+        val name = f.code.calleeText(f.pc)?.removePrefix("new ")   // a `new` callee's node starts at the keyword
         return realm.typeError(if (name != null) "$name is not $what" else "${describeCallee(v)} is not $what")
     }
 
