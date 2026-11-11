@@ -158,9 +158,9 @@ class ScriptRunner(private val page: Page) {
         val (deferred, normal) = scripts.partition { it.hasAttribute("defer") && !it.hasAttribute("async") && !it.getAttribute("src").isNullOrBlank() }
         val end = t0 + timeoutMs * 1_000_000
         loadDeadline = end
-        submit(timeoutMs + 1000, onTimeout = { abort("the load took too long") }) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
+        submit(timeoutMs + 1000) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
         // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
-        if (!stopped) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000, onTimeout = { abort("the load took too long") }) {}
+        if (!stopped) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000) {}
         page.platform.log("scripts: ${summary(t0)}")
     }
 
@@ -180,17 +180,18 @@ class ScriptRunner(private val page: Page) {
         return parts.joinToString(", ")
     }
 
-    private fun <T> submit(timeoutMs: Long, onTimeout: () -> Unit = {}, task: () -> T): T? {
+    /** Run [task] on the script thread and wait; a script still running after [timeoutMs], or a cancelled load, stops the page's scripts. */
+    private fun <T> submit(timeoutMs: Long, task: () -> T): T? {
         val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (!stopped) page.platform.log("js: $e"); throw e } } }
             catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
-        catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); onTimeout(); null }
-        catch (e: InterruptedException) { onTimeout(); Thread.currentThread().interrupt(); null }   // the load was cancelled (navigation)
+        catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); deadlineHit = true; abort("the load took too long"); null }
+        catch (e: InterruptedException) { abort("load cancelled"); Thread.currentThread().interrupt(); null }   // navigation
         catch (e: Exception) { null }
     }
 
     /** Last resort for a script stuck somewhere that doesn't check the budget: kill the page's scripts and wait briefly. */
-    private fun abort(reason: String) { deadlineHit = true; shutdown(reason); try { executor.awaitTermination(1, TimeUnit.SECONDS) } catch (e: InterruptedException) {} }
+    private fun abort(reason: String) { shutdown(reason); try { executor.awaitTermination(1, TimeUnit.SECONDS) } catch (e: InterruptedException) {} }
 
     /** Stops the page's scripts for good: timers, animation frames, script fetches and whatever is running now. Safe from any thread. */
     fun shutdown(reason: String = "page closed") {
@@ -577,19 +578,7 @@ class ScriptRunner(private val page: Page) {
         method(global, "cancelAnimationFrame", 1) { _, a, _ -> clear(a); Undefined }
         for (n in listOf("clearTimeout", "clearInterval")) method(global, n, 1) { _, a, _ -> clear(a); Undefined }
 
-        val loc = JSObject(objectProto)
-        val u = try { java.net.URI(page.doc.url) } catch (e: Exception) { null }
-        loc.defineData("href", page.doc.url, PWEC)
-        loc.defineData("protocol", (u?.scheme ?: "about") + ":", PWEC)
-        loc.defineData("host", u?.authority ?: "", PWEC)
-        loc.defineData("hostname", u?.host ?: "", PWEC)
-        loc.defineData("pathname", u?.rawPath?.ifEmpty { "/" } ?: "", PWEC)
-        loc.defineData("search", u?.rawQuery?.let { "?$it" } ?: "", PWEC)
-        loc.defineData("hash", u?.rawFragment?.let { "#$it" } ?: "", PWEC)
-        loc.defineData("origin", if (u?.host != null) "${u.scheme}://${u.authority}" else "null", PWEC)
-        method(loc, "toString", 0) { _, _, _ -> page.doc.url }   // `new URL(x, location)`, "" + location
-        global.defineData("location", loc, PWC)
-        (global.get("document", global) as? JSObject)?.defineData("location", loc, PWC)
+        installLocationAndHistory(r)
         val nav = JSObject(objectProto)
         nav.defineData("userAgent", page.http.userAgent, PWEC)
         nav.defineData("language", "en-US", PWEC)
@@ -597,6 +586,114 @@ class ScriptRunner(private val page: Page) {
         nav.defineData("platform", "Linux", PWEC)
         nav.defineData("cookieEnabled", false, PWEC)
         global.defineData("navigator", nav, PWC)
+    }
+
+    // ------------------------------------------------------------------ location and history
+    private var historyState: Any? = JSNull
+    private var historyLength = 1
+    private var scrollRestoration = "auto"
+    private fun uri(u: String) = try { java.net.URI(u) } catch (e: Exception) { null }
+    private fun originOf(u: String) = uri(u)?.let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else null } ?: "null"
+    private fun noFragment(u: String) = u.substringBefore('#')
+
+    /** `location` reads the page's current URL; assigning navigates the tab (a fragment-only change stays in the document). */
+    private fun installLocationAndHistory(r: Realm) = with(r) {
+        val loc = JSObject(objectProto)
+        fun part(name: String, f: (java.net.URI?) -> String, set: ((String) -> String?)? = null) = loc.defineAccessor(name,
+            native("get $name", 0) { _, _, _ -> f(uri(page.url)) },
+            native("set $name", 1) { _, a, _ -> set?.invoke(JS.toStringSafe(a.arg(0)))?.let { navigate(it, false) }; Undefined }, PE or PC)
+        part("href", { page.url }) { UrlUtil.resolve(page.doc.url, it.trim()) }
+        part("protocol", { u -> (u?.scheme ?: "about") + ":" })
+        part("host", { u -> u?.rawAuthority?.substringAfter('@') ?: "" })
+        part("hostname", { u -> u?.host ?: "" })
+        part("port", { u -> u?.port?.takeIf { it >= 0 }?.toString() ?: "" })
+        part("pathname", { u -> u?.rawPath?.ifEmpty { "/" } ?: "" }) { p -> page.url.substringBefore('#').substringBefore('?').let { cur -> UrlUtil.resolve(cur, if (p.startsWith("/")) p else "/$p") } }
+        part("search", { u -> u?.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" } ?: "" }) { q -> page.url.substringBefore('#').substringBefore('?') + (if (q.isEmpty() || q == "?") "" else "?" + q.removePrefix("?")) }
+        part("hash", { u -> u?.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" } ?: "" }) { h -> noFragment(page.url) + "#" + h.removePrefix("#") }
+        part("origin", { _ -> originOf(page.url) })
+        method(loc, "assign", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), false); Undefined }
+        method(loc, "replace", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), true); Undefined }
+        method(loc, "reload", 0) { _, _, _ -> requestLoad(page.url, true); Undefined }
+        method(loc, "toString", 0) { _, _, _ -> page.url }   // `new URL(x, location)`, "" + location
+        method(loc, "valueOf", 0) { t, _, _ -> t }
+        val doc = global.get("document", global) as? JSObject
+        // `location = url` and `document.location = url` navigate too
+        for (o in listOfNotNull(global, doc)) o.defineAccessor("location", native("get location", 0) { _, _, _ -> loc },
+            native("set location", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), false); Undefined }, PE or PC)
+        if (doc != null) for (n in listOf("URL", "documentURI")) getter(doc, n) { _, _, _ -> page.url }
+
+        val hist = JSObject(objectProto)
+        getter(hist, "length") { _, _, _ -> historyLength.toDouble() }
+        getter(hist, "state") { _, _, _ -> historyState }
+        accessor(hist, "scrollRestoration", { _, _, _ -> scrollRestoration }) { _, a, _ -> JS.toStringSafe(a.arg(0)).let { if (it == "auto" || it == "manual") scrollRestoration = it }; Undefined }
+        fun change(a: Array<Any?>, replace: Boolean, what: String) {
+            val json = if (a.arg(0) === Undefined) null else JsonBuiltins.stringify(this, a.arg(0), Undefined, Undefined) as? String
+            if (a.arg(0) !== Undefined && json == null) throw makeException(errorProto, "DataCloneError: Failed to execute '$what' on 'History': the state could not be cloned.")
+            val raw = a.arg(2)
+            val target = if (JS.isNullish(raw)) page.url else UrlUtil.resolve(page.doc.url, JS.toStringSafe(raw).trim())
+            if (originOf(target) != originOf(page.url) || !(target.startsWith("http:") || target.startsWith("https:") || target == page.url))
+                throw makeException(errorProto, "SecurityError: Failed to execute '$what' on 'History': A history state object with URL '$target' cannot be created in a document with origin '${originOf(page.url)}' and URL '${page.url}'.")
+            historyState = parseState(json)   // a copy, as with structured clone (here a JSON round trip)
+            if (!replace) historyLength++
+            page.changeUrl(target)
+            page.onUrlChange?.invoke(target, replace, json, false)
+        }
+        method(hist, "pushState", 2) { _, a, _ -> change(a, false, "pushState"); Undefined }
+        method(hist, "replaceState", 2) { _, a, _ -> change(a, true, "replaceState"); Undefined }
+        method(hist, "back", 0) { _, _, _ -> page.onHistoryGo?.invoke(-1); Undefined }
+        method(hist, "forward", 0) { _, _, _ -> page.onHistoryGo?.invoke(1); Undefined }
+        method(hist, "go", 0) { _, a, _ -> val n = JS.toNumber(a.arg(0)).let { if (it.isNaN()) 0 else it.toInt() }; if (n == 0) requestLoad(page.url, true) else page.onHistoryGo?.invoke(n); Undefined }
+        global.defineData("history", hist, PWC)
+    }
+
+    private fun parseState(json: String?): Any? = json?.let { j -> realm?.let { r -> try { JsonBuiltins.JsonParser(r, j).parseTop() } catch (e: JSException) { JSNull } } } ?: JSNull
+
+    /** Script navigation to [abs]: a change of fragment only stays in this document (hashchange); anything else asks the tab to load it. */
+    private fun navigate(abs: String, replace: Boolean) {
+        if (abs.startsWith("javascript:", ignoreCase = true)) return
+        if (abs.contains('#') && noFragment(abs) == noFragment(page.url)) {
+            val old = page.url
+            if (abs != old) {
+                if (!replace) historyLength++
+                historyState = JSNull
+                page.changeUrl(abs)
+                page.onUrlChange?.invoke(abs, replace, null, true)
+                soon.add { hashChange(old, abs) }   // its own step, after the assigning script
+            } else page.onUrlChange?.invoke(abs, true, null, true)   // same fragment: only scrolls
+            return
+        }
+        requestLoad(abs, replace)
+    }
+    private fun requestLoad(abs: String, replace: Boolean) {
+        val nav = page.onNavigate
+        if (nav == null) { page.platform.log("js: navigation to $abs ignored (no tab)"); return }
+        page.platform.log("scripts: page navigates to $abs${if (replace) " (replace)" else ""}")
+        nav(abs, replace)
+    }
+    private fun hashChange(old: String, new: String) {
+        val h = host ?: return; val r = realm ?: return
+        val ev = h.hub.create("hashchange", bubbles = false, cancelable = false, kind = "HashChangeEvent")
+        ev.defineData("oldURL", old, PWEC); ev.defineData("newURL", new, PWEC)
+        r.isolate { h.hub.dispatch(r.global, ev) }
+        r.runMicrotasks()
+    }
+
+    /** The tab moved to another entry of this document (back/forward over pushState or fragment entries): `popstate`, and `hashchange` if the fragment changed. */
+    fun traversed(old: String, url: String, stateJson: String?) {
+        runEvent {
+            historyState = parseState(stateJson)
+            val h = host ?: return@runEvent; val r = realm ?: return@runEvent
+            val ev = h.hub.create("popstate", bubbles = false, cancelable = false, kind = "PopStateEvent")
+            ev.defineData("state", historyState, PWEC)
+            r.isolate { h.hub.dispatch(r.global, ev) }
+            r.runMicrotasks()
+            if (old.substringAfter('#', "") != url.substringAfter('#', "") && noFragment(old) == noFragment(url)) hashChange(old, url)
+        }
+    }
+
+    /** The user followed a link to a fragment of this document: location follows and `hashchange` fires. */
+    fun fragmentNavigated(old: String, url: String) {
+        runEvent { historyLength++; historyState = JSNull; if (old != url) hashChange(old, url) }
     }
 
     // ------------------------------------------------------------------ timers
