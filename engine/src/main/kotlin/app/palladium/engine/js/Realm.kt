@@ -12,6 +12,7 @@ fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 /** A JavaScript realm: global object, intrinsics, job queue. */
 class Realm {
     companion object {
+        const val LAYOUT_CREDIT_NANOS = 6_000_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
@@ -263,7 +264,21 @@ class Realm {
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
     @Volatile var interrupted = false
     @Volatile var deadlineNanos = 0L
-    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000 }
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(2 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
+    /** A deadline [excludeTime] never moves past (the page's load deadline); 0 = none. */
+    @Volatile var hardDeadlineNanos = 0L
+    private var layoutCredit = 0L
+    /**
+     * Engine work a script forced (a synchronous layout of a long page can take seconds on a phone) doesn't count against its
+     * budget, up to twice the budget (at most [LAYOUT_CREDIT_NANOS]), so a loop that forces layouts still ends.
+     */
+    fun excludeTime(nanos: Long) {
+        val d = deadlineNanos
+        if (d == 0L || nanos <= 0) return
+        val add = minOf(nanos, layoutCredit); layoutCredit -= add
+        val h = hardDeadlineNanos
+        deadlineNanos = if (h != 0L && d + add - h > 0) maxOf(d, h) else d + add
+    }
     fun clearBudget() { deadlineNanos = 0L }
     private var pollCount = 0
     /** Amortized [checkInterrupt] for native loops that run no script (array methods, regex matching). */
@@ -276,7 +291,10 @@ class Realm {
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
         val d = deadlineNanos
-        if (d != 0L && System.nanoTime() - d > 0) throw ScriptTerminated("script ran too long")
+        if (d != 0L && System.nanoTime() - d > 0) {   // say where, so a phone log shows which loop it was
+            val at = vm.jsStack(3).joinToString(" < ") { l -> (if (l.fn.isEmpty()) "" else l.fn + " ") + (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}" }
+            throw ScriptTerminated("script ran too long" + if (at.isEmpty()) "" else " (at $at)")
+        }
     }
     var errorReporter: ((Any?) -> Unit)? = null
     fun reportError(v: Any?) { errorReporter?.invoke(v) ?: System.err.println("Uncaught ${JSException.describe(v)}") }

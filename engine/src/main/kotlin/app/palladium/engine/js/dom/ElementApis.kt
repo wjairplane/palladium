@@ -43,6 +43,29 @@ private class DatasetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
     override fun ownKeys(): List<Any> = el.attrs.keys.filter { it.startsWith("data-") }.map { k -> k.substring(5).replace(Regex("-([a-z])")) { it.groupValues[1].uppercase() } }
 }
 
+/** A `<style>`/`<link>` element's CSSStyleSheet, minimally: rules are kept as text in the `<style>` element itself, which layout reads. */
+private class SheetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
+    override val className get() = "CSSStyleSheet"
+    /** Top-level rules of the element's text, split at braces (strings and comments skipped). */
+    fun rules(): MutableList<String> {
+        if (!el.isHtml("style")) return ArrayList()
+        val t = el.textContent; val out = ArrayList<String>(); var depth = 0; var start = 0; var i = 0
+        while (i < t.length) {
+            val c = t[i]
+            when {
+                c == '/' && i + 1 < t.length && t[i + 1] == '*' -> { i = t.indexOf("*/", i + 2).let { if (it < 0) t.length else it + 1 } }
+                c == '"' || c == '\'' -> { i++; while (i < t.length && t[i] != c) { if (t[i] == '\\') i++; i++ } }
+                c == '{' -> depth++
+                c == '}' -> { depth--; if (depth == 0) { out.add(t.substring(start, i + 1).trim()); start = i + 1 } }
+                c == ';' && depth == 0 -> { out.add(t.substring(start, i + 1).trim()); start = i + 1 }   // @import, @charset
+            }
+            i++
+        }
+        return out.filter { it.isNotEmpty() }.toMutableList()
+    }
+    fun write(l: List<String>) { el.children.toList().forEach { el.removeChild(it) }; el.appendChild((el.document ?: return).createTextNode(l.joinToString("\n"))) }
+}
+
 private class ClassListObj(proto: JSObject?, val el: Element) : JSObject(proto) { override val className get() = "DOMTokenList" }
 
 /** style, classList, dataset, click(), geometry stubs and friends for elements. */
@@ -94,6 +117,32 @@ object ElementApis {
         accessor(listProto, "value", { t, _, _ -> cl(t).className }) { t, a, _ -> cl(t).setAttribute("class", str(a.arg(0))); Undefined }
         val lists = java.util.WeakHashMap<Element, ClassListObj>()
         getter(elementProto, "classList") { t, _, _ -> el(t).let { e -> lists.getOrPut(e) { ClassListObj(listProto, e) } } }
+
+        // ---- CSSOM, minimally: style.sheet / link.sheet, document.styleSheets, insertRule (CSS-in-JS libraries write rules this way)
+        val sheetProto = JSObject(objectProto)
+        val ruleProto = JSObject(objectProto)
+        val sheets = java.util.WeakHashMap<Element, SheetObj>()
+        fun sheetOf(e: Element) = sheets.getOrPut(e) { SheetObj(sheetProto, e) }
+        fun sh(t: Any?) = t as? SheetObj ?: throw typeError("Illegal invocation")
+        getter(sheetProto, "cssRules") { t, _, _ -> newArray(sh(t).rules().map { txt -> JSObject(ruleProto).also { it.defineData("cssText", txt, PWEC); it.defineData("selectorText", txt.substringBefore('{').trim(), PWEC) } }) }
+        getter(sheetProto, "rules") { t, _, _ -> val s = sh(t); s.get("cssRules", s) }
+        getter(sheetProto, "ownerNode") { t, _, _ -> wrapObj(sh(t).el) }
+        getter(sheetProto, "href") { t, _, _ -> sh(t).el.getAttribute("href") ?: JSNull }
+        getter(sheetProto, "disabled") { _, _, _ -> false }
+        getter(sheetProto, "type") { _, _, _ -> "text/css" }
+        method(sheetProto, "insertRule", 2) { t, a, _ ->
+            val s = sh(t); val l = s.rules(); val i = if (a.arg(1) === Undefined) 0 else JS.toNumber(a.arg(1)).toInt()
+            if (i < 0 || i > l.size) throw makeException(errorProto, "IndexSizeError: Failed to execute 'insertRule': The index provided ($i) is larger than the maximum index (${l.size}).")
+            if (s.el.isHtml("style")) { l.add(i, str(a.arg(0))); s.write(l) }
+            i.toDouble()
+        }
+        method(sheetProto, "deleteRule", 1) { t, a, _ ->
+            val s = sh(t); val l = s.rules(); val i = JS.toNumber(a.arg(0)).toInt()
+            if (i !in l.indices) throw makeException(errorProto, "IndexSizeError: Failed to execute 'deleteRule': The index provided ($i) is larger than the maximum index (${l.size - 1}).")
+            l.removeAt(i); s.write(l); Undefined
+        }
+        getter(elementProto, "sheet") { t, _, _ -> val e = el(t); if (e.isHtml("style") || (e.isHtml("link") && (e.getAttribute("rel") ?: "").lowercase().split(' ').contains("stylesheet"))) sheetOf(e) else if (e.isHtml("style", "link")) JSNull else Undefined }
+        host.sheetOf = { sheetOf(it) }
 
         // ---- dataset
         val dsProto = JSObject(objectProto)

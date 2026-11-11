@@ -133,11 +133,11 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         fn.scope = fs
         if (!fn.isArrow) {
             fs.declare("this", "this"); fs.declare("new.target", "this"); fs.declare("%home", "this"); fs.declare("arguments", "arguments")
-            if (fn.isExpression && fn.name != null && fn.kind == "normal") fs.declare("%fnname:" + fn.name, "this")
+            if (fn.isExpression && fn.name != null && !fn.nameInferred && fn.kind == "normal") fs.declare("%fnname:" + fn.name, "this")
         }
         for (p in fn.params) boundNames(p).forEach { fs.declare(it, "param") }
         // named function expression binding
-        if (fn.isExpression && fn.name != null && !fs.vars.containsKey(fn.name!!)) fs.declare(fn.name!!, "fnname")
+        if (fn.isExpression && fn.name != null && !fn.nameInferred && !fs.vars.containsKey(fn.name!!)) fs.declare(fn.name!!, "fnname")
         hoistVars(fn.body, fs)
         declareLexical(fn.body, fs)
         for (p in fn.params) visitPattern(p, fs)

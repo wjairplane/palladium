@@ -274,7 +274,7 @@ class ScriptRunner(private val page: Page) {
             val prev = Realm.enter(r)
             val prevTask = task; task = what
             val remaining = if (loadDeadline != 0L) maxOf((loadDeadline - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
-            r.setBudget(minOf(ms, remaining))
+            r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = loadDeadline
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
             catch (e: ScriptTerminated) { if (!stopped) { nBudget++; page.platform.log("js: $what: ${e.message}") } }
@@ -286,6 +286,13 @@ class ScriptRunner(private val page: Page) {
     }
 
     private fun engineFault(e: Throwable) { if (!stopped) logError("js: engine error in $task: ${describeFault(e)}") }
+
+    private var nConsole = 0
+    /** Page console output: long lines are cut and only the first [MAX_CONSOLE_LINES] per page are logged. */
+    private fun console(s: String) {
+        if (++nConsole > MAX_CONSOLE_LINES) { if (nConsole == MAX_CONSOLE_LINES + 1) page.platform.log("console: (more console output not shown)"); return }
+        page.platform.log("console: " + if (s.length > 1500) s.take(1500) + "..." else s)
+    }
 
     /** Error lines are capped per page so a failing loop cannot flood the log; the rest are counted (summary and stop lines). */
     private fun logError(line: String) { nErrors++; if (nErrors <= MAX_ERROR_LINES) page.platform.log(line) else nNotShown++ }
@@ -319,7 +326,7 @@ class ScriptRunner(private val page: Page) {
         r.onUnhandledRejection = { p, reason -> unhandledRejection(p, reason) }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
         r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
-        JsShell.installConsole(r) { page.platform.log("console: $it") }
+        JsShell.installConsole(r) { console(it) }
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
         h.log = { page.platform.log("js: $it") }
@@ -524,7 +531,7 @@ class ScriptRunner(private val page: Page) {
         val trace = (v as? JSError)?.trace ?: emptyList()
         val msg = JSException.describe(v)
         val top = trace.firstOrNull()
-        logError("js error: $msg" + (if (top != null) " (${top.where})" else " (in $task)") + trace.drop(1).take(4).joinToString("") { "\n    at $it" })
+        logError("js error: $msg" + (if (top != null) " (${short(top)})" else " (in $task)") + trace.drop(1).take(4).joinToString("") { "\n    at ${if (it.fn.isEmpty()) short(it) else "${it.fn} (${short(it)})"}" })
         val r = realm ?: return; val h = host ?: return
         if (inErrorEvent) return   // an error in an error handler is only logged
         inErrorEvent = true
@@ -542,7 +549,7 @@ class ScriptRunner(private val page: Page) {
     /** A promise rejected with no handler by the end of a task: logged, then `unhandledrejection` at the window. */
     private fun unhandledRejection(p: JSObject, reason: Any?) {
         val top = (reason as? JSError)?.trace?.firstOrNull()
-        logError("js unhandled rejection: ${JSException.describe(reason)}" + if (top != null) " (${top.where})" else " (in $task)")
+        logError("js unhandled rejection: ${JSException.describe(reason)}" + if (top != null) " (${short(top)})" else " (in $task)")
         val r = realm ?: return; val h = host ?: return
         if (inErrorEvent) return
         inErrorEvent = true
@@ -801,15 +808,18 @@ class ScriptRunner(private val page: Page) {
     }
 
     companion object {
+        /** file:line:col with a long URL (load.php?modules=...) cut in the middle, for log lines. */
+        fun short(l: StackLine): String = (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}"
         /** A Kotlin exception from running script, for the log: the exception, its top Kotlin frames and, if known, the JS stack it came from. */
         fun describeFault(e: Throwable): String {
             val cause = (e as? EngineFault)?.cause ?: e
             val frames = cause.stackTrace.take(4).joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
-            val js = (e as? EngineFault)?.jsStack?.take(3)?.joinToString(" < ")
+            val js = (e as? EngineFault)?.jsStack?.take(3)?.joinToString(" < ") { if (it.fn.isEmpty()) short(it) else "${it.fn} (${short(it)})" }
             return "$cause [$frames]" + if (js.isNullOrEmpty()) "" else " at $js"
         }
         /** Error lines logged per page; later ones are only counted. */
         const val MAX_ERROR_LINES = 20
+        const val MAX_CONSOLE_LINES = 50
         /** A live page's `load` waits at most this long for scripts inserted during the load; later ones run when they arrive. */
         const val LIVE_LOAD_WAIT_MS = 3000L
         /** In a live page, timers due within this much virtual time after `load` run before the first paint. */

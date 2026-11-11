@@ -106,4 +106,15 @@ class ScriptErrorsTest {
         assertTrue(p.dispatchClick(p.doc.getElementById("a")))
         assertEquals("aclick", title(p))
     }
+
+    /** APIs whose absence stopped mobile Wikipedia's and BBC News's scripts. */
+    @Test fun domApisThatRealSitesNeeded() {
+        val p = plain("<head><title></title><style>p { color: red }</style></head><body><div id=d>x</div><script>var d = document.getElementById('d'), r = [];" +
+            "d.hidden = 'until-found'; r.push(d.getAttribute('hidden'), d.hidden); d.hidden = false; r.push(d.hasAttribute('hidden'), d.hidden);" +
+            "r.push(d instanceof HTMLElement, d instanceof Node, d instanceof HTMLDivElement, d instanceof HTMLIFrameElement, Node.ELEMENT_NODE, document instanceof Document);" +
+            "r.push(document.implementation.createHTMLDocument('').body.nodeName);" +
+            "var s = document.styleSheets[0]; s.insertRule('div { color: blue }', 1); r.push(s.cssRules.length, s.cssRules[1].cssText, document.querySelector('style').textContent.indexOf('blue') > 0);" +
+            "document.title = r.join(',')</script></body>")
+        assertEquals("until-found,until-found,false,false,true,true,true,false,1,true,BODY,2,div { color: blue },true", title(p))
+    }
 }

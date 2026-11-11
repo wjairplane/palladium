@@ -43,6 +43,8 @@ object DomBindings {
         var log: (String) -> Unit = {}
         /** document.write from a parser script inserted these `<script>`s (already in the tree, marked started): the runner runs them next. */
         var onWrite: (List<Element>) -> Unit = {}
+        /** The CSSStyleSheet object of a `<style>` or `<link rel=stylesheet>` (see ElementApis). */
+        var sheetOf: (Element) -> Any? = { JSNull }
         /** Layout geometry for this realm's scripts (see [ScriptLayout]). */
         val geo = GeoCache(layout)
         var rects: DomRects? = null
@@ -203,6 +205,12 @@ object DomBindings {
             else (t as JSObject).defineData("text", a.arg(0), PWEC)
             Undefined
         }
+        // el.hidden: reflects the attribute ("until-found" collapses like hidden; mobile Wikipedia's sections use it)
+        accessor(elementProto, "hidden", { t, _, _ -> el(t).getAttribute("hidden")?.let { if (it.lowercase() == "until-found") "until-found" else true } ?: false }) { t, a, _ ->
+            val e = el(t); val v = a.arg(0)
+            if (v is String && v.lowercase() == "until-found") e.setAttribute("hidden", "until-found") else if (JS.toBoolean(v)) e.setAttribute("hidden", "") else e.removeAttribute("hidden")
+            Undefined
+        }
         method(elementProto, "getAttribute", 1) { t, a, _ -> el(t).getAttribute(str(a.arg(0))) ?: JSNull }
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
@@ -282,6 +290,7 @@ object DomBindings {
         getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
         getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }
         getter(docProto, "links") { t, _, _ -> list(collect(self(t)) { it.isHtml("a", "area") && it.hasAttribute("href") }) }
+        getter(docProto, "styleSheets") { t, _, _ -> newArray(collect(self(t)) { it.isHtml("style") || (it.isHtml("link") && (it.getAttribute("rel") ?: "").lowercase().split(' ').contains("stylesheet")) }.map { host.sheetOf(it) }) }
         getter(docProto, "scripts") { t, _, _ -> list(collect(self(t)) { it.isHtml("script") }) }
         method(docProto, "hasFocus", 0) { _, _, _ -> true }
         method(docProto, "createDocumentFragment", 0) { t, _, _ -> wrap(DocumentFragment().also { it.document = self(t) as Document }) }
@@ -306,6 +315,15 @@ object DomBindings {
         method(docProto, "write", 1) { t, a, _ -> write(t, a); Undefined }
         method(docProto, "writeln", 1) { t, a, _ -> write(t, arrayOf<Any?>(*a, "\n")); Undefined }
         getter(docProto, "readyState") { _, _, _ -> host.readyState }
+        // document.implementation: inert documents (jQuery parses HTML strings in one); their scripts never run
+        val impl = JSObject(objectProto)
+        method(impl, "createHTMLDocument", 1) { _, a, _ ->
+            val d = Html.parse("<!doctype html><html><head></head><body></body></html>", doc.url)
+            if (a.arg(0) !== Undefined) d.head?.appendChild(d.createElement("title").also { it.appendChild(d.createTextNode(str(a.arg(0)))) })
+            wrap(d)
+        }
+        method(impl, "hasFeature", 0) { _, _, _ -> true }
+        getter(docProto, "implementation") { _, _, _ -> impl }
         method(docProto, "createEvent", 1) { _, a, _ -> hub.create("", false, false, JS.toStringSafe(a.arg(0)).removeSuffix("s").let { if (it == "Event" || it == "Events") "Event" else it }) }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
@@ -313,6 +331,31 @@ object DomBindings {
         method(docProto, "createTextNode", 1) { t, a, _ -> wrap((self(t) as Document).createTextNode(str(a.arg(0)))) }
         method(docProto, "querySelector", 1) { t, a, _ -> wrap(select(self(t), str(a.arg(0))).firstOrNull()) }
         method(docProto, "querySelectorAll", 1) { t, a, _ -> list(select(self(t), str(a.arg(0)))) }
+
+        // interface objects, for `x instanceof Node`, `Node.ELEMENT_NODE`, `HTMLElement.prototype`: all elements share one prototype here
+        val illegal: NativeImpl = { _, _, _ -> throw typeError("Illegal constructor") }
+        val nodeCtor = ctor("Node", 0, nodeProto, illegal)
+        for ((k, v) in listOf("ELEMENT_NODE" to 1, "ATTRIBUTE_NODE" to 2, "TEXT_NODE" to 3, "CDATA_SECTION_NODE" to 4, "PROCESSING_INSTRUCTION_NODE" to 7, "COMMENT_NODE" to 8,
+                "DOCUMENT_NODE" to 9, "DOCUMENT_TYPE_NODE" to 10, "DOCUMENT_FRAGMENT_NODE" to 11, "DOCUMENT_POSITION_DISCONNECTED" to 1, "DOCUMENT_POSITION_PRECEDING" to 2,
+                "DOCUMENT_POSITION_FOLLOWING" to 4, "DOCUMENT_POSITION_CONTAINS" to 8, "DOCUMENT_POSITION_CONTAINED_BY" to 16)) { nodeCtor.defineData(k, v.toDouble(), 0); nodeProto.defineData(k, v.toDouble(), 0) }
+        for (n in listOf("Element", "HTMLElement")) ctor(n, 0, elementProto, illegal)
+        // specific element interfaces share that prototype; `instanceof` checks the tag (React: `x instanceof win.HTMLIFrameElement`)
+        for ((n, tags) in listOf("HTMLIFrameElement" to setOf("iframe"), "HTMLInputElement" to setOf("input"), "HTMLAnchorElement" to setOf("a"), "HTMLDivElement" to setOf("div"),
+                "HTMLImageElement" to setOf("img"), "HTMLScriptElement" to setOf("script"), "HTMLFormElement" to setOf("form"), "HTMLButtonElement" to setOf("button"),
+                "HTMLSelectElement" to setOf("select"), "HTMLTextAreaElement" to setOf("textarea"), "HTMLLinkElement" to setOf("link"), "HTMLStyleElement" to setOf("style"),
+                "HTMLCanvasElement" to setOf("canvas"), "HTMLVideoElement" to setOf("video"), "HTMLAudioElement" to setOf("audio"), "HTMLMediaElement" to setOf("video", "audio"),
+                "HTMLSpanElement" to setOf("span"), "HTMLBodyElement" to setOf("body"), "HTMLTemplateElement" to setOf("template"), "HTMLOptionElement" to setOf("option"),
+                "HTMLLabelElement" to setOf("label"), "HTMLParagraphElement" to setOf("p"), "HTMLHeadingElement" to setOf("h1", "h2", "h3", "h4", "h5", "h6"))) {
+            val c = nativeCtor(n, 0, illegal); c.defineData("prototype", elementProto, 0)
+            c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.let { it.namespace == Element.HTML_NS && it.localName in tags } ?: false }, 0)
+            global.defineData(n, c, PWC)
+        }
+        global.defineData("SVGElement", nativeCtor("SVGElement", 0, illegal).also { c -> c.defineData("prototype", elementProto, 0)
+            c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.namespace == Element.SVG_NS }, 0) }, PWC)
+        for (n in listOf("CharacterData", "Comment")) ctor(n, 0, textProto, illegal)
+        ctor("Text", 0, textProto) { _, a, _ -> wrap(doc.createTextNode(if (a.arg(0) === Undefined) "" else str(a.arg(0)))) }
+        ctor("DocumentFragment", 0, textProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
+        for (n in listOf("Document", "HTMLDocument")) ctor(n, 0, docProto, illegal)
 
         global.defineData("document", wrap(doc), PWC)
         global.defineData("window", global, PWC)

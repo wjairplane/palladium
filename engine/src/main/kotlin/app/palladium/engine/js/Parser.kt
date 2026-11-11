@@ -389,7 +389,8 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     }
 
     /** Parses `{ body }`; returns statements and whether it has a "use strict" directive. */
-    private fun functionBody(): Pair<List<Node>, Boolean> {
+    private fun functionBody(): Pair<List<Node>, Boolean> = allowIn { functionBodyInner() }
+    private fun functionBodyInner(): Pair<List<Node>, Boolean> {
         expect("{")
         val body = ArrayList<Node>()
         var directives = true; var st = false
@@ -484,6 +485,8 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         return at(Seq(list), t)
     }
     private var noIn = false
+    /** `in` is an operator again inside brackets and function bodies, even within a for-statement's head. */
+    private inline fun <T> allowIn(f: () -> T): T { val s = noIn; noIn = false; try { return f() } finally { noIn = s } }
     private fun expressionNoIn(): Node { val s = noIn; noIn = true; try { return expression() } finally { noIn = s } }
 
     fun assignment(allowIn: Boolean = true): Node {
@@ -530,7 +533,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val op = advance().value
             val target = if (op == "=") toPattern(left, assign = true) else { if (!(left is Ident || left is Member)) error("Invalid left-hand side in assignment"); left }
             val value = assignment(!noIn)
-            if (value is FuncExpr && value.fn.name == null && target is Ident) value.fn.name = target.name
+            if (value is FuncExpr && value.fn.name == null && target is Ident) { value.fn.name = target.name; value.fn.nameInferred = true }
             if (value is ClassExpr && value.cls.name == null && target is Ident) value.cls.ctorName = target.name
             return at(Assign(op, target, value), t)
         }
@@ -742,7 +745,8 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         return at(New(callee, args), t)
     }
 
-    private fun arguments(): List<Node> {
+    private fun arguments(): List<Node> = allowIn { argumentsInner() }
+    private fun argumentsInner(): List<Node> {
         val args = ArrayList<Node>()
         while (!isP(")")) {
             val st = cur
@@ -825,7 +829,8 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         error(if (t.type == T.EOF) "Unexpected end of input" else "Unexpected token '${t.value}'")
     }
 
-    private fun arrayLiteral(): Node {
+    private fun arrayLiteral(): Node = allowIn { arrayLiteralInner() }
+    private fun arrayLiteralInner(): Node {
         val t = expect("[")
         val els = ArrayList<Node?>()
         while (!isP("]")) {
@@ -838,7 +843,8 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         return at(ArrayLit(els), t)
     }
 
-    private fun objectLiteral(): Node {
+    private fun objectLiteral(): Node = allowIn { objectLiteralInner() }
+    private fun objectLiteralInner(): Node {
         val t = expect("{")
         val props = ArrayList<PropNode>()
         while (!isP("}")) {
@@ -857,7 +863,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             } else if (kind != "init" || isAsync || isGen) error("Unexpected token")
             else if (eat(":")) {
                 val v = assignment()
-                if (v is FuncExpr && v.fn.name == null && !computed && key is StrLit) v.fn.name = key.value
+                if (v is FuncExpr && v.fn.name == null && !computed && key is StrLit) { v.fn.name = key.value; v.fn.nameInferred = true }
                 if (v is ClassExpr && v.cls.name == null && !computed && key is StrLit) v.cls.ctorName = key.value
                 val isProto = !computed && key is StrLit && key.value == "__proto__" && keyTok.type != T.PUNCT
                 props.add(at(PropNode(if (isProto) "proto" else "init", key, computed, v), pt))
