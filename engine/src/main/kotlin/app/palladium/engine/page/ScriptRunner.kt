@@ -308,6 +308,7 @@ class ScriptRunner(private val page: Page) {
         loc.defineData("search", u?.rawQuery?.let { "?$it" } ?: "", PWEC)
         loc.defineData("hash", u?.rawFragment?.let { "#$it" } ?: "", PWEC)
         loc.defineData("origin", if (u?.host != null) "${u.scheme}://${u.authority}" else "null", PWEC)
+        method(loc, "toString", 0) { _, _, _ -> page.doc.url }   // `new URL(x, location)`, "" + location
         global.defineData("location", loc, PWC)
         (global.get("document", global) as? JSObject)?.defineData("location", loc, PWC)
         val nav = JSObject(objectProto)

@@ -128,4 +128,34 @@ every(function (n) { document.getElementById('s').style.display = 'block' });
         waitUntil("reloaded") { tab.page !== first && !tab.loading }
         checkTicks(tab, view)
     }
+
+    /** Hacker News' comment toggle, reduced: a document click listener finds the link, builds `new URL(el.href, location)` and walks rows with nextElementSibling. */
+    @Test fun tappingACollapseToggleLikeHackerNewsHidesTheThread() {
+        fun row(id: Int, ind: Int) = "<tr class='comtr' id='$id'><td class=ind indent=$ind></td><td><a class='togg clicky' id=t$id n=3 href='javascript:void(0)'>[–]</a><div class=comment>Comment $id</div></td></tr>"
+        val (server, url) = serve("""<html><head><style>.noshow{display:none}</style></head><body><table>${row(1, 0)}${row(2, 1)}${row(3, 2)}${row(4, 0)}</table><script>
+function ind(tr) { return +tr.getElementsByClassName('ind')[0].getAttribute('indent') }
+function nextcomm(el) { while (el = el.nextElementSibling) if (el.className.indexOf('comtr') >= 0) return el }
+document.addEventListener('click', function (ev) {
+  var el = ev.target; while (el && (el.className || '').indexOf('clicky') < 0) el = el.parentNode;
+  if (!el) return;
+  var u = new URL(el.href, location);
+  if (u.pathname != '/vote') {
+    var tr = document.getElementById(el.id.substring(1)), n = ind(tr), x = tr;
+    tr.className += ' coll'; el.innerHTML = '[' + el.getAttribute('n') + ' more]';
+    while ((x = nextcomm(x)) && ind(x) > n) x.className += ' noshow';
+  }
+  ev.preventDefault();
+});
+</script></body></html>""")
+        servers.add(server)
+        val view = FakeView()
+        val tab = Tab(platform, HttpClient(), view); tab.javascriptEnabled = true; tab.deviceWidth = 412.0
+        tab.load(url)
+        waitUntil("page loaded") { !tab.loading && tab.page.tree != null }
+        val toggle = tab.page.doc.getElementById("t1")!!
+        assertTrue(tab.click(toggle.firstChild), "the page's click listener should handle the tap; log=${logs.takeLast(4)}")
+        assertEquals("[3 more]", toggle.textContent)
+        assertEquals(listOf("comtr coll", "comtr noshow", "comtr noshow", "comtr"), (1..4).map { tab.page.doc.getElementById("$it")!!.getAttribute("class") })
+        tab.close()
+    }
 }
