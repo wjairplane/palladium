@@ -122,7 +122,12 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         canvas.save()
         val s = scale.toFloat()
         canvas.scale(s, s)
+        val p0 = SystemClock.uptimeMillis()
         try { page.paintTree(tr, AndroidGfx(canvas, measurer), opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e) }
+        val paintMs = SystemClock.uptimeMillis() - p0
+        // diagnostics: the first frame of each laid-out page and the slow ones (a few per page)
+        if (tr !== lastPaintedTree) { if (lastPaintedDoc !== tr.doc) { lastPaintedDoc = tr.doc; slowFrames = 0; log?.invoke("paint: first frame $paintMs ms (page ${contentHeight().toInt()} px tall)") }; lastPaintedTree = tr }
+        if (paintMs >= SLOW_FRAME_MS && slowFrames++ < 5) log?.invoke("paint: slow frame $paintMs ms at y=${scrollYc.toInt()}")
         canvas.restore()
         onPainted?.invoke()
         // scroll indicator
@@ -136,6 +141,12 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         }
     }
     private val indicator = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    /** Diagnostics log (the app's), for paint times. */
+    var log: ((String) -> Unit)? = null
+    private var lastPaintedTree: RenderTree? = null
+    private var lastPaintedDoc: Any? = null
+    private var slowFrames = 0
+    private companion object { const val SLOW_FRAME_MS = 100L }
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
