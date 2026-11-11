@@ -155,9 +155,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
-            if (hasScripts) { collectStylesheets(); title = titleText(); onBeforeScripts?.invoke() }
             // assigned before running, so shutdown() can reach scripts that are still loading
             val sr = ScriptRunner(this); scripts = sr
+            if (hasScripts) { sr.prefetch(); collectStylesheets(); title = titleText(); onBeforeScripts?.invoke() }   // scripts download while styles load and the page is shown
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
         } else platform.log("scripts: off")   // so a log without script lines still says why

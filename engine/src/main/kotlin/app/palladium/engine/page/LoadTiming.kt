@@ -12,7 +12,7 @@ class LoadTiming {
     @Volatile var forcedLayoutMs = 0L
     /** The script thread waiting for script downloads. */
     @Volatile var scriptFetchWaitMs = 0L
-    /** Waiting for `<img>` downloads before the final layout. */
+    /** Waiting for `<img>` downloads before the final layout, and for CSS background images after it. */
     @Volatile var imagesMs = 0L
     @Volatile var layoutMs = 0L
     /** The layout that showed the page before its scripts ran. */

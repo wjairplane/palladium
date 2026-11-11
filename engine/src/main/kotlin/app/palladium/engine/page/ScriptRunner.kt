@@ -337,10 +337,18 @@ class ScriptRunner(private val page: Page) {
         return type in jsTypes && (lang.isEmpty() || lang.startsWith("javascript"))
     }
 
+    /** External parser scripts, fetching on the page's pool ([prefetch]). */
+    private val fetches = HashMap<Element, Future<Fetched>>()
+    /** Start downloading the document's external scripts now (the page can do other work, such as showing itself, meanwhile). Loading thread. */
+    fun prefetch() {
+        val root = page.doc.documentElement ?: return
+        for (s in sequenceOf(root) + root.descendants()) if (s.isHtml("script") && runnable(s) && s !in fetches)
+            s.getAttribute("src")?.takeIf { it.isNotBlank() }?.let { src -> startFetch(UrlUtil.resolve(page.doc.url, src.trim()))?.let { fetches[s] = it } }
+    }
+
     private fun runAll(scripts: List<Element>) {
         // external parser scripts are fetched in parallel on the page's pool, then run in order
-        val fetches = HashMap<Element, Future<Fetched>>()
-        for (s in scripts) s.getAttribute("src")?.takeIf { it.isNotBlank() }?.let { src -> startFetch(UrlUtil.resolve(page.doc.url, src.trim()))?.let { fetches[s] = it } }
+        prefetch()
         val r = Realm()
         r.errorReporter = { reportUncaught(it) }
         r.internalErrorReporter = { engineFault(it) }

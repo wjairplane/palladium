@@ -55,6 +55,13 @@ object LoadProfile {
             }
             override fun onLoadFinished(tab: Tab) { done.countDown() }
         }
+        // PROFILE_WARMUP=1: load the page once first, so the numbers are not those of a cold JIT
+        if (System.getenv("PROFILE_WARMUP") == "1") {
+            val w = CountDownLatch(1)
+            val wt = Tab(AwtPlatform, HttpClient(), object : TabListener { override fun onLoadFinished(tab: Tab) { w.countDown() } })
+            wt.javascriptEnabled = true; wt.deviceWidth = dw; wt.deviceHeight = 800.0
+            wt.load(src); w.await(180, TimeUnit.SECONDS); Thread.sleep(1000); wt.close()
+        }
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
