@@ -19,7 +19,22 @@ interface Platform {
 }
 
 class Page(val platform: Platform, val http: HttpClient) : Resources {
-    var url: String = "about:blank"
+    /** The document's URL (what `location` shows); history.pushState and fragment changes update it from the script thread. */
+    @Volatile var url: String = "about:blank"
+    /** Identifies this document in a tab's history (entries of one document are traversed without reloading). */
+    val id = nextId.incrementAndGet()
+    /** A page script asked to load [url] (location.href, assign, replace, reload); [replace]: no new history entry. Script thread. */
+    var onNavigate: ((url: String, replace: Boolean) -> Unit)? = null
+    /** A page script changed the URL without loading (pushState/replaceState; [fragment]: a fragment change, scroll to it). Script thread. */
+    var onUrlChange: ((url: String, replace: Boolean, stateJson: String?, fragment: Boolean) -> Unit)? = null
+    /** history.back/forward/go(n) from a page script. Script thread. */
+    var onHistoryGo: ((Int) -> Unit)? = null
+    /** The URL changed within this document: the base for relative links follows unless a `<base>` set its own. */
+    fun changeUrl(u: String) { val old = url; url = u; if (doc.url == old) doc.url = u }
+    /** The tab traversed to another history entry of this document: scripts get popstate (and hashchange). */
+    fun historyTraversed(u: String, stateJson: String?) { val old = url; changeUrl(u); scripts?.traversed(old, u, stateJson) }
+    /** The user followed a link to a fragment of this document. */
+    fun fragmentNavigated(u: String) { val old = url; changeUrl(u); scripts?.fragmentNavigated(old, u) }
     /** URL of the page that linked here (for `document.referrer`). */
     var referrer: String = ""
     var doc: Document = Html.parse("", "about:blank")
@@ -344,6 +359,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
 
     companion object {
+        private val nextId = java.util.concurrent.atomic.AtomicInteger()
         /** Longest a page waits for its linked stylesheets (each request also has the HTTP client's own timeouts). */
         const val CSS_WAIT_MS = 20_000L
     }

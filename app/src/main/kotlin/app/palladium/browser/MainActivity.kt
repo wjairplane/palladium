@@ -519,6 +519,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     }
     override fun onScrollTo(tab: Tab, y: Double) = ui { if (tab === current) pageView.scrollToY(y) }
     override fun onScrollTo(tab: Tab, x: Double, y: Double) = ui { if (tab === current) pageView.scrollTo(x, y) }
+    // page scripts' navigation and history changes arrive on the script thread: the tab is driven from the UI thread
+    override fun onScriptAction(tab: Tab, action: () -> Unit) = ui(action)
 
     private fun closeFindQuiet() { if (findBar.visibility == View.VISIBLE) closeFind() }
     private fun ui(f: () -> Unit) { main.post(f) }

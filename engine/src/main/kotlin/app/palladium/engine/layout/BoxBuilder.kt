@@ -462,7 +462,13 @@ object UrlUtil {
             else {
                 val b = java.net.URI(base.substringBefore('#'))
                 val fixed = if (b.host != null && b.rawPath.isNullOrEmpty()) java.net.URI(b.scheme + "://" + b.rawAuthority + "/" + (b.rawQuery?.let { "?$it" } ?: "")) else b
-                fixed.resolve(java.net.URI(encode(ref))).toString()
+                val r = encode(ref.trim())
+                when {   // java.net.URI follows RFC 2396 here: "?q" would drop the base's last path segment
+                    r.isEmpty() -> fixed.toString()
+                    r.startsWith("?") -> fixed.toString().substringBefore('?') + r
+                    r.startsWith("#") -> fixed.toString() + r
+                    else -> fixed.resolve(java.net.URI(r)).toString()
+                }
             }
         } catch (e: Exception) { ref }
     }
