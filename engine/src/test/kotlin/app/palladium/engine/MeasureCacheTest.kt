@@ -28,3 +28,18 @@ class MeasureCacheTest {
         assertSame(fontOf(s), fontOf(t), "equal fonts are one instance")
     }
 }
+
+class CompiledScriptsTest {
+    @Test fun scriptsCompiledOnceAreSharedButTemplateObjectsArePerRealm() {
+        val pad = "/*" + "x".repeat(app.palladium.engine.js.CompiledScripts.MIN_CHARS) + "*/"
+        val src = "$pad\nfunction tag(s) { return s } var t1 = tag`a${'$'}{1}b`; function again() { return tag`a${'$'}{2}b` } var same = again() === again(); var n = 40 + 2;"
+        val before = app.palladium.engine.js.CompiledScripts.hits
+        val r1 = app.palladium.engine.js.Realm(); r1.evalScript(src, "lib.js")
+        val r2 = app.palladium.engine.js.Realm(); r2.evalScript(src, "lib.js")
+        assertEquals(before + 1, app.palladium.engine.js.CompiledScripts.hits, "the second realm reuses the compiled script")
+        assertEquals(42.0, r2.evalScript("n")); assertEquals(true, r2.evalScript("same"))
+        val t1 = r1.evalScript("t1"); val t2 = r2.evalScript("t1")
+        assertNotSame(t1, t2, "each realm gets its own template object")
+        assertEquals(true, r1.evalScript("again() === again()"))
+    }
+}
