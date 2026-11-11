@@ -2,7 +2,20 @@ package app.palladium.engine.layout
 
 import app.palladium.engine.css.ComputedStyle
 
-fun fontOf(s: ComputedStyle) = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, s.fontStyle == "italic" || s.fontStyle.startsWith("oblique"), s.fontVariant == "small-caps")
+/**
+ * The style's font. Layout asks for it per word and line, and the result keys the measurers' caches: one shared instance per
+ * distinct font (interned), remembered on the style while its font properties stay the same, so lookups compare by identity.
+ */
+fun fontOf(s: ComputedStyle): FontSpec {
+    val italic = s.fontStyle == "italic" || s.fontStyle.startsWith("oblique"); val smallCaps = s.fontVariant == "small-caps"
+    s.fontMemo?.let { if (s.fontMemoFamilies === s.fontFamily && it.size == s.fontSize && it.weight == s.fontWeight && it.italic == italic && it.smallCaps == smallCaps) return it }
+    val f = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, italic, smallCaps)
+    if (internedFonts.size > 4000) internedFonts.clear()
+    val shared = internedFonts.putIfAbsent(f, f) ?: f
+    s.fontMemo = shared; s.fontMemoFamilies = s.fontFamily
+    return shared
+}
+private val internedFonts = java.util.concurrent.ConcurrentHashMap<FontSpec, FontSpec>()
 
 object TextUtil {
     fun transform(t: String, mode: String): String = when (mode) {

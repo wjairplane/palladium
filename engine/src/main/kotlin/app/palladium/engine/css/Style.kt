@@ -50,6 +50,8 @@ class ComputedStyle {
     var backgrounds: List<BgLayer> = emptyList()
     var masks: List<BgLayer> = emptyList()
     var fontFamily: List<String> = listOf("serif"); var fontSize = 16.0; var fontWeight = 400; var fontStyle = "normal"; var fontVariant = "normal"
+    /** [app.palladium.engine.layout.fontOf]'s result for this style and the family list it was made from (checked before reuse). */
+    var fontMemo: app.palladium.engine.layout.FontSpec? = null; var fontMemoFamilies: List<String>? = null
     var lineHeight: Double? = null     // px; null = normal
     var lineHeightNum: Double? = null  // multiplier if unitless
     var letterSpacing = 0.0; var wordSpacing = 0.0

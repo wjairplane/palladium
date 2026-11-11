@@ -3,7 +3,35 @@ package app.palladium.engine.layout
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
 
-data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false)
+data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false) {
+    // fonts key the measurers' caches, looked up for every word and line: hash once, compare the family list last
+    private val hash = (((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()
+    override fun hashCode() = hash
+    override fun equals(other: Any?) = this === other || other is FontSpec && hash == other.hash && size == other.size && weight == other.weight &&
+        italic == other.italic && smallCaps == other.smallCaps && families == other.families
+}
+
+/**
+ * Word widths and font metrics per font, for measurers whose platform calls are costly (an Android `measureText` or
+ * `getFontMetrics` is a JNI call, the latter also allocates). Keyed by font, then text, so another font never gets these widths;
+ * thread-safe without a lock on hits. Long texts aren't kept; a font's table is emptied when it reaches [maxPerFont].
+ */
+class MeasureCache(private val measure: (String, FontSpec) -> Double, private val metrics: (FontSpec) -> DoubleArray, private val maxPerFont: Int = 5000) {
+    private val widths = java.util.concurrent.ConcurrentHashMap<FontSpec, java.util.concurrent.ConcurrentHashMap<String, Double>>()
+    private val fontMetrics = java.util.concurrent.ConcurrentHashMap<FontSpec, DoubleArray>()
+    fun width(text: String, font: FontSpec): Double {
+        if (text.length > 48) return measure(text, font)
+        val m = widths.getOrPut(font) { java.util.concurrent.ConcurrentHashMap() }
+        m[text]?.let { return it }
+        val w = measure(text, font)
+        if (m.size >= maxPerFont) m.clear()
+        m[text] = w
+        return w
+    }
+    /** [ascent, descent] of [font]. */
+    fun metrics(font: FontSpec): DoubleArray = fontMetrics.getOrPut(font) { metrics.invoke(font) }
+    fun clear() { widths.clear(); fontMetrics.clear() }
+}
 
 interface TextMeasurer {
     fun width(text: String, font: FontSpec): Double

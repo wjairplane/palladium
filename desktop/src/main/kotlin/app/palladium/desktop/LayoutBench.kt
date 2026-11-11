@@ -43,6 +43,7 @@ object LayoutBench {
             val c = System.nanoTime()
             LayoutEngine(AwtPlatform.measurer, page, page.layoutWidth, page.layoutHeight).layout(root!!)
             val d = System.nanoTime()
+            if (i == 0) System.err.println("first round (cold code) %.1f ms = style %.1f + boxes %.1f + layout %.1f".format((d - a) / 1e6, (b - a) / 1e6, (c - b) / 1e6, (d - c) / 1e6))
             if (i >= rounds / 2) { tStyle += b - a; tBox += c - b; tLayout += d - c; tAll += d - a }
         }
         val k = (rounds - rounds / 2) * 1_000_000.0

@@ -6,16 +6,18 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Build
 import android.util.Log
-import android.util.LruCache
 import app.palladium.engine.layout.FontSpec
 import app.palladium.engine.layout.ImageInfo
+import app.palladium.engine.layout.MeasureCache
 import app.palladium.engine.layout.TextMeasurer
 import app.palladium.engine.page.Platform
 import java.util.concurrent.ConcurrentHashMap
 
 class AndroidMeasurer : TextMeasurer {
     private val paints = ConcurrentHashMap<FontSpec, Paint>()
-    private val widths = object : LruCache<String, Float>(20000) {}
+    /** Widths and metrics per font: each measureText/getFontMetrics is a JNI call (the latter allocates too), made once per word and font. */
+    private val cache = MeasureCache({ text, font -> paintFor(font).measureText(text).toDouble() },
+        { font -> val m = paintFor(font).fontMetrics; doubleArrayOf(-m.ascent.toDouble(), m.descent.toDouble()) })
 
     fun typeface(f: FontSpec): Typeface {
         var base = Typeface.SANS_SERIF
@@ -38,16 +40,9 @@ class AndroidMeasurer : TextMeasurer {
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { typeface = typeface(f); textSize = f.size.toFloat() }
     }
 
-    override fun width(text: String, font: FontSpec): Double {
-        if (text.length > 40) return paintFor(font).measureText(text).toDouble()
-        val key = "${font.hashCode()}|$text"
-        widths.get(key)?.let { return it.toDouble() }
-        val w = paintFor(font).measureText(text)
-        widths.put(key, w)
-        return w.toDouble()
-    }
-    override fun ascent(font: FontSpec) = -paintFor(font).fontMetrics.ascent.toDouble()
-    override fun descent(font: FontSpec) = paintFor(font).fontMetrics.descent.toDouble()
+    override fun width(text: String, font: FontSpec): Double = cache.width(text, font)
+    override fun ascent(font: FontSpec) = cache.metrics(font)[0]
+    override fun descent(font: FontSpec) = cache.metrics(font)[1]
     override fun xHeight(font: FontSpec): Double = font.size * 0.52
 }
 
