@@ -28,7 +28,7 @@ private class UrlObj(proto: JSObject?, var href: String) : JSObject(proto) {
 object WebApis {
     private val local = java.util.concurrent.ConcurrentHashMap<String, LinkedHashMap<String, String>>()
 
-    fun install(r: Realm, doc: Document, host: DomBindings.Host, viewportW: Double, viewportH: Double) = with(r) {
+    fun install(r: Realm, doc: Document, host: DomBindings.Host) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val g = global
 
@@ -130,10 +130,9 @@ object WebApis {
 
         // ---- viewport, media queries, performance, observers, base64
         WindowApis.install(r, doc, host)   // viewport, screen, scrolling, matchMedia and the layout observers: real values from the page's layout
-        val t0 = System.nanoTime()
         val perf = JSObject(objectProto)
-        method(perf, "now", 0) { _, _, _ -> (System.nanoTime() - t0) / 1e6 }
-        perf.defineData("timeOrigin", System.currentTimeMillis().toDouble(), PWEC)
+        method(perf, "now", 0) { _, _, _ -> nowMillis() }
+        perf.defineData("timeOrigin", currentTimeMillis() - nowMillis(), PWEC)
         for (n in listOf("mark", "measure", "clearMarks", "clearMeasures")) method(perf, n, 1) { _, _, _ -> Undefined }
         g.defineData("performance", perf, PWC)
         for (name in listOf("MutationObserver", "PerformanceObserver")) {

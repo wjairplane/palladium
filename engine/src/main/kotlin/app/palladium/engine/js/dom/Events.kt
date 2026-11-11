@@ -4,7 +4,7 @@ import app.palladium.engine.dom.Node
 import app.palladium.engine.js.*
 import java.util.IdentityHashMap
 
-class EventObj(proto: JSObject?) : JSObject(proto) {
+class EventObj(proto: JSObject?, val time: Double) : JSObject(proto) {
     var type = ""
     var bubbles = false
     var cancelable = false
@@ -15,7 +15,6 @@ class EventObj(proto: JSObject?) : JSObject(proto) {
     var stopped = false
     var stoppedNow = false
     var dispatching = false
-    val time = System.nanoTime() / 1_000_000.0
     override val className get() = "Event"
 }
 
@@ -27,7 +26,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     private val protos = HashMap<String, JSObject>()
 
     fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event"): EventObj =
-        EventObj(protos[kind] ?: protos.getValue("Event")).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable }
+        EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable }
 
     private fun pathOf(target: JSObject): List<JSObject> {
         if (target !is NodeObj) return listOf(target)
@@ -123,7 +122,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             protos[name] = proto
             val c = ctor(name, 1, proto) { _, a, nt ->
                 if (nt == null) throw typeError("Failed to construct '$name': Please use the 'new' operator")
-                val e = EventObj(protoFromCtor(nt, proto)); e.type = JS.toStringSafe(a.arg(0))
+                val e = EventObj(protoFromCtor(nt, proto), nowMillis()); e.type = JS.toStringSafe(a.arg(0))
                 (a.arg(1) as? JSObject)?.let { init ->
                     e.bubbles = JS.toBoolean(init.get("bubbles", init)); e.cancelable = JS.toBoolean(init.get("cancelable", init))
                     for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.getOwnProperty(k)?.enumerable == true) e.defineData(k, init.get(k, init), PWEC)
