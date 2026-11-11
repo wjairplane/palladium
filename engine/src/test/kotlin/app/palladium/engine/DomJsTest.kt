@@ -6,8 +6,8 @@ import app.palladium.engine.js.dom.DomBindings
 import kotlin.test.*
 
 class DomJsTest {
-    private fun run(html: String, script: String): List<String> {
-        val doc = Html.parse(html)
+    private fun run(html: String, script: String, url: String? = null): List<String> {
+        val doc = if (url == null) Html.parse(html) else Html.parse(html, url)
         val out = ArrayList<String>()
         var err: Throwable? = null
         val t = Thread(null, {
@@ -99,5 +99,15 @@ class DomJsTest {
             l.replaceChildren(); console.log(l.childNodes.length);
         """)
         assertEquals(listOf("a,x,c,b", "x,c,b,a,y", "x,c,z,b,a,y", "x,c,z,b,a,y,f1,f2,e", "only,c", "null 1", "0"), o)
+    }
+
+    @Test fun elementSiblingsAndUrlAttributes() {
+        val o = run("<p id=a>x</p>text<!--c--><p id=b><a id=l href='../x?y=1#z'>l</a><img id=i src=/i.png><span id=s></span></p>", """
+            var a = document.getElementById('a'), b = document.getElementById('b');
+            console.log(a.nextElementSibling === b, b.previousElementSibling === a, a.previousElementSibling, a.nextSibling.nextElementSibling === b);
+            var l = document.getElementById('l'); console.log(l.href, l.getAttribute('href'), document.getElementById('i').src, document.getElementById('s').href);
+            l.href = 'https://other.test/'; console.log(l.getAttribute('href'), document.createElement('a').href === '');
+        """, "https://ex.test/a/b")
+        assertEquals(listOf("true true null true", "https://ex.test/x?y=1#z ../x?y=1#z https://ex.test/i.png undefined", "https://other.test/ true"), o)
     }
 }

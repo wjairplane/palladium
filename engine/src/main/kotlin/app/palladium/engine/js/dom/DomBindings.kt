@@ -8,6 +8,7 @@ import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.dom.Text
 import app.palladium.engine.html.Html
+import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.js.*
 
 /** JS wrapper for a DOM node; one wrapper per node (cached in [Node.userData]). */
@@ -166,6 +167,17 @@ object DomBindings {
         getter(elementProto, "childElementCount") { t, _, _ -> el(t).childElements.size.toDouble() }
         getter(elementProto, "firstElementChild") { t, _, _ -> wrap(el(t).childElements.firstOrNull()) }
         getter(elementProto, "lastElementChild") { t, _, _ -> wrap(el(t).childElements.lastOrNull()) }
+        fun sibling(n: Node, step: Int): Element? { val p = n.parent ?: return null; var i = p.children.indexOf(n) + step; while (i in p.children.indices) { (p.children[i] as? Element)?.let { return it }; i += step }; return null }
+        getter(nodeProto, "nextElementSibling") { t, _, _ -> wrap(sibling(self(t), 1)) }
+        getter(nodeProto, "previousElementSibling") { t, _, _ -> wrap(sibling(self(t), -1)) }
+        // URL-valued attributes read back resolved against the document (a.href is what `new URL(a.href)` and navigation code use)
+        fun urlAttr(name: String, tags: Set<String>) = accessor(elementProto, name, { t, _, _ ->
+            val e = el(t)
+            if (e.localName !in tags || e.namespace != Element.HTML_NS) Undefined
+            else e.getAttribute(name)?.let { v -> UrlUtil.resolve((e.document ?: doc).url, v.trim()) } ?: ""
+        }) { t, a, _ -> val e = el(t); if (e.localName in tags) e.setAttribute(name, str(a.arg(0))); Undefined }
+        urlAttr("href", setOf("a", "area", "link", "base"))
+        urlAttr("src", setOf("img", "script", "iframe", "frame", "embed", "video", "audio", "source", "track", "input"))
         method(elementProto, "getAttribute", 1) { t, a, _ -> el(t).getAttribute(str(a.arg(0))) ?: JSNull }
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
