@@ -63,6 +63,16 @@ class ScriptRunner(private val page: Page) {
     private var host: DomBindings.Host? = null
     /** True while the page still has timers or animation frames waiting. */
     val busy: Boolean get() = !stopped && hasPending
+    /** Layout geometry, page environment and scroll/resize delivery for this page's scripts (see PageLayout). */
+    val layoutBridge = PageLayout(page) { runEvent(it) }
+
+    /** Run [task] on the script thread like an event callback (callback budget, page monitor, microtasks), then whatever timers that allows; does not wait for it. */
+    fun runEvent(task: () -> Unit) {
+        try { executor.execute {
+            guarded(CALLBACK_BUDGET_MS, "event") { task(); realm!!.runMicrotasks() }
+            if (!stopped) { if (!live) drainVirtual(page.virtualTimerMs, virtualCallbacks(page.virtualTimerMs), 20) else { noteChanges(); rearm() } }
+        } } catch (e: RejectedExecutionException) {}
+    }
 
     private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }.also {
         it.removeOnCancelPolicy = true; it.setKeepAliveTime(30, TimeUnit.SECONDS); it.allowCoreThreadTimeOut(true)
@@ -173,7 +183,7 @@ class ScriptRunner(private val page: Page) {
         r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
         JsShell.installConsole(r) { page.platform.log("console: $it") }
-        val h = DomBindings.install(r, page.doc)
+        val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
         WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
         NetApis.install(r, page.doc, h, page.http, page.referrer)

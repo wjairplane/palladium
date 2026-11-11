@@ -78,10 +78,13 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         val maxY = max(0.0, contentHeight() - viewportHc)
         val maxX = max(0.0, contentWidth() - viewportWc)
         scrollYc = scrollYc.coerceIn(0.0, maxY); scrollXc = scrollXc.coerceIn(0.0, maxX)
+        tab?.lastScrollX = scrollXc
         tab?.lastScrollY = scrollYc
     }
 
     fun scrollToY(y: Double) { scroller.forceFinished(true); scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
+    /** A page script scrolled (window.scrollTo): move both axes. */
+    fun scrollTo(x: Double, y: Double) { scroller.forceFinished(true); scrollXc = x; scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
 
     private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false, hideFocusedControl)
 

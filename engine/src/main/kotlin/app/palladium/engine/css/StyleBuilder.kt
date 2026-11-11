@@ -2,7 +2,8 @@ package app.palladium.engine.css
 
 import kotlin.math.*
 
-class Env(val vw: Double, val vh: Double, val darkMode: Boolean = false, val resolution: Double = 1.0, val rootFontSize: Double = 16.0)
+/** The environment a page is styled in (media queries, viewport units). [deviceW]/[deviceH] are the screen in CSS px (`device-width`, `screen.width`). */
+class Env(val vw: Double, val vh: Double, val darkMode: Boolean = false, val resolution: Double = 1.0, val rootFontSize: Double = 16.0, val deviceW: Double = vw, val deviceH: Double = vh, val scripting: Boolean = false)
 
 object StyleBuilder {
     val INHERITED = setOf(

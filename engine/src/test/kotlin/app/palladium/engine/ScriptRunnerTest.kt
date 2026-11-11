@@ -94,7 +94,7 @@ class ScriptRunnerTest {
     }
 
     @Test fun imageStorageAndMisc() {
-        assertEquals("IMG|50|hello||aGk=|hi|false",
+        assertEquals("IMG|50|hello||aGk=|hi|true",
             result("", "(i=new Image(50,20)).tagName, i.getAttribute('width'), (localStorage.setItem('k','hello'), localStorage.getItem('k'))," +
                 " localStorage.getItem('zz'), btoa('hi'), atob('aGk='), matchMedia('(min-width:1px)').matches"))
     }

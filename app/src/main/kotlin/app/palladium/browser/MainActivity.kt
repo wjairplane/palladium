@@ -517,6 +517,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         AlertDialog.Builder(this).setSingleChoiceItems(opts.map { it.textContent.trim().replace(Regex("\\s+"), " ") }.toTypedArray(), cur) { d, i -> tab.selectOption(e, i); d.dismiss() }.show()
     }
     override fun onScrollTo(tab: Tab, y: Double) = ui { if (tab === current) pageView.scrollToY(y) }
+    override fun onScrollTo(tab: Tab, x: Double, y: Double) = ui { if (tab === current) pageView.scrollTo(x, y) }
 
     private fun closeFindQuiet() { if (findBar.visibility == View.VISIBLE) closeFind() }
     private fun ui(f: () -> Unit) { main.post(f) }
