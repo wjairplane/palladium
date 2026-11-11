@@ -2,6 +2,7 @@ package app.palladium.engine.js.dom
 
 import app.palladium.engine.css.CssParser
 import app.palladium.engine.css.Declaration
+import app.palladium.engine.dom.DocumentFragment
 import app.palladium.engine.dom.Element
 import app.palladium.engine.js.*
 
@@ -105,12 +106,12 @@ object ElementApis {
         GeometryApis.install(r, elementProto, host, wrapObj)
         method(elementProto, "append", 1) { t, a, _ ->
             val e = el(t); val d = e.document
-            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; e.appendChild(n) }
+            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.appendChild(it) } else e.appendChild(n) }
             Undefined
         }
         method(elementProto, "prepend", 1) { t, a, _ ->
             val e = el(t); val d = e.document; val first = e.firstChild
-            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; e.insertBefore(n, first) }
+            for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.insertBefore(it, first) } else e.insertBefore(n, first) }
             Undefined
         }
     }
