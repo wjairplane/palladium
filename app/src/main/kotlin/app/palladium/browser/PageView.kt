@@ -25,7 +25,7 @@ import kotlin.math.min
 /** Renders a Tab's page and handles scrolling, zooming and taps. Coordinates: CSS px of the layout viewport. */
 class PageView(context: Context, private val measurer: AndroidMeasurer) : View(context) {
     var tab: Tab? = null
-        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; requestLayoutAsync(); invalidate() }
+        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; scriptScroll = null; requestLayoutAsync(); invalidate() }
     var scrollXc = 0.0; var scrollYc = 0.0
     /** true while a native text editor is shown over the focused control */
     var hideFocusedControl = false
@@ -43,6 +43,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1 } }
     @Volatile private var tree: RenderTree? = null
     @Volatile private var layoutPending = false
+    /** Where a page script last scrolled to, while our layout is too short to get there (the script measured a newer one). */
+    private var scriptScroll: DoubleArray? = null
 
     /** Scale from CSS px to device px. */
     val scale: Double get() = density * (tab?.page?.initialScale ?: 1.0) * userZoom
@@ -67,7 +69,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         layoutExec.submit {
             try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e) }
             layoutPending = false
-            main.post { clampScroll(); invalidate(); if (page.dirty) requestLayoutAsync() }
+            main.post {
+                scriptScroll?.let { s -> scrollXc = s[0]; scrollYc = s[1]; if (!page.dirty) scriptScroll = null; clampScroll(); onScrollChanged?.invoke(scrollYc) }
+                clampScroll(); invalidate(); if (page.dirty) requestLayoutAsync()
+            }
         }
     }
 
@@ -84,7 +89,11 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     fun scrollToY(y: Double) { scroller.forceFinished(true); scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
     /** A page script scrolled (window.scrollTo): move both axes. */
-    fun scrollTo(x: Double, y: Double) { scroller.forceFinished(true); scrollXc = x; scrollYc = y; clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate() }
+    fun scrollTo(x: Double, y: Double) {
+        scroller.forceFinished(true); scrollXc = x; scrollYc = y; clampScroll()
+        scriptScroll = if (scrollXc < x - 0.5 || scrollYc < y - 0.5) doubleArrayOf(x, y) else null   // aim again after the next layout
+        onScrollChanged?.invoke(scrollYc); invalidate()
+    }
 
     private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false, hideFocusedControl)
 
@@ -121,7 +130,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     // ------------------------------------------------------------------ gestures
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); return true }
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (scrollInnerContainer(e2.x, e2.y, dx / scale, dy / scale)) { invalidate(); return true }
             scrollXc += dx / scale; scrollYc += dy / scale

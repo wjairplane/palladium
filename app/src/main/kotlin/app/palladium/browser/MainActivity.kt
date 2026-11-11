@@ -306,7 +306,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
             is Element -> "<${n.localName}" + n.attrs.entries.joinToString("") { " ${it.key}=\"${it.value}\"" } + ">" + n.children.joinToString("") { ser(it) } + "</${n.localName}>"
             else -> n.children.joinToString("") { ser(it) }
         }
-        return t.page.doc.documentElement?.let { ser(it) } ?: ""
+        repeat(3) { try { return t.page.doc.documentElement?.let { ser(it) } ?: "" } catch (e: RuntimeException) {} }   // a page script changed the DOM meanwhile: try again
+        return ""
     }
 
     private fun pickUrl(title: String, items: List<Pair<String, String>>, clear: (() -> Unit)? = null) {
@@ -391,7 +392,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 if (n is Text) { var i = n.data.indexOf(q, ignoreCase = true); while (i >= 0 && out.size < 1000) { out.add(Highlight(n, i, i + q.length, 0x88FFEB3B.toInt())); i = n.data.indexOf(q, i + q.length, ignoreCase = true) } }
                 for (c in n.children) walk(c)
             }
-            root?.let { walk(it) }
+            try { root?.let { walk(it) } } catch (e: RuntimeException) {}   // page scripts may change the DOM meanwhile: keep what was found
         }
         findMatches = out; findIndex = 0
         findStep(0)
