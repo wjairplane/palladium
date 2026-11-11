@@ -38,8 +38,11 @@ object LoadProfile {
         fun paint() = ui.execute {
             val p = tab.page; val tr = p.tree ?: return@execute
             val a = System.nanoTime()
-            try { p.paintTree(tr, AwtGfx(img.createGraphics(), img.width, img.height), PaintOptions(0.0, 0.0, p.layoutWidth, 900.0 / p.initialScale)) } catch (e: Exception) {}
+            val g = app.palladium.engine.paint.ContentCountingGfx(AwtGfx(img.createGraphics(), img.width, img.height))
+            try { p.paintTree(tr, g, PaintOptions(0.0, 0.0, p.layoutWidth, 900.0 / p.initialScale)) } catch (e: Exception) {}
             val d = System.nanoTime() - a; paints.incrementAndGet(); paintNs.addAndGet(d); if (d > maxPaint.get()) maxPaint.set(d)
+            if (g.content > 0 && contentDoc !== tr.doc && tr.doc === p.doc && p.timing.startNanos != 0L) { contentDoc = tr.doc; val ms = (System.nanoTime() - p.timing.startNanos) / 1_000_000; p.timing.firstContentMs = ms; platform.log("paint: first content at $ms ms after the load started (page ${p.contentHeight.toInt()} px tall)") }
+            if (firstFrameDoc !== tr.doc && contentDoc !== tr.doc) { firstFrameDoc = tr.doc; platform.log("paint: first frame, ${g.content} text runs/images (page ${p.contentHeight.toInt()} px tall)") }
         }
         val listener = object : TabListener {
             override fun onInvalidate(tab: Tab) {
@@ -54,6 +57,7 @@ object LoadProfile {
                 }
             }
             override fun onLoadFinished(tab: Tab) { done.countDown() }
+            override fun onLoadFailed(tab: Tab, url: String, error: String) { platform.log("load failed: $error"); done.countDown() }
         }
         // PROFILE_WARMUP=1: load the page once first, so the numbers are not those of a cold JIT
         if (System.getenv("PROFILE_WARMUP") == "1") {
@@ -125,4 +129,6 @@ object LoadProfile {
         System.exit(0)
     }
     @Volatile private var t0 = 0L
+    @Volatile private var contentDoc: Any? = null
+    @Volatile private var firstFrameDoc: Any? = null
 }

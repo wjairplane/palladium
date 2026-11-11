@@ -78,7 +78,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var onScriptProgress: ((done: Int, total: Int) -> Unit)? = null
     /**
      * Live pages: called on the loading thread once the DOM is parsed and styled, just before the page's scripts run, so the host can
-     * show it while they run (as browsers do with slow scripts). Not called for a page without scripts.
+     * show it while they run (as browsers do with slow scripts); for a page without scripts, before waiting for its images if some
+     * are still loading. Not called when there is nothing to wait for.
      */
     var onBeforeScripts: (() -> Unit)? = null
     /** Set while the load's scripts run: an image arriving then doesn't ask for a relayout of a page shown early (the load ends with one). */
@@ -151,23 +152,29 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear()
+        scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear(); shownEarly = false
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
             // assigned before running, so shutdown() can reach scripts that are still loading
             val sr = ScriptRunner(this); scripts = sr
-            if (hasScripts) { sr.prefetch(); collectStylesheets(); title = titleText(); onBeforeScripts?.invoke() }   // scripts download while styles load and the page is shown
+            // scripts and images download while styles load and the page is shown
+            if (hasScripts) { sr.prefetch(); collectStylesheets(); startImages(); title = titleText(); shownEarly = true; onBeforeScripts?.invoke() }
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
         } else platform.log("scripts: off")   // so a log without script lines still says why
         title = titleText()
         collectStylesheets()
         val t0 = System.nanoTime()
-        prefetchImages()
+        // a page whose images are still on their way is shown now; they appear as they arrive and the load ends with a layout
+        if (startImages().any { !it.isDone } && !shownEarly) { shownEarly = true; onBeforeScripts?.invoke() }
+        inLoad = true
+        try { prefetchImages() } finally { inLoad = false }
         timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
+    /** [onBeforeScripts] was called for this load. */
+    private var shownEarly = false
     private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
 
     private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
@@ -242,23 +249,42 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (u.startsWith("data:") || u.startsWith("#")) m.value else "url(\"" + UrlUtil.resolve(base, u) + "\")"
     }
 
-    /** Fetch <img> sources in parallel so layout has intrinsic sizes. */
-    fun prefetchImages(timeoutMs: Long = 15000) {
+    /** `<img>` downloads started or done, by URL: each image is fetched once however often it is asked for. */
+    private val imageFetches = ConcurrentHashMap<String, Future<*>>()
+
+    /**
+     * Start downloading the document's `<img>` sources on the pool (document order, so roughly the first screen first) and return
+     * their futures; doesn't wait. [apply]: also write the chosen srcset candidate into `src` (done once scripts have run, so they
+     * see the attributes the page set).
+     */
+    fun startImages(apply: Boolean = false): List<Future<*>> {
         val urls = LinkedHashSet<String>()
-        val root = doc.documentElement ?: return
+        val root = doc.documentElement ?: return emptyList()
         for (e in root.descendants()) {
             if (e.isHtml("img") || (e.isHtml("input") && e.getAttribute("type")?.lowercase() == "image")) {
-                val src = pickSrc(e) ?: continue
+                val src = pickSrc(e, apply) ?: continue
                 urls.add(UrlUtil.resolve(doc.url, src))
             }
         }
-        val futures = urls.filter { !images.containsKey(it) }.take(150).map { u -> pool.submit { loadImage(u) } }
+        val out = ArrayList<Future<*>>()
+        for (u in urls) {
+            if (out.size >= 150) break
+            val cur = images[u]
+            if (cur is ImageInfo || cur === MISSING) continue
+            try { out.add(imageFetches.computeIfAbsent(u) { pool.submit { loadImage(u) } }) } catch (e: RejectedExecutionException) { break }   // page shut down
+        }
+        return out
+    }
+
+    /** Fetch <img> sources in parallel so layout has intrinsic sizes; waits at most [timeoutMs]. */
+    fun prefetchImages(timeoutMs: Long = 15000) {
+        val futures = startImages(apply = true)
         val deadline = System.currentTimeMillis() + timeoutMs
         for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); break } catch (e: Exception) {}
     }
 
     /** Choose an image source honoring srcset / lazy-loading data attributes. */
-    fun pickSrc(e: Element): String? {
+    fun pickSrc(e: Element, apply: Boolean = true): String? {
         val srcset = e.getAttribute("srcset") ?: e.getAttribute("data-srcset")
         var src = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("data:image/gif;base64,R0lGOD") && !it.startsWith("data:image/svg+xml;base64,PHN2Zy") && it != "#" }
         if (src == null) src = e.getAttribute("data-src") ?: e.getAttribute("data-lazy-src") ?: e.getAttribute("data-original")
@@ -270,7 +296,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 ?: cands.firstOrNull { it.second == "2x" } ?: cands.firstOrNull()
             if (pick != null && (src == null || e.getAttribute("src").isNullOrBlank() || pick.second.endsWith("w"))) src = pick.first
         }
-        if (src != null && e.getAttribute("src") != src && e.isHtml("img")) e.attrs["src"] = src
+        if (apply && src != null && e.getAttribute("src") != src && e.isHtml("img")) e.attrs["src"] = src
         return src
     }
 
@@ -293,17 +319,21 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 }
             }
             val info = if (r.ok) platform.decodeImage(r.body, mime) else null
-            if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed ($mime, ${r.body.size} bytes)" else "HTTP ${r.status}"}")
+            if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed (${decodeDetail(r, mime)})" else "HTTP ${r.status}"}")
             images[u] = info ?: MISSING
+            if (info != null && inLoad && shownEarly) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
             info
         } catch (e: Exception) { platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null }
     }
+    /** What a failed decode had in hand, so a log line tells bad bytes from a decoder problem. */
+    private fun decodeDetail(r: Response, mime: String) = "$mime, ${r.body.size} bytes received, Content-Length ${r.header("content-length") ?: "-"}, " +
+        "Content-Encoding ${r.header("content-encoding") ?: "-"}, first bytes ${r.body.take(12).joinToString(" ") { "%02x".format(it) }}"
     private fun guessMime(u: String) = when (u.substringBefore('?').substringAfterLast('.').lowercase()) { "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"; "webp" -> "image/webp"; "svg" -> "image/svg+xml"; else -> "" }
 
     // ------------------------------------------------------------------ Resources / PaintHost
     override fun image(url: String): ImageInfo? {
         val v = images[url]
-        if (v == null) { try { pool.submit { if (loadImage(url) != null && !inLoad) { dirty = true; onInvalidate?.invoke() } } } catch (e: RejectedExecutionException) {}; images.putIfAbsent(url, MISSING_PENDING) }
+        if (v == null) { try { imageFetches.computeIfAbsent(url) { pool.submit { if (loadImage(url) != null && !inLoad) { dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}; images.putIfAbsent(url, MISSING_PENDING) }
         return v as? ImageInfo
     }
     private object MISSING_PENDING

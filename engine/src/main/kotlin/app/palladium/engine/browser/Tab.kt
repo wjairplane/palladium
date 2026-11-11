@@ -165,6 +165,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 val t0 = System.nanoTime()
                 fun since() = (System.nanoTime() - t0) / 1_000_000
                 val p = newPage().also { loaded = it; loadingPage = it }
+                p.timing.startNanos = t0
                 p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }

@@ -53,24 +53,23 @@ class AndroidMeasurer : TextMeasurer {
 
 class AndroidPlatform : Platform {
     override val measurer = AndroidMeasurer()
-    private companion object { const val MIN_HEADROOM = 96L * 1024 * 1024 }
+    /**
+     * No Java-heap headroom check: since API 26 (our minSdk) bitmap pixels live in native memory, not the Java heap. The old check
+     * (Java headroom < 96 MB + 2x pixels) failed on script-heavy pages such as bbc.com/news and called System.gc() for every image,
+     * so each image waited for a full collection and then was dropped. Size is bounded by downsampling instead.
+     * A failure logs why, so the diagnostics log says whether the bytes or the decoder were at fault.
+     */
     override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? {
-        return try {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            if (opts.outWidth <= 0) return null
-            // downsample huge images to bound memory (max 2048px on the long side)
-            var sample = 1
-            while (maxOf(opts.outWidth, opts.outHeight) / sample > 1280) sample *= 2
-            val cost = (opts.outWidth / sample).toLong() * (opts.outHeight / sample) * 4
-            // image-heavy pages must not exhaust the heap: skip the decode when it would leave too little headroom
-            val rt = Runtime.getRuntime()
-            if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) < cost * 2 + MIN_HEADROOM) { System.gc(); if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) < cost * 2 + MIN_HEADROOM) { Log.w("Palladium", "image skipped: low memory"); return null } }
-            val o2 = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
-            val bmp = try { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2) } catch (e: Throwable) { null }
-            if (bmp == null) return null
-            ImageInfo(opts.outWidth.toDouble(), opts.outHeight.toDouble(), bmp)
-        } catch (e: Throwable) { null }
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) } catch (e: Throwable) { log("image decode: bounds failed: $e"); return null }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) { log("image decode: format not recognised by BitmapFactory ($mime, ${bytes.size} bytes)"); return null }
+        // downsample huge images to bound memory (at most 1280 px on the long side)
+        var sample = 1
+        while (maxOf(opts.outWidth, opts.outHeight) / sample > 1280) sample *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
+        val bmp = try { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2) } catch (e: Throwable) { log("image decode: ${opts.outWidth}x${opts.outHeight} sample $sample failed: $e"); return null }
+        if (bmp == null) { log("image decode: ${opts.outWidth}x${opts.outHeight} sample $sample returned null ($mime)"); return null }
+        return ImageInfo(opts.outWidth.toDouble(), opts.outHeight.toDouble(), bmp)
     }
     private val lines = java.util.ArrayDeque<String>()
     private val time = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)

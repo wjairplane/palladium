@@ -215,7 +215,11 @@ class BoxBuilder(
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
         }
-        if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+        if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
+            // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives
+            val aw = c.getAttribute("width")?.trim()?.toDoubleOrNull(); val ah = c.getAttribute("height")?.trim()?.toDoubleOrNull()
+            if (aw != null && ah != null && aw > 0 && ah > 0 && c.getAttribute("src") != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+        }
         return rb
     }
 

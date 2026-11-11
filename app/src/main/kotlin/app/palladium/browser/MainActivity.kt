@@ -45,7 +45,8 @@ class MainActivity : Activity(), TabListener {
     private lateinit var store: Store
     private val platform by lazy { AndroidPlatform() }
     private val cookies = CookieJar()
-    private val http by lazy { HttpClient(cookies) }
+    /** The disk cache lives in the app's private cache dir (the system may clear it); private tabs use [privateHttp], which keeps nothing. */
+    private val http by lazy { HttpClient(cookies).also { it.cache.dir = java.io.File(cacheDir, "http") } }
     private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false } }
     private val main = Handler(Looper.getMainLooper())
 
