@@ -166,6 +166,13 @@ class ScriptIntegrationTest {
         assertFalse(title(p).startsWith("page scrolled"), "a box's scroll event doesn't bubble to the document")
     }
 
+    @Test fun observerReportsComeRightAfterTheCallbackThatCausedThemNotAfterLaterTimers() {
+        val js = "var a = document.getElementById('a'), o = document.getElementById('n'); o.textContent = '';" +
+            "new ResizeObserver(function(e){ o.textContent += ' ro:' + e[0].contentRect.width }).observe(a);" +
+            "setTimeout(function(){ a.style.width = '300px'; o.textContent += ' t1' }, 500); setTimeout(function(){ o.textContent += ' t2' }, 600)"
+        assertEquals(" ro:120 t1 ro:300 t2", text(page("<div id=a style='width:120px;height:10px'></div>", js, live = false), "n"))
+    }
+
     @Test fun deterministicObserversDoNotKeepVirtualTimeRunning() {
         val p = page("<div id=box style='height:10px'></div>",
             "var c=0, box = document.getElementById('box'); new ResizeObserver(function(){}).observe(box); function f(){ box.style.height = (10 + (++c % 50)) + 'px'; document.getElementById('n').textContent = c; setTimeout(f, 50) } f()", live = false)
