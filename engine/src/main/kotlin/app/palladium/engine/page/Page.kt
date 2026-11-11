@@ -152,29 +152,37 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear(); shownEarly = false
+        scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear(); shown.set(false)
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
             // assigned before running, so shutdown() can reach scripts that are still loading
             val sr = ScriptRunner(this); scripts = sr
-            // scripts and images download while styles load and the page is shown
-            if (hasScripts) { sr.prefetch(); collectStylesheets(); startImages(); title = titleText(); shownEarly = true; onBeforeScripts?.invoke() }
+            // scripts and images download while styles load. The page is shown once its render-blocking scripts (classic ones in
+            // <head>, such as the one that sets a `client-js` class its CSS depends on) have run, as browsers do, but at the latest
+            // RENDER_BLOCKING_WAIT_MS after its styles are in; the other scripts run on the shown page
+            if (hasScripts) {
+                sr.prefetch(); collectStylesheets(); startImages(); title = titleText()
+                sr.onRenderBlockingDone = { showNow() }
+                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} }, "palladium-show").also { it.isDaemon = true }.start()
+            }
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
+            if (hasScripts) showNow()
         } else platform.log("scripts: off")   // so a log without script lines still says why
         title = titleText()
         collectStylesheets()
         val t0 = System.nanoTime()
         // a page whose images are still on their way is shown now; they appear as they arrive and the load ends with a layout
-        if (startImages().any { !it.isDone } && !shownEarly) { shownEarly = true; onBeforeScripts?.invoke() }
+        if (startImages().any { !it.isDone }) showNow()
         inLoad = true
         try { prefetchImages() } finally { inLoad = false }
         timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
-    /** [onBeforeScripts] was called for this load. */
-    private var shownEarly = false
+    /** [onBeforeScripts] was called for this load (from the loading thread, the script thread or the render-blocking timer). */
+    private val shown = java.util.concurrent.atomic.AtomicBoolean()
+    private fun showNow() { if (shown.compareAndSet(false, true)) { title = titleText(); onBeforeScripts?.invoke() } }
     private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
 
     private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
@@ -321,7 +329,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             val info = if (r.ok) platform.decodeImage(r.body, mime) else null
             if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed (${decodeDetail(r, mime)})" else "HTTP ${r.status}"}")
             images[u] = info ?: MISSING
-            if (info != null && inLoad && shownEarly) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
+            if (info != null && inLoad && shown.get()) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
             info
         } catch (e: Exception) { platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null }
     }
@@ -419,5 +427,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         private val nextId = java.util.concurrent.atomic.AtomicInteger()
         /** Longest a page waits for its linked stylesheets (each request also has the HTTP client's own timeouts). */
         const val CSS_WAIT_MS = 20_000L
+        /** Longest the first showing of a page waits for its render-blocking scripts once its styles are in. */
+        const val RENDER_BLOCKING_WAIT_MS = 1000L
     }
 }
