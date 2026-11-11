@@ -44,9 +44,10 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
 
     override fun tree(): RenderTree? = synchronized(page) {
         val doc = page.doc
-        page.tree?.let { if (!page.dirty && page.layoutDocVersion == doc.version && it.doc === doc) return it }
         val env = page.env()
-        val key = "${env.vw}x${env.vh}/${env.darkMode}/${env.resolution}/${env.deviceW}x${env.deviceH}"
+        val key = key(env)
+        // the page's own tree when it is current: same DOM, same environment (a rotation may not have marked it dirty yet)
+        page.tree?.let { if (!page.dirty && page.layoutDocVersion == doc.version && it.doc === doc && key(it.engine.env) == key) return it }
         cache?.let { if (cacheVersion == doc.version && cacheKey == key && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
         val v = doc.version
@@ -103,5 +104,8 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     fun scrolled() { if (scrollPending.compareAndSet(false, true)) post { scrollPending.set(false); events?.scrolled() } }
     fun environmentChanged() { if (envPending.compareAndSet(false, true)) post { envPending.set(false); events?.environmentChanged() } }
 
-    private companion object { const val NOSCRIPT = "noscript { display: none !important }" }
+    private companion object {
+        const val NOSCRIPT = "noscript { display: none !important }"
+        fun key(e: Env) = "${e.vw}x${e.vh}/${e.darkMode}/${e.resolution}/${e.deviceW}x${e.deviceH}"
+    }
 }

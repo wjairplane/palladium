@@ -110,8 +110,11 @@ class ScriptRunner(private val page: Page) {
         val root = page.doc.documentElement
         val scripts = if (root == null) emptyList() else (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
         if (scripts.isEmpty()) { stopped = true; executor.shutdown(); return }
-        loadDeadline = System.nanoTime() + timeoutMs * 1_000_000
+        val end = System.nanoTime() + timeoutMs * 1_000_000
+        loadDeadline = end
         submit(timeoutMs + 1000, onTimeout = { abort() }) { try { runAll(scripts) } finally { loadDeadline = 0 } }
+        // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
+        if (!stopped) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000, onTimeout = { abort() }) {}
     }
 
     private fun <T> submit(timeoutMs: Long, onTimeout: () -> Unit = {}, task: () -> T): T? {
