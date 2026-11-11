@@ -29,13 +29,11 @@ object AwtFonts {
 object AwtMeasurer : TextMeasurer {
     private val img = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
     private val g = img.createGraphics().also { it.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON); it.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON) }
-    private val widthCache = ConcurrentHashMap<Pair<FontSpec, String>, Double>()
-    @Synchronized override fun width(text: String, font: FontSpec): Double {
-        if (text.length > 64) return g.getFontMetrics(AwtFonts.font(font)).getStringBounds(text, g).width
-        return widthCache.getOrPut(font to text) { g.getFontMetrics(AwtFonts.font(font)).getStringBounds(text, g).width }
-    }
-    @Synchronized override fun ascent(font: FontSpec) = g.getFontMetrics(AwtFonts.font(font)).ascent.toDouble().let { min(it, font.size * 0.95) }
-    @Synchronized override fun descent(font: FontSpec) = g.getFontMetrics(AwtFonts.font(font)).descent.toDouble().let { min(it, font.size * 0.3) }
+    private val cache = MeasureCache({ text, font -> synchronized(this) { g.getFontMetrics(AwtFonts.font(font)).getStringBounds(text, g).width } },
+        { font -> synchronized(this) { val m = g.getFontMetrics(AwtFonts.font(font)); doubleArrayOf(min(m.ascent.toDouble(), font.size * 0.95), min(m.descent.toDouble(), font.size * 0.3)) } })
+    override fun width(text: String, font: FontSpec): Double = cache.width(text, font)
+    override fun ascent(font: FontSpec) = cache.metrics(font)[0]
+    override fun descent(font: FontSpec) = cache.metrics(font)[1]
 }
 
 class AwtGfx(private var g: Graphics2D, private val w: Int, private val h: Int) : Gfx {
