@@ -2,6 +2,7 @@ package app.palladium.engine.page
 
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.Node
+import app.palladium.engine.js.Realm
 import app.palladium.engine.js.dom.ScriptLayout
 import app.palladium.engine.js.dom.ScriptLayoutEvents
 import app.palladium.engine.layout.*
@@ -20,15 +21,18 @@ import kotlin.math.max
  * own first layout still waits for its images as before.
  * Stylesheets: the page's linked sheets were fetched before the first script ran; later `<style>` edits are re-parsed, linked
  * sheets added by script are used once the page itself has fetched them.
+ * Budget: a private layout is not script time, but the script's budget and [Page.stopScripts] are checked before each one, so
+ * a loop that mutates and measures (layout thrashing) is stopped like any other runaway script.
+ * [postTask] runs a task on the script thread as an event; [repaint] asks for a redraw without relayout (a scrolled box).
  */
-class PageLayout(private val page: Page, private val runOnScriptThread: (() -> Unit) -> Unit) : ScriptLayout {
+class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> Unit, private val repaint: () -> Unit) : ScriptLayout {
     override var events: ScriptLayoutEvents? = null
     /** How many private layouts scripts have caused (a diagnostic: reads between mutations must not add to it). */
     @Volatile var layouts = 0; private set
     private var cache: RenderTree? = null
     private var cacheVersion = -1
     private var cacheKey = ""
-    private val parsedStyles = HashMap<String, Stylesheet>()
+    private var parsedStyles = HashMap<String, Stylesheet>()
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
     private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean()
 
@@ -44,6 +48,7 @@ class PageLayout(private val page: Page, private val runOnScriptThread: (() -> U
         val env = page.env()
         val key = "${env.vw}x${env.vh}/${env.darkMode}/${env.resolution}/${env.deviceW}x${env.deviceH}"
         cache?.let { if (cacheVersion == doc.version && cacheKey == key && it.doc === doc) return it }
+        Realm.currentOrNull()?.checkInterrupt()
         val v = doc.version
         val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sheets(), useEmbedded = false) }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
@@ -54,10 +59,12 @@ class PageLayout(private val page: Page, private val runOnScriptThread: (() -> U
     /** The document's stylesheets right now: `<style>` text (re-parsed only when it changed) and linked sheets the page has fetched. */
     private fun sheets(): List<Pair<Stylesheet, String>> {
         val out = ArrayList<Pair<Stylesheet, String>>()
-        if (page.javascriptEnabled) out.add(parsedStyles.getOrPut("\u0000noscript") { CssParser.parse("noscript { display: none !important }") } to "")
+        val old = parsedStyles; val parsed = HashMap<String, Stylesheet>(); parsedStyles = parsed   // keeps only texts still in the page
+        fun parse(text: String) = parsed.getOrPut(text) { old[text] ?: CssParser.parse(text) }
+        if (page.javascriptEnabled) out.add(parse(NOSCRIPT) to "")
         val root = page.doc.documentElement ?: return out
         for (e in sequenceOf(root) + root.descendants()) {
-            if (e.isHtml("style")) out.add(parsedStyles.getOrPut(e.textContent) { CssParser.parse(e.textContent) } to (e.getAttribute("media") ?: ""))
+            if (e.isHtml("style")) out.add(parse(e.textContent) to (e.getAttribute("media") ?: ""))
             else if (e.isHtml("link")) {
                 val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
                 if ("stylesheet" !in rel || "alternate" in rel || e.hasAttribute("disabled")) continue
@@ -81,7 +88,7 @@ class PageLayout(private val page: Page, private val runOnScriptThread: (() -> U
         page.onScrollRequest?.invoke(cx, cy)
     }
 
-    override fun invalidate() { page.onInvalidate?.invoke() }
+    override fun invalidate() = repaint()
 
     override fun hitTest(x: Double, y: Double): Node? {
         val t = tree() ?: return null
@@ -89,10 +96,12 @@ class PageLayout(private val page: Page, private val runOnScriptThread: (() -> U
         return page.hitTestTree(t, x, y, PaintOptions(page.scrollX, page.scrollY, env.vw, env.vh))
     }
 
-    override fun post(task: () -> Unit) = runOnScriptThread(task)
+    override fun post(task: () -> Unit) = postTask(task)
 
     // Called from the host's threads. Several changes before the script thread gets to run collapse into one event
     // (about one per frame while scrolling, as in browsers).
-    fun scrolled() { if (scrollPending.compareAndSet(false, true)) runOnScriptThread { scrollPending.set(false); events?.scrolled() } }
-    fun environmentChanged() { if (envPending.compareAndSet(false, true)) runOnScriptThread { envPending.set(false); events?.environmentChanged() } }
+    fun scrolled() { if (scrollPending.compareAndSet(false, true)) post { scrollPending.set(false); events?.scrolled() } }
+    fun environmentChanged() { if (envPending.compareAndSet(false, true)) post { envPending.set(false); events?.environmentChanged() } }
+
+    private companion object { const val NOSCRIPT = "noscript { display: none !important }" }
 }

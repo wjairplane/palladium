@@ -15,6 +15,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Runs a page's classic `<script>`s (inline and external) in document order against its DOM, then runs timers
@@ -50,7 +51,11 @@ class ScriptRunner(private val page: Page) {
     private val epoch = System.nanoTime()
     private val wallStart = System.currentTimeMillis()
     private var seenVersion = 0
-    private var dirtyPending = false
+    private var dirtyPending = false   // the page needs a redraw (throttled to one per frame)
+    private var relayoutPending = false   // ... and a new layout, because the DOM changed
+    private var horizon = 0L       // deterministic mode: how far virtual time may run; only load and clicks move it
+    /** Event tasks that arrived while the page was hidden; run when it shows again (each kind is coalesced at its source). */
+    private val held = ArrayList<() -> Unit>()
     private var lastInvalidate = Long.MIN_VALUE / 2
     private var pump: ScheduledFuture<*>? = null
     private var loadDeadline = 0L  // nanoTime by which the page's initial scripts must all be done; 0 = none
@@ -64,14 +69,32 @@ class ScriptRunner(private val page: Page) {
     /** True while the page still has timers or animation frames waiting. */
     val busy: Boolean get() = !stopped && hasPending
     /** Layout geometry, page environment and scroll/resize delivery for this page's scripts (see PageLayout). */
-    val layoutBridge = PageLayout(page) { runEvent(it) }
+    val layoutBridge = PageLayout(page, postTask = { runEvent(it) }, repaint = { dirtyPending = true })
 
-    /** Run [task] on the script thread like an event callback (callback budget, page monitor, microtasks), then whatever timers that allows; does not wait for it. */
+    /**
+     * Run [task] (scroll, resize, media query change, observer check) on the script thread like an event callback: page monitor,
+     * callback budget, microtasks, then [afterTask]. Does not wait. While the page is hidden the task waits for [setVisible].
+     */
     fun runEvent(task: () -> Unit) {
-        try { executor.execute {
-            guarded(CALLBACK_BUDGET_MS, "event") { task(); realm!!.runMicrotasks() }
-            if (!stopped) { if (!live) drainVirtual(page.virtualTimerMs, virtualCallbacks(page.virtualTimerMs), 20) else { noteChanges(); rearm() } }
-        } } catch (e: RejectedExecutionException) {}
+        if (stopped) return
+        try { executor.execute { if (visible) runTask(task) else held.add(task) } } catch (e: RejectedExecutionException) {}
+    }
+    private fun runTask(task: () -> Unit) {
+        val r = realm ?: return
+        guarded(CALLBACK_BUDGET_MS, "event") { task(); r.runMicrotasks() }
+        afterTask()
+    }
+
+    /**
+     * After a task that came from outside (an event, a click): a live page reschedules its timers and asks for a redraw if the DOM
+     * changed; a deterministic one runs the timers due before its horizon at once (see [horizon]) and marks the page dirty.
+     */
+    private fun afterTask() {
+        if (stopped) return
+        if (page.liveScripts) { noteChanges(); rearm(); return }
+        drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20)
+        noteChanges()
+        if (dirtyPending) { dirtyPending = false; page.scriptsChanged(relayoutPending); relayoutPending = false }
     }
 
     private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }.also {
@@ -84,9 +107,9 @@ class ScriptRunner(private val page: Page) {
 
     /** Run the page's scripts, fire DOMContentLoaded/load, then run the first timers. All of it stops after [timeoutMs]. */
     fun run(timeoutMs: Long = 15000) {
-        val root = page.doc.documentElement ?: return
-        val scripts = (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
-        if (scripts.isEmpty()) { executor.shutdown(); return }
+        val root = page.doc.documentElement
+        val scripts = if (root == null) emptyList() else (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
+        if (scripts.isEmpty()) { stopped = true; executor.shutdown(); return }
         loadDeadline = System.nanoTime() + timeoutMs * 1_000_000
         submit(timeoutMs + 1000, onTimeout = { abort() }) { try { runAll(scripts) } finally { loadDeadline = 0 } }
     }
@@ -96,6 +119,7 @@ class ScriptRunner(private val page: Page) {
             catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
         catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); onTimeout(); null }
+        catch (e: InterruptedException) { onTimeout(); Thread.currentThread().interrupt(); null }   // the load was cancelled (navigation)
         catch (e: Exception) { null }
     }
 
@@ -116,33 +140,49 @@ class ScriptRunner(private val page: Page) {
             if (stopped) return@execute
             live = true
             if (vnow > realMs()) skippedMs += vnow - realMs()   // never let the clock run behind timers already due
-            seenVersion = page.doc.version
             rearm()
         } } catch (e: RejectedExecutionException) {}
     }
 
-    /** Timers and animation frames wait while the page isn't visible (background tab, app in the background). */
+    /** Timers, animation frames and page events wait while the page isn't visible (background tab, app in the background). */
     fun setVisible(v: Boolean) {
         visible = v
-        try { executor.execute { rearm() } } catch (e: RejectedExecutionException) {}
+        try { executor.execute {
+            if (visible && held.isNotEmpty()) { val tasks = ArrayList(held); held.clear(); for (t in tasks) runTask(t) }
+            rearm()
+        } } catch (e: RejectedExecutionException) {}
     }
 
-    /** Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault. */
-    fun dispatchClick(node: Node?, timeoutMs: Long = 5000): Boolean {
+    /**
+     * Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault.
+     * In a live page the caller is the UI thread, so the wait is bounded: if the script thread doesn't pick the click up within
+     * [CLICK_QUEUE_MS] (a long timer callback is running) the click goes ahead without scripts; once picked up, the handler
+     * gets [CLICK_BUDGET_MS] and is then stopped. A deterministic page waits longer, including for the timers the click starts.
+     */
+    fun dispatchClick(node: Node?): Boolean {
         val r = realm ?: return false
         val h = host ?: return false
         var n = node; while (n != null && n !is Element) n = n.parent
         val target = (n ?: return false)
-        return submit(timeoutMs) {
+        val claimed = AtomicBoolean()
+        val budget = if (page.liveScripts) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
+        val f = try { executor.submit<Boolean> {
+            if (!claimed.compareAndSet(false, true)) return@submit false
             var prevented = false
-            guarded(CALLBACK_BUDGET_MS, "click handler") {
+            guarded(budget, "click handler") {
                 val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
                 prevented = !h.hub.dispatch(h.wrap(target) as JSObject, ev)
                 r.runMicrotasks()
             }
-            if (!live) drainVirtual(page.virtualTimerMs, virtualCallbacks(page.virtualTimerMs), 20) else { noteChanges(); rearm() }
+            if (!page.liveScripts) horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
+            afterTask()
             prevented
-        } ?: false
+        } } catch (e: RejectedExecutionException) { return false }
+        try { return f.get(if (page.liveScripts) CLICK_QUEUE_MS else 5000, TimeUnit.MILLISECONDS) } catch (e: TimeoutException) {} catch (e: Exception) { return false }
+        if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); return false }
+        return try { f.get(if (page.liveScripts) budget + 500 else 10_000, TimeUnit.MILLISECONDS) }
+        catch (e: TimeoutException) { page.platform.log("js: click handler still running, default action skipped"); true }
+        catch (e: Exception) { false }
     }
 
     /** Run [body] on the script thread inside the page's monitor with a time budget; however it ends, the thread stays usable. */
@@ -158,6 +198,7 @@ class ScriptRunner(private val page: Page) {
             catch (e: ScriptTerminated) { if (!stopped) page.platform.log("js: $what: ${e.message}") }
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
+            catch (e: RuntimeException) { page.platform.log("js: $what: $e") }   // an engine bug must not kill the timer loop
             finally { r.clearBudget(); Realm.leave(prev) }
         }
     }
@@ -166,8 +207,9 @@ class ScriptRunner(private val page: Page) {
     private fun outOfMemory(what: String) {
         stopped = true; live = false
         realm?.interrupted = true
-        timers.clear(); frames.clear(); pending.clear(); hasPending = false
+        timers.clear(); frames.clear(); pending.clear(); held.clear(); hasPending = false
         realm = null; host = null
+        pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
         page.platform.log("js: $what: out of memory, page scripts stopped")
     }
 
@@ -182,10 +224,11 @@ class ScriptRunner(private val page: Page) {
         val r = Realm()
         r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
+        r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
         JsShell.installConsole(r) { page.platform.log("console: $it") }
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
-        WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
+        WebApis.install(r, page.doc, h)
         NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
         for (s in scripts) {
@@ -199,8 +242,9 @@ class ScriptRunner(private val page: Page) {
         }
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         fire(r, h, "load", target = r.global, state = "complete")
-        if (page.liveScripts) drainVirtual(INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
-        else drainVirtual(page.virtualTimerMs, virtualCallbacks(page.virtualTimerMs), 20)
+        if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
+        else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }
+        seenVersion = page.doc.version   // from here on, DOM changes ask for a redraw
     }
 
     private fun fire(r: Realm, h: DomBindings.Host, type: String, target: JSObject, state: String) {
@@ -239,8 +283,6 @@ class ScriptRunner(private val page: Page) {
         }
         method(global, "cancelAnimationFrame", 1) { _, a, _ -> clear(a); Undefined }
         for (n in listOf("clearTimeout", "clearInterval")) method(global, n, 1) { _, a, _ -> clear(a); Undefined }
-        // performance.now() shares the timers' clock, so a page measuring elapsed time sees what its timers did.
-        (global.get("performance", global) as? JSObject)?.let { perf -> method(perf, "now", 0) { _, _, _ -> realNanos() / 1e6 } }
 
         val loc = JSObject(objectProto)
         val u = try { java.net.URI(page.doc.url) } catch (e: Exception) { null }
@@ -290,7 +332,7 @@ class ScriptRunner(private val page: Page) {
     /** One animation frame: every callback registered so far, with one timestamp; callbacks registered meanwhile wait for the next. */
     private fun runFrame() {
         val batch = ArrayList(frames); frames.clear(); frameAt = -1
-        val stamp = realNanos() / 1e6
+        val stamp = realNanos() / 1e6   // = performance.now()
         for (f in batch) {
             if (!pending.remove(f.id) || stopped) continue
             guarded(CALLBACK_BUDGET_MS, "animation frame") {
@@ -301,9 +343,9 @@ class ScriptRunner(private val page: Page) {
         hasPending = pending.isNotEmpty()
     }
 
-    /** Deterministic mode: run what's due within [horizonMs] of virtual time in order, jumping the clock to each due time. */
-    private fun drainVirtual(horizonMs: Long, maxCallbacks: Int, maxRuns: Int) {
-        val deadline = vnow + horizonMs
+    /** Deterministic mode: run what's due up to virtual time [until] in order, jumping the clock to each due time. */
+    private fun drainVirtual(until: Long, maxCallbacks: Int, maxRuns: Int) {
+        val deadline = until
         var ran = 0
         while (!stopped) {
             dropCancelled()
@@ -352,15 +394,15 @@ class ScriptRunner(private val page: Page) {
         rearm()
     }
 
-    private fun noteChanges() { val v = page.doc.version; if (v != seenVersion) { seenVersion = v; dirtyPending = true } }
+    private fun noteChanges() { val v = page.doc.version; if (v != seenVersion) { seenVersion = v; dirtyPending = true; relayoutPending = true } }
 
-    /** Redraws are requested at most once per frame, and only if a script changed the DOM since the last one. */
+    /** Redraws are requested at most once per frame, and only if a script changed the DOM (or scrolled a box) since the last one. */
     private fun maybeInvalidate() {
         if (!dirtyPending) return
         val now = realMs()
         if (now - lastInvalidate < MIN_REDRAW_MS) return
         dirtyPending = false; lastInvalidate = now
-        page.scriptsChanged()
+        page.scriptsChanged(relayoutPending); relayoutPending = false
     }
 
     companion object {
@@ -369,5 +411,9 @@ class ScriptRunner(private val page: Page) {
         const val FRAME_MS = 16L
         const val MIN_REDRAW_MS = 16L
         const val SLICE_NANOS = 12_000_000L
+        /** A click waits at most this long for the script thread to become free, then goes ahead without page scripts. */
+        const val CLICK_QUEUE_MS = 300L
+        /** Longest a click handler may run: the UI thread waits for it (Android reports an unresponsive app after 5 s). */
+        const val CLICK_BUDGET_MS = 1000L
     }
 }
