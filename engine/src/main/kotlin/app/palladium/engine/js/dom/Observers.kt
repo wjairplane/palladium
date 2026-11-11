@@ -64,7 +64,7 @@ class Observers(private val r: Realm, private val host: DomBindings.Host, privat
     }
 
     private fun deliver(cb: Any?, self: JSObject, entries: List<Any?>) {
-        try { r.call(cb, self, arrayOf(r.newArray(entries), self)) } catch (e: JSException) { r.reportError(e.value) }
+        r.isolate { r.call(cb, self, arrayOf(r.newArray(entries), self)) }
     }
 
     // ---------------------------------------------------------------- IntersectionObserver

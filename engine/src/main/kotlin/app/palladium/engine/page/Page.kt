@@ -68,6 +68,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** How far (in virtual ms) a page without [liveScripts] runs its timers after loading. */
     var virtualTimerMs = 3000L
     @Volatile private var scripts: ScriptRunner? = null
+    /** Tests: called on the script thread with the page's realm once its APIs are installed, before the first script runs. */
+    internal var onRealmCreated: ((app.palladium.engine.js.Realm) -> Unit)? = null
     fun startTimers() { if (liveScripts) scripts?.startLive() }
     /** Timers and animation frames wait while the page isn't visible. */
     fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }

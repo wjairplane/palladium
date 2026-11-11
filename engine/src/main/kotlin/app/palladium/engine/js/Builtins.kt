@@ -225,7 +225,7 @@ object Builtins {
         val src = "($head anonymous($params\n) {\n$body\n})"
         val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.message ?: "Syntax error") }
         val an = Analyzer(prog); an.run()
-        val code = Compiler(an, "Function").compileProgram(prog)
+        val code = try { Compiler(an, "Function").compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
         val fn = r.vm.runProgram(code, r.global)
         if (fn is Closure) {
             fn.code.let { }
@@ -259,7 +259,7 @@ object Builtins {
                 if (msg !== Undefined) e.defineData("message", JS.toString(msg), PWC)
                 val opts = a.arg(1)
                 if (opts is JSObject && opts.hasProperty("cause")) e.defineData("cause", opts.get("cause", opts), PWC)
-                e.defineData("stack", "$name${if (msg !== Undefined) ": " + JS.toString(msg) else ""}\n    at <anonymous>", PWC)
+                setStack(e, "$name${if (msg !== Undefined) ": " + JS.toString(msg) else ""}")
                 e
             }
             proto.defineData("name", name, PWC)
@@ -274,7 +274,7 @@ object Builtins {
             val m = t.get("message", t).let { if (it === Undefined) "" else JS.toString(it) }
             if (n.isEmpty()) m else if (m.isEmpty()) n else "$n: $m"
         }
-        method(E, "captureStackTrace", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) o.defineData("stack", "Error\n    at <anonymous>", PWC); Undefined }
+        method(E, "captureStackTrace", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) setStack(o, JSException.describe(o)); Undefined }
         E.defineData("stackTraceLimit", 10.0, PWEC)
         mk("TypeError", typeErrorProto, E); mk("RangeError", rangeErrorProto, E); mk("ReferenceError", referenceErrorProto, E)
         mk("SyntaxError", syntaxErrorProto, E); mk("EvalError", evalErrorProto, E); mk("URIError", uriErrorProto, E)
@@ -299,7 +299,7 @@ object Builtins {
             else {
                 val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
                 val an = Analyzer(prog); an.run()
-                vm.runProgram(Compiler(an, "eval").compileProgram(prog), global)
+                vm.runProgram(try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }, global)
             }
         }
         method(g, "parseInt", 2) { _, a, _ -> parseInt(JS.toString(a.arg(0)), a.arg(1)) }

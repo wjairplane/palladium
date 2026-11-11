@@ -15,6 +15,8 @@ class EventObj(proto: JSObject?, val time: Double) : JSObject(proto) {
     var stopped = false
     var stoppedNow = false
     var dispatching = false
+    /** Arguments for the target's `on<type>` property instead of the event (window.onerror gets message, source, line, column, error). */
+    var handlerArgs: Array<Any?>? = null
     override val className get() = "Event"
 }
 
@@ -37,13 +39,15 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         return out
     }
 
-    private fun call(o: JSObject, cb: Any?, ev: EventObj) {
-        try {
+    /** One listener: its error (or an engine fault) is reported and the other listeners still run. */
+    private fun call(o: JSObject, cb: Any?, ev: EventObj, args: Array<Any?> = arrayOf(ev)) {
+        r.isolate {
             when {
-                JS.isCallable(cb) -> r.call(cb, o, arrayOf(ev))
-                cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, arrayOf(ev)) }
+                // onerror returning true marks the error handled, as in browsers
+                JS.isCallable(cb) -> { val v = r.call(cb, o, args); if (args === ev.handlerArgs && v == true && ev.cancelable) ev.defaultPrevented = true }
+                cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, args) }
             }
-        } catch (e: JSException) { r.reportError(e.value) }
+        }
     }
 
     private fun invoke(o: JSObject, ev: EventObj, capture: Boolean?) {
@@ -55,7 +59,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             call(o, l.cb, ev)
             if (ev.stoppedNow) return
         }
-        if (capture != true) { val h = o.get("on" + ev.type, o); if (JS.isCallable(h)) call(o, h, ev) }
+        if (capture != true) { val h = o.get("on" + ev.type, o); if (JS.isCallable(h)) call(o, h, ev, ev.handlerArgs ?: arrayOf(ev)) }
     }
 
     /** Dispatch [ev] at [target]; returns false if a listener called preventDefault on a cancelable event. */
@@ -132,7 +136,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             for ((k, v) in listOf("NONE" to 0.0, "CAPTURING_PHASE" to 1.0, "AT_TARGET" to 2.0, "BUBBLING_PHASE" to 3.0)) if (name == "Event") c.defineData(k, v, 0)
         }
         define("Event", base)
-        for (n in listOf("CustomEvent", "UIEvent")) define(n, base)
+        for (n in listOf("CustomEvent", "UIEvent", "ErrorEvent", "PromiseRejectionEvent", "PopStateEvent", "HashChangeEvent")) define(n, base)
         for (n in listOf("MouseEvent", "KeyboardEvent", "FocusEvent", "InputEvent")) define(n, protos.getValue("UIEvent"))
         define("PointerEvent", protos.getValue("MouseEvent"))
         getter(protos.getValue("CustomEvent"), "detail") { t, _, _ -> (t as JSObject).getOwnProperty("detail")?.value ?: JSNull }

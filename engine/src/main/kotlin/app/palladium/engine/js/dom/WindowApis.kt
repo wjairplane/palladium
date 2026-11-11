@@ -81,7 +81,7 @@ object WindowApis {
         observers.install()
         var lastW = env().vw; var lastH = env().vh
         fun fire(type: String, target: JSObject, bubbles: Boolean, init: (EventObj) -> Unit = {}) {
-            try { host.hub.dispatch(target, host.hub.create(type, bubbles, false).also(init)) } catch (e: JSException) { reportError(e.value) }
+            isolate { host.hub.dispatch(target, host.hub.create(type, bubbles, false).also(init)) }
             runMicrotasks()
         }
         layout.events = object : ScriptLayoutEvents {

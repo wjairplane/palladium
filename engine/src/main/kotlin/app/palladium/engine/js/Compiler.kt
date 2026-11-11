@@ -16,7 +16,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private inner class Ctx(val fn: FuncNode?, val parent: Ctx?, var scope: ScopeInfo) {
         var code = IntArray(256); var n = 0
         val consts = ArrayList<Any?>(); val constIdx = HashMap<Any, Int>()
-        val lines = ArrayList<Int>(); var lastLine = -1
+        val lines = ArrayList<Int>(); var lastLine = -1; var lastCol = -1
+        val callSites = ArrayList<Int>()
         var nRegs = (fn?.registerCount ?: an.topRegisters)
         var handlerDepth = 0
         var scopeDepth = 0
@@ -37,14 +38,24 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         fun jump(op: Int): Int { emit(op, -1); return n - 1 }
         fun patch(at: Int) { code[at] = n }
         fun patchTo(at: Int, target: Int) { code[at] = target }
-        fun line(node: Node) { if (node.line != lastLine && node.line > 0) { lines.add(n); lines.add(node.line); lastLine = node.line } }
+        /** Note [node]'s source position for the code emitted from here on (statements, and just before ops that can fail on a value). */
+        fun line(node: Node) {
+            if (node.line <= 0 || (node.line == lastLine && node.col == lastCol)) return
+            if (lines.size >= 3 && lines[lines.size - 3] == n) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
+            else { lines.add(n); lines.add(node.line); lines.add(node.col) }
+            lastLine = node.line; lastCol = node.col
+        }
+        /** The call op just emitted calls [callee]: remembered so "x is not a function" can name it. */
+        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(n); callSites.add(callee.start); callSites.add(callee.end) } }
     }
 
     private lateinit var c: Ctx
+    private var scriptSrc: String? = null
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
         val root = p.scope!!
+        scriptSrc = p.source
         c = Ctx(null, null, root)
         if (root.kind == "eval" && !root.strict) {
             // sloppy eval: var/function declarations go to the caller's variable environment
@@ -71,6 +82,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
         val fc = FunctionCode(name, length, c.code.copyOf(c.n), c.consts.toTypedArray(), c.nRegs, strict, arrow, async, gen, kind, c.lines.toIntArray(), src)
         fc.fileName = fileName
+        fc.script = scriptSrc
+        if (c.callSites.isNotEmpty()) fc.callSites = c.callSites.toIntArray()
         return fc
     }
 
@@ -695,8 +708,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is Call -> call(e, null)
             is New -> {
                 expr(e.callee)
-                if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.NEW_ARRAY) }
-                else { for (a in e.args) expr(a); c.emit(Op.NEW, e.args.size) }
+                c.line(e)
+                if (e.args.any { it is Spread }) { argsArray(e.args); c.line(e); c.emit(Op.NEW_ARRAY) }
+                else { for (a in e.args) expr(a); c.line(e); c.emit(Op.NEW, e.args.size) }
+                c.site(e.callee)
             }
             is Spread -> throw IllegalStateException("unexpected spread")
             is Yield -> {
@@ -910,8 +925,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun memberTail(m: Member) {
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.GET_PRIVATE) }
-            m.computed -> { expr(m.prop); c.emit(Op.GET_ELEM) }
-            else -> c.emit(Op.GET_PROP, c.const((m.prop as Ident).name))
+            m.computed -> { expr(m.prop); c.line(m); c.emit(Op.GET_ELEM) }
+            else -> { c.line(m.prop); c.emit(Op.GET_PROP, c.const((m.prop as Ident).name)) }
         }
     }
 
@@ -978,8 +993,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             // stack: fn this ; jump if fn nullish
             exits.add(c.jump(Op.JUMP_NULLISH_CALLEE))
         }
-        if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.CALL_ARRAY) }
-        else { for (a in e.args) expr(a); c.emit(Op.CALL, e.args.size) }
+        val at = (e.callee as? Member)?.takeIf { !it.computed }?.prop ?: e.callee
+        if (e.args.any { it is Spread }) { argsArray(e.args); c.line(at); c.emit(Op.CALL_ARRAY) }
+        else { for (a in e.args) expr(a); c.line(at); c.emit(Op.CALL, e.args.size) }
+        c.site(e.callee)
     }
 
     // ================================================================== classes

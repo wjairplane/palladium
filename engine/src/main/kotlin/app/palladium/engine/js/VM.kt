@@ -36,6 +36,8 @@ class Frame(@JvmField val fn: Closure?, @JvmField val code: FunctionCode) {
     @JvmField var handlers: ArrayList<Handler>? = null
     @JvmField var pending: ArrayList<Completion>? = null
     @JvmField var caller: Frame? = null
+    /** The frame that was running when this one was entered from native code (not inlined): only for stack traces. */
+    @JvmField var outer: Frame? = null
     @JvmField var isConstruct = false
     @JvmField var homeOverride: JSObject? = null
     @JvmField var delegate: IterRecord? = null
@@ -46,6 +48,15 @@ class Frame(@JvmField val fn: Closure?, @JvmField val code: FunctionCode) {
 }
 
 class Suspended(val value: Any?, val isAwait: Boolean)
+
+/** One line of a JS stack trace. */
+class StackLine(val fn: String, val file: String, val line: Int, val col: Int) {
+    val where get() = "$file:$line:$col"
+    override fun toString() = if (fn.isEmpty()) where else "$fn ($where)"
+}
+
+/** A Kotlin exception (an engine bug) that escaped from running script, with the JS stack where it happened. Never catchable by script. */
+class EngineFault(cause: Throwable, val jsStack: List<StackLine>) : RuntimeException(cause.toString(), cause)
 
 class IterRecord(@JvmField val iterator: Any?, @JvmField val next: Any?) {
     @JvmField var done = false
@@ -127,6 +138,7 @@ class VM(val realm: Realm) {
         if (depth > 400) { depth--; if (outermost) Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
         var f = base
         val savedFrame = currentFrame; val savedInline = inlineDepth
+        if (savedFrame !== base) base.outer = savedFrame
         try {
             while (true) {
                 try {
@@ -137,6 +149,9 @@ class VM(val realm: Realm) {
                 } catch (e: StackOverflowError) {
                     val err = realm.makeError(realm.rangeErrorProto, "Maximum call stack size exceeded")
                     f = unwind(currentFrame ?: f, base, err) ?: throw JSException(err)
+                } catch (e: RuntimeException) {
+                    if (e is EngineFault) throw e
+                    throw EngineFault(e, jsStack())   // an engine bug: say where in the page's script it happened, and let it end the task
                 }
             }
         } finally { depth--; currentFrame = savedFrame; inlineDepth = savedInline; if (outermost) Realm.leave(prevRealm) }
@@ -231,7 +246,7 @@ class VM(val realm: Realm) {
                         val nf = newFrame(fn, thisV, args, Undefined)
                         nf.caller = f; inlineDepth++; tick()
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
-                    } else f.push(callValue(fn, thisV, args))
+                    } else f.push(if (fn is JSObject && fn.isCallable) callValue(fn, thisV, args) else throw notCallable(f, fn, "a function"))
                 }
                 Op.NEW, Op.NEW_ARRAY -> {
                     val args: Array<Any?>
@@ -239,7 +254,7 @@ class VM(val realm: Realm) {
                     else args = arrayFromList(f.stack[--f.sp])
                     val ctor = f.stack[--f.sp]
                     f.pc = pc
-                    if (!JS.isConstructor(ctor)) throw realm.typeError("${describeCallee(ctor)} is not a constructor")
+                    if (!JS.isConstructor(ctor)) throw notCallable(f, ctor, "a constructor")
                     if (ctor is Closure && inlineDepth < 2000) {
                         val nf = newConstructFrame(ctor, args, ctor)
                         nf.caller = f; inlineDepth++; tick()
@@ -483,7 +498,7 @@ class VM(val realm: Realm) {
                 Op.OBJECT_SPREAD -> { val src = f.stack[--f.sp]; f.pc = pc; copyDataProps(f.stack[f.sp - 1] as JSObject, src, emptySet()) }
                 Op.SET_PROTO_LIT -> { val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1] as JSObject; if (v is JSObject) o.setProto(v) else if (v === JSNull) o.setProto(null) }
                 Op.SET_FUNC_NAME -> { val n = consts[code[pc++]] as String; val fn = f.stack[f.sp - 1]; if (fn is JSFunctionBase) setFnName(fn, n) }
-                Op.CLASS_INIT -> { val name = consts[code[pc++]] as String; val ctor = f.stack[--f.sp] as Closure; val her = f.stack[--f.sp]; f.pc = pc; val proto = classInit(ctor, her, name); f.push(ctor); f.push(proto) }
+                Op.CLASS_INIT -> { val name = consts[code[pc++]] as String; val ctor = f.stack[--f.sp] as? Closure ?: throw IllegalStateException("CLASS_INIT: no constructor"); val her = f.stack[--f.sp]; f.pc = pc; val proto = classInit(ctor, her, name); f.push(ctor); f.push(proto) }
                 Op.DEFINE_CLASS_METHOD, Op.DEFINE_CLASS_GETTER, Op.DEFINE_CLASS_SETTER -> {
                     val fn = f.stack[--f.sp]; val k = JS.toPropertyKey(f.stack[--f.sp]); val o = f.stack[f.sp - 1] as JSObject
                     f.pc = pc
@@ -495,7 +510,7 @@ class VM(val realm: Realm) {
                     }
                 }
                 Op.ADD_FIELD -> {
-                    val init = f.stack[--f.sp]; val key = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1] as Closure
+                    val init = f.stack[--f.sp]; val key = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1] as? Closure ?: throw IllegalStateException("ADD_FIELD: no class constructor on the stack")
                     if (init is Closure) { init.homeObject = ctor.getOwnData("prototype") as? JSObject }
                     val k: Any = if (key is PrivateKey) key else JS.toPropertyKey(key)
                     (ctor.fields ?: ArrayList<FieldDef>().also { ctor.fields = it }).add(FieldDef(k, init, key is PrivateKey))
@@ -503,7 +518,8 @@ class VM(val realm: Realm) {
                 Op.ADD_PRIVATE_METHOD -> {
                     val kind = code[pc++]
                     val fn = f.stack[--f.sp]; val key = f.stack[--f.sp] as PrivateKey
-                    val ctor = f.stack[f.sp - 2] as Closure
+                    // stack: ctor, proto, proto (the compiler DUPs the method's home object), key and fn already popped
+                    val ctor = f.stack[f.sp - 3] as? Closure ?: throw IllegalStateException("ADD_PRIVATE_METHOD: no class constructor on the stack")
                     if (fn is Closure) { fn.homeObject = f.stack[f.sp - 1] as JSObject; setFnName(fn, "#" + key.name, if (kind == 1) "get" else if (kind == 2) "set" else null) }
                     (ctor.privateMethods ?: ArrayList<PrivMethod>().also { ctor.privateMethods = it }).add(PrivMethod(key, fn, kind))
                 }
@@ -578,6 +594,25 @@ class VM(val realm: Realm) {
             else -> throw IllegalStateException("Unknown opcode $op at ${pc - 1} in ${f.code.name}")
         }
         return pc
+    }
+
+    /** "el.replaceChildren is not a function": names the callee from the source when the call op at [f]'s pc has one. */
+    private fun notCallable(f: Frame, v: Any?, what: String): JSException {
+        val name = f.code.calleeText(f.pc)
+        return realm.typeError(if (name != null) "$name is not $what" else "${describeCallee(v)} is not $what")
+    }
+
+    /** The JS stack now, innermost first (at most [max] lines). Walks frames: for error reports only, never in the hot loop. */
+    fun jsStack(max: Int = 10): List<StackLine> {
+        val out = ArrayList<StackLine>()
+        var f = currentFrame; var steps = 0
+        while (f != null && out.size < max && steps++ < 1000) {
+            val c = f.code; val pc = maxOf(f.pc - 1, 0)
+            val name = f.fn?.let { fn -> (fn.getOwnData("name") as? String)?.ifEmpty { null } ?: c.name.ifEmpty { "<anonymous>" } } ?: ""
+            out.add(StackLine(name, c.fileName, c.lineAt(pc), c.colAt(pc)))
+            f = f.caller ?: f.outer
+        }
+        return out
     }
 
     fun describeCallee(v: Any?): String = when (v) { is String -> "\"$v\""; is JSObject -> if (v.isCallable) "function" else "object"; else -> JS.toStringSafe(v) }
@@ -805,7 +840,7 @@ class VM(val realm: Realm) {
         val evalStrict = strict || prog.strict
         val an = Analyzer(prog, info, evalStrict)
         an.run()
-        val code = Compiler(an, "eval").compileProgram(prog)
+        val code = try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw realm.syntaxError(e.message ?: "Syntax error") }
         val nf = Frame(f.fn, code)
         nf.thisVal = f.thisVal; nf.newTarget = f.newTarget
         nf.homeOverride = f.homeOverride ?: f.fn?.homeObject

@@ -197,13 +197,20 @@ class ScriptRunner(private val page: Page) {
         catch (e: Exception) { false }
     }
 
-    /** Run [body] on the script thread inside the page's monitor with a time budget; however it ends, the thread stays usable. */
+    /** What the script thread is running now (a script's URL, "timer", "click handler"...): named in error lines. */
+    private var task = ""
+
+    /**
+     * Run [body] on the script thread inside the page's monitor with a time budget; however it ends, the thread stays usable.
+     * Any other exception (a Kotlin one: an engine bug) ends only this script or callback and is logged with where it happened.
+     */
     private fun guarded(ms: Long, what: String, body: () -> Unit) {
         val r = realm ?: return
         if (stopped) return
         synchronized(page) {
             scriptThread = Thread.currentThread()
             val prev = Realm.enter(r)
+            val prevTask = task; task = what
             val remaining = if (loadDeadline != 0L) maxOf((loadDeadline - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
             r.setBudget(minOf(ms, remaining))
             try { body() }
@@ -211,10 +218,12 @@ class ScriptRunner(private val page: Page) {
             catch (e: ScriptTerminated) { if (!stopped) page.platform.log("js: $what: ${e.message}") }
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
-            catch (e: RuntimeException) { page.platform.log("js: $what: $e") }   // an engine bug must not kill the timer loop
-            finally { r.clearBudget(); Realm.leave(prev) }
+            catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
+            finally { r.clearBudget(); Realm.leave(prev); task = prevTask }
         }
     }
+
+    private fun engineFault(e: Throwable) { if (!stopped) page.platform.log("js: engine error in $task: ${describeFault(e)}") }
 
     /** Out of memory: the page's scripts are dropped from the app's heap rather than risking the whole app. */
     private fun outOfMemory(what: String) {
@@ -236,6 +245,7 @@ class ScriptRunner(private val page: Page) {
     private fun runAll(scripts: List<Element>) {
         val r = Realm()
         r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
+        r.internalErrorReporter = { engineFault(it) }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
         r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
         JsShell.installConsole(r) { page.platform.log("console: $it") }
@@ -244,11 +254,12 @@ class ScriptRunner(private val page: Page) {
         WebApis.install(r, page.doc, h)
         NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
-        for (s in scripts) {
+        page.onRealmCreated?.invoke(r)
+        for ((i, s) in scripts.withIndex()) {
             if (stopped) return
             if (loadDeadline != 0L && System.nanoTime() > loadDeadline) { page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
             val src = s.getAttribute("src")
-            val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline"
+            val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline#${i + 1}"
             h.currentScript = s
             guarded(SCRIPT_BUDGET_MS, name) { r.runScript(code, name) }
             h.currentScript = null
@@ -424,6 +435,13 @@ class ScriptRunner(private val page: Page) {
     }
 
     companion object {
+        /** A Kotlin exception from running script, for the log: the exception, its top Kotlin frames and, if known, the JS stack it came from. */
+        fun describeFault(e: Throwable): String {
+            val cause = (e as? EngineFault)?.cause ?: e
+            val frames = cause.stackTrace.take(4).joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
+            val js = (e as? EngineFault)?.jsStack?.take(3)?.joinToString(" < ")
+            return "$cause [$frames]" + if (js.isNullOrEmpty()) "" else " at $js"
+        }
         /** In a live page, timers due within this much virtual time after `load` run before the first paint. */
         const val INITIAL_DRAIN_MS = 100L
         const val FRAME_MS = 16L

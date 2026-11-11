@@ -102,6 +102,6 @@ object NetApis {
         global.defineData("__net", net, PWC)
 
         val src = NetApis::class.java.getResourceAsStream("/app/palladium/net-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }
-        if (src != null) try { evalScript(src, "net-prelude.js") } catch (e: JSException) { reportError(e.value) }
+        if (src != null) isolate { evalScript(src, "net-prelude.js") }
     }
 }
