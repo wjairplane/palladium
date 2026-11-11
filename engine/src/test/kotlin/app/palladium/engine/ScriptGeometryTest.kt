@@ -23,7 +23,8 @@ class ScriptGeometryTest {
         it.javascriptEnabled = true; setup(it)
         it.loadHtml((if (quirks) "" else "<!doctype html>") + html.replace("<body>", "<body><script>document.querySelectorAll('[id]').forEach(function (e) { window[e.id] = e })</script>"), "https://example.test/")
     }
-    private fun title(p: Page) = p.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: ""
+    /** Under the page monitor: a page event may be changing the title on the script thread meanwhile. */
+    private fun title(p: Page) = synchronized(p) { p.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: "" }
     /** Runs [script] at the end of the body and returns what it put in <title>. */
     private fun run(body: String, script: String, head: String = "", quirks: Boolean = false, setup: (Page) -> Unit = {}): String {
         val p = page("<head>$vp<title></title>$head</head><body>$body<script>try { document.title = [$script].join('|') } catch (e) { document.title = 'ERR ' + e }</script></body>", quirks, setup)
