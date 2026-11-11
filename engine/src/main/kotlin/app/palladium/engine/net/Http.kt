@@ -203,7 +203,14 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         return out.toByteArray()
     }
 
-    private companion object { val REDIRECTS = setOf(301, 302, 303, 307, 308) }
+    private companion object {
+        val REDIRECTS = setOf(301, 302, 303, 307, 308)
+        init {
+            // idle connections the platform keeps for reuse: 5 by default (per host on the JDK, in all on Android), fewer than a page
+            // fetches in parallel, so connections were closed and handshaken again. Read when the platform's HTTP classes load.
+            if (System.getProperty("http.maxConnections") == null) System.setProperty("http.maxConnections", "16")
+        }
+    }
 }
 
 object DataUrl {
