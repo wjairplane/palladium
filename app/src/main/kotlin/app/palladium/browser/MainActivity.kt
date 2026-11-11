@@ -72,6 +72,9 @@ class MainActivity : Activity(), TabListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashReporter.install(this)
+        // once per process, before anything logs: the lines survive a kill, and a stalled UI thread gets its stack logged
+        platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
+        if (!watchdogStarted) { watchdogStarted = true; MainThreadWatchdog { platform.log(it) }.start() }
         store = Store(this)
         restoreCookies()
         // every cookie a response sets calls this (on fetch threads): keep only the newest list and write it once from the UI thread
@@ -150,6 +153,7 @@ class MainActivity : Activity(), TabListener {
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
         content = FrameLayout(this)
         pageView = PageView(this, platform.measurer)
+        pageView.log = { platform.log(it) }
         pageView.onLongPressNode = { n, x, y -> longPress(n) }
         pageView.onScrollChanged = { updateEditorPosition() }
         pageView.onPainted = { updateEditorPosition() }
@@ -555,6 +559,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); onViewportChanged() }
 
     companion object {
+        private var diskLog: DiskLog? = null
+        private var watchdogStarted = false
         const val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Safari/537.36"
     }
 }
