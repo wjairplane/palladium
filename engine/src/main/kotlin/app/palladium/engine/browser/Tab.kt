@@ -28,7 +28,7 @@ interface TabListener {
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
-    var page: Page = newPage()
+    @Volatile var page: Page = newPage()
     val history = ArrayList<HistoryEntry>()
     var index = -1
     var loading = false
@@ -78,7 +78,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val cur = history.getOrNull(index)?.url
         if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory) {
             if (addHistory) { truncateForward(); history.add(HistoryEntry(url, page.title)); index = history.size - 1 }
-            scrollToFragment(url.substringAfter('#'))
+            loader.submit { scrollToFragment(url.substringAfter('#')) }   // may need a layout, which waits while a page script runs: not on the caller's (UI) thread
             return
         }
         if (url.startsWith("javascript:")) return
@@ -91,8 +91,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         loading = true; progress = 10
         listener?.onLoadStarted(this, url)
         current = loader.submit {
+            var loaded: Page? = null
             try {
-                val p = newPage()
+                val p = newPage().also { loaded = it }
                 p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 val resp: Response
                 if (scheme == "file") {
@@ -143,6 +144,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.layout(); page = p
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
+            } finally {
+                loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
         }
     }

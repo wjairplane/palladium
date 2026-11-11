@@ -52,6 +52,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val scriptLayouts: Int get() = scripts?.layoutBridge?.layouts ?: 0
     /** Parsed linked stylesheets by absolute URL, so scripts' layouts and the final collection don't fetch twice. */
     val cssCache = ConcurrentHashMap<String, Stylesheet>()
+    private val cssFetches = ConcurrentHashMap<String, Future<Stylesheet>>()   // in flight or done: a sheet still loading is waited for, not fetched again
     var onInvalidate: (() -> Unit)? = null
     var dirty = true
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
@@ -64,7 +65,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var liveScripts = false
     /** How far (in virtual ms) a page without [liveScripts] runs its timers after loading. */
     var virtualTimerMs = 3000L
-    private var scripts: ScriptRunner? = null
+    @Volatile private var scripts: ScriptRunner? = null
     fun startTimers() { if (liveScripts) scripts?.startLive() }
     /** Timers and animation frames wait while the page isn't visible. */
     fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
@@ -72,8 +73,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun stopScripts() { scripts?.shutdown() }
     /** True while scripts still have timers or animation frames pending. */
     val scriptsBusy: Boolean get() = scripts?.busy == true
-    /** Called by the script runner (off the UI thread) after scripts changed the DOM. */
-    internal fun scriptsChanged() { dirty = true; onInvalidate?.invoke() }
+    /** Called by the script runner (off the UI thread) after scripts changed the DOM ([relayout]) or only scrolled a box. */
+    internal fun scriptsChanged(relayout: Boolean) { if (relayout) dirty = true; onInvalidate?.invoke() }
     /** Let page scripts handle a click first; true if they called preventDefault. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
@@ -109,7 +110,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts?.shutdown(); scripts = null; cssCache.clear()
+        scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear()
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) collectStylesheets()
@@ -126,28 +127,34 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    /** Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. */
+    /**
+     * Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. Waits at most
+     * [CSS_WAIT_MS] in all (a sheet still loading then is left out) and stops waiting if the loading thread is interrupted.
+     */
     fun collectStylesheets() {
         val out = ArrayList<Pair<Stylesheet, String>>()
         if (javascriptEnabled) out.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
         val root = doc.documentElement ?: return
-        val entries = ArrayList<Future<Pair<Stylesheet, String>?>>()
+        val entries = ArrayList<Pair<Future<Stylesheet>, String>>()   // (sheet, media)
         for (e in sequenceOf(root) + root.descendants()) {
             if (e.isHtml("style")) {
-                val media = e.getAttribute("media") ?: ""
-                val text = e.textContent
-                entries.add(CompletableFuture.completedFuture(CssParser.parse(text) to media))
+                entries.add(CompletableFuture.completedFuture(CssParser.parse(e.textContent)) to (e.getAttribute("media") ?: ""))
             } else if (e.isHtml("link")) {
                 val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
                 if ("stylesheet" !in rel || "alternate" in rel) continue
                 if (e.hasAttribute("disabled")) continue
                 val href = e.getAttribute("href") ?: continue
                 val abs = UrlUtil.resolve(doc.url, href.trim())
-                val media = e.getAttribute("media") ?: ""
-                entries.add(pool.submit<Pair<Stylesheet, String>?> { (cssCache[abs] ?: (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it }) to media })   // a failed fetch is remembered as an empty sheet, not retried
+                // a failed fetch is remembered as an empty sheet, not retried
+                val f = try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } }
+                    catch (e: RejectedExecutionException) { continue }   // page shut down
+                entries.add(f to (e.getAttribute("media") ?: ""))
             }
         }
-        for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { out.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+        val deadline = System.nanoTime() + CSS_WAIT_MS * 1_000_000
+        for ((f, media) in entries) try { out.add(f.get(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) to media) }
+            catch (e: InterruptedException) { Thread.currentThread().interrupt(); break }
+            catch (e: Exception) { platform.log("css: $e") }
         synchronized(this) { sheets.clear(); sheets.addAll(out) }   // swapped in one go: a script's forced layout never sees a half-filled list
         platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
@@ -196,7 +203,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         }
         val futures = urls.filter { !images.containsKey(it) }.take(150).map { u -> pool.submit { loadImage(u) } }
         val deadline = System.currentTimeMillis() + timeoutMs
-        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); break } catch (e: Exception) {}
     }
 
     /** Choose an image source honoring srcset / lazy-loading data attributes. */
@@ -326,4 +333,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
     fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
+
+    companion object {
+        /** Longest a page waits for its linked stylesheets (each request also has the HTTP client's own timeouts). */
+        const val CSS_WAIT_MS = 20_000L
+    }
 }
