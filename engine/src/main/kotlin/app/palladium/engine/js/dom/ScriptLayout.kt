@@ -1,6 +1,7 @@
 package app.palladium.engine.js.dom
 
 import app.palladium.engine.css.Env
+import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.layout.RenderTree
 
@@ -10,6 +11,8 @@ interface ScriptLayoutEvents {
     fun scrolled()
     /** Viewport, colour scheme or pixel ratio may have changed: `resize`, media query `change`, observers. */
     fun environmentChanged()
+    /** These overflow boxes were scrolled (by the user or a script): `scroll` at each, re-check intersections. */
+    fun boxesScrolled(boxes: List<Element>)
 }
 
 /** What scripts need from the page's layout: an up-to-date tree on demand, the environment, scrolling and hit testing. */
@@ -29,6 +32,8 @@ interface ScriptLayout {
     fun scrollRange(): Pair<Double, Double>
     /** Repaint without relayout (an overflow container was scrolled). */
     fun invalidate()
+    /** An overflow box's scroll offset changed: its `scroll` event follows after the current task. */
+    fun boxScrolled(e: Element)
     /** Topmost node at viewport point (x, y), or null. */
     fun hitTest(x: Double, y: Double): Node?
     /** Run [task] on the script thread after the current one finishes. */
@@ -48,6 +53,7 @@ object NoLayout : ScriptLayout {
     override fun scrollTo(x: Double, y: Double) {}
     override fun scrollRange() = 0.0 to 0.0
     override fun invalidate() {}
+    override fun boxScrolled(e: Element) {}
     override fun hitTest(x: Double, y: Double): Node? = null
     override fun post(task: () -> Unit) {}
     override var events: ScriptLayoutEvents? = null

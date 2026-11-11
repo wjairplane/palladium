@@ -1,6 +1,7 @@
 package app.palladium.engine.page
 
 import app.palladium.engine.css.*
+import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.js.Realm
 import app.palladium.engine.js.dom.ScriptLayout
@@ -34,7 +35,8 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     private var cacheKey = ""
     private var parsedStyles = HashMap<String, Stylesheet>()
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
-    private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean()
+    private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean(); private val boxesPending = AtomicBoolean()
+    private val scrolledBoxes: MutableSet<Element> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     override fun env(): Env = page.env()
     override val screenWidth get() = page.deviceWidth
@@ -103,6 +105,10 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     // (about one per frame while scrolling, as in browsers).
     fun scrolled() { if (scrollPending.compareAndSet(false, true)) post { scrollPending.set(false); events?.scrolled() } }
     fun environmentChanged() { if (envPending.compareAndSet(false, true)) post { envPending.set(false); events?.environmentChanged() } }
+    override fun boxScrolled(e: Element) {
+        scrolledBoxes.add(e)
+        if (boxesPending.compareAndSet(false, true)) post { boxesPending.set(false); val l = scrolledBoxes.toList(); scrolledBoxes.removeAll(l.toSet()); events?.boxesScrolled(l) }
+    }
 
     private companion object {
         const val NOSCRIPT = "noscript { display: none !important }"

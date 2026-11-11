@@ -150,6 +150,22 @@ class ScriptIntegrationTest {
         assertEquals("true,true", text(det, "n"))
     }
 
+    @Test fun innerScrollersSendScrollEvents() {
+        val p = page("<div id=box style='height:100px;overflow:auto'><div style='height:1000px'></div></div>",
+            "var box = document.getElementById('box'), k = 0; box.addEventListener('scroll', function(){ document.getElementById('n').textContent = (++k) + ':' + box.scrollTop });" +
+            "document.addEventListener('scroll', function(){ document.title = 'page scrolled' })")
+        p.startTimers()
+        val box = synchronized(p) { p.doc.getElementById("box")!! }
+        synchronized(p) { box.scrollTop = 120.0 }; p.boxScrolled(box)       // a finger on the box (PageView)
+        waitUntil("host scroll") { text(p, "n") == "1:120" }
+        synchronized(p) { box.scrollTop = 130.0 }; p.boxScrolled(box); synchronized(p) { box.scrollTop = 140.0 }; p.boxScrolled(box)
+        waitUntil("coalesced") { text(p, "n").endsWith(":140") }
+        val js = page("<div id=box style='height:100px;overflow:auto'><div style='height:1000px'></div></div>",
+            "var box = document.getElementById('box'); box.addEventListener('scroll', function(){ document.getElementById('n').textContent = 'js:' + box.scrollTop }); box.scrollTop = 300", live = false)
+        assertEquals("js:300", text(js, "n"))
+        assertFalse(title(p).startsWith("page scrolled"), "a box's scroll event doesn't bubble to the document")
+    }
+
     @Test fun deterministicObserversDoNotKeepVirtualTimeRunning() {
         val p = page("<div id=box style='height:10px'></div>",
             "var c=0, box = document.getElementById('box'); new ResizeObserver(function(){}).observe(box); function f(){ box.style.height = (10 + (++c % 50)) + 'px'; document.getElementById('n').textContent = c; setTimeout(f, 50) } f()", live = false)

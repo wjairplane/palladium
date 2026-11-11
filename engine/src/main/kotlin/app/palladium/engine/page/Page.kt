@@ -44,6 +44,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
     @Volatile var scrollY = 0.0
         set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
+    /** The host scrolled an overflow box [e] (a finger on an inner scroller): scripts get its `scroll` event. */
+    fun boxScrolled(e: Element) { scripts?.layoutBridge?.boxScrolled(e) }
     /** A script asked to scroll the page (x, y): the host moves its view. */
     var onScrollRequest: ((Double, Double) -> Unit)? = null
     /** The document version the current [tree] was built from. */

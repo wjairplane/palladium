@@ -92,7 +92,7 @@ object GeometryApis {
             if (gm.isScrollingElement(e) && gm.isRendered(e)) { layout.scrollTo(x ?: layout.scrollX, y ?: layout.scrollY); return }
             val (mx, my) = gm.maxScroll(e)
             val nx = x?.coerceIn(0.0, mx) ?: e.scrollLeft; val ny = y?.coerceIn(0.0, my) ?: e.scrollTop
-            if (nx != e.scrollLeft || ny != e.scrollTop) { e.scrollLeft = nx; e.scrollTop = ny; layout.invalidate() }
+            if (nx != e.scrollLeft || ny != e.scrollTop) { e.scrollLeft = nx; e.scrollTop = ny; layout.invalidate(); layout.boxScrolled(e) }
         }
         fun num(v: Any?): Double? = if (v === Undefined) null else JS.toNumber(v).let { if (it.isNaN() || it.isInfinite()) 0.0 else it }
         accessor(elementProto, "scrollTop", { t, _, _ -> scrollOf(el(t), true) }) { t, a, _ -> setScroll(el(t), null, num(a.arg(0)) ?: 0.0); Undefined }
