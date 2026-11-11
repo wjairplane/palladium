@@ -203,7 +203,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 page = p; loadingPage = null; p.setScriptsVisible(visible)
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
-                p.prefetchCssImages(4000)
+                val c0 = System.nanoTime()
+                p.prefetchCssImages(4000)   // background images: the page is already shown, this only delays the end of the load
+                p.timing.imagesMs += (System.nanoTime() - c0) / 1_000_000
                 p.dirty = true
                 if (gen != generation) return@submit
                 loading = false; progress = 100
