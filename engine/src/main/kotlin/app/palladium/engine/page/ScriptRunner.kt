@@ -385,7 +385,7 @@ class ScriptRunner(private val page: Page) {
         if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
         else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }
         runSoon()
-        seenVersion = page.doc.version   // from here on, DOM changes ask for a redraw
+        seenVersion = page.doc.renderVersion   // from here on, DOM changes ask for a redraw
     }
 
     /** Run one classic script as its own task: `document.currentScript` is [e] meanwhile. */
@@ -829,7 +829,7 @@ class ScriptRunner(private val page: Page) {
         rearm()
     }
 
-    private fun noteChanges() { val v = page.doc.version; if (v != seenVersion) { seenVersion = v; dirtyPending = true; relayoutPending = true } }
+    private fun noteChanges() { val v = page.doc.renderVersion; if (v != seenVersion) { seenVersion = v; dirtyPending = true; relayoutPending = true } }
 
     /** Redraws are requested at most once per frame, and only if a script changed the DOM (or scrolled a box) since the last one. */
     private fun maybeInvalidate() {

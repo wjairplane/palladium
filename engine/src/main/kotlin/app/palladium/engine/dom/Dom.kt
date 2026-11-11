@@ -15,7 +15,7 @@ abstract class Node {
         c.parent = this
         children.add(c)
         adopt(c)
-        document?.mutated(this)
+        document?.mutated(this, c)
         document?.inserted(c)
         return c
     }
@@ -27,13 +27,13 @@ abstract class Node {
         c.parent = this
         children.add(i, c)
         adopt(c)
-        document?.mutated(this)
+        document?.mutated(this, c)
         document?.inserted(c)
         return c
     }
 
     fun removeChild(c: Node): Node {
-        if (children.remove(c)) { c.parent = null; document?.mutated(this) }
+        if (children.remove(c)) { c.parent = null; document?.mutated(this, c) }
         return c
     }
 
@@ -106,8 +106,8 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     fun getAttribute(n: String): String? = attrs[n.lowercase()]
     fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
-    fun setAttribute(n: String, v: String) { attrs[if (namespace == HTML_NS) n.lowercase() else n] = v; document?.attributeChanged(this, n) }
-    fun removeAttribute(n: String) { attrs.remove(n.lowercase()); document?.attributeChanged(this, n) }
+    fun setAttribute(n: String, v: String) { val old = attrs.put(if (namespace == HTML_NS) n.lowercase() else n, v); document?.attributeChanged(this, n, old) }
+    fun removeAttribute(n: String) { val old = attrs.remove(n.lowercase()); document?.attributeChanged(this, n, old) }
 
     val childElements: List<Element> get() = children.filterIsInstance<Element>()
 
@@ -135,6 +135,9 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     override fun toString() = "<$localName>"
     companion object { const val HTML_NS = "http://www.w3.org/1999/xhtml"; const val SVG_NS = "http://www.w3.org/2000/svg" }
 }
+
+/** Class names and attribute names used in a page's selectors, and whether any declaration uses `attr()`. */
+class StyleFeatures(val classes: Set<String>, val attributes: Set<String>, val attrFunction: Boolean)
 
 private fun splitClasses(s: String): List<String> {
     var out: ArrayList<String>? = null; var i = 0; val n = s.length
@@ -181,12 +184,46 @@ class Document : Node() {
     var title: String? = null
     var mutationListener: ((Node) -> Unit)? = null
     var attributeListener: ((Element, String) -> Unit)? = null
+    /** Bumped by every change. */
     var version = 0
+    /** Bumped only by changes that can change how the page looks (see [affectsRendering]): layouts are cached against this one. */
+    var renderVersion = 0
+    /**
+     * What the page's stylesheets look at, set by the layout that scripts force (null until then: every change counts). Only grows,
+     * so a stale value never hides a change: a stylesheet added later is itself a change that counts.
+     */
+    @Volatile var styleFeatures: StyleFeatures? = null
 
     init { document = this }
 
-    fun mutated(n: Node) { version++; mutationListener?.invoke(n) }
-    fun attributeChanged(e: Element, name: String) { version++; attributeListener?.invoke(e, name); insertionHook?.attributeSet(e, name.lowercase()) }
+    /** [n]'s content changed: its text, or its children ([child] inserted or removed). */
+    fun mutated(n: Node, child: Node? = null) { version++; if (affectsRendering(n, child)) { renderVersion++; mutationListener?.invoke(n) } }
+    fun attributeChanged(e: Element, name: String, old: String? = null) {
+        version++
+        if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; attributeListener?.invoke(e, name) }
+        insertionHook?.attributeSet(e, name.lowercase())
+    }
+
+    /** Nothing in a detached subtree, a comment, or a script (or text) in `<head>` is rendered. */
+    private fun affectsRendering(n: Node, child: Node?): Boolean {
+        if (n is Comment || child is Comment) return false
+        if (!n.isConnected) return false
+        if (n is Text) return (n.parent as? Element)?.isHtml("script") != true
+        if (n is Element && n.isHtml("head") && (child is Text || child is Element && child.isHtml("script"))) return false
+        if (n is Element && n.isHtml("script")) return false
+        return true
+    }
+    /** `data-*`/`aria-*` attributes and class tokens no selector (or `attr()`) mentions don't change style; neither does anything detached. */
+    private fun attributeAffectsRendering(e: Element, name: String, old: String?): Boolean {
+        if (!e.isConnected) return false
+        val f = styleFeatures ?: return true
+        if (name == "class" && e.namespace == Element.HTML_NS) {
+            val now = e.classList; val before = old?.let { splitClasses(it) } ?: emptyList()
+            return now.any { it !in before && it in f.classes } || before.any { it !in now && it in f.classes }
+        }
+        if (name.startsWith("data-") || name.startsWith("aria-")) return f.attrFunction || name in f.attributes
+        return true
+    }
 
     /** Told about nodes inserted anywhere under this document (connected or not) and attribute changes: the script runner prepares `<script>`s here. */
     var insertionHook: InsertionHook? = null

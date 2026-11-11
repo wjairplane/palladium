@@ -51,16 +51,38 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val env = page.env()
         val key = key(env)
         // the page's own tree when it is current: same DOM, same environment (a rotation may not have marked it dirty yet)
-        page.tree?.let { if (!page.dirty && page.layoutDocVersion == doc.version && it.doc === doc && key(it.engine.env) == key) return it }
-        cache?.let { if (cacheVersion == doc.version && cacheKey == key && it.doc === doc) return it }
+        page.tree?.let { if (!page.dirty && page.layoutDocVersion == doc.renderVersion && it.doc === doc && key(it.engine.env) == key) return it }
+        cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
-        val v = doc.version
+        val v = doc.renderVersion
         val t0 = System.nanoTime()
-        val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sheets(), useEmbedded = false) }
+        val sh = sheets()
+        noteFeatures(doc, sh)
+        val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false) }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
         t
+    }
+
+    private val seenSheets = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Stylesheet, Boolean>())
+    private val classes = HashSet<String>(); private val attributes = HashSet<String>(); private var attrFunction = false
+    /** Collect what the sheets' selectors mention (each sheet once) into the document's [app.palladium.engine.dom.StyleFeatures]. */
+    private fun noteFeatures(doc: app.palladium.engine.dom.Document, sh: List<Pair<Stylesheet, String>>) {
+        var changed = doc.styleFeatures == null
+        fun sel(x: Selector) { for (c in x.compounds) for (p in c.parts) when (p) {
+            is Simple.Class -> classes.add(p.cls)
+            is Simple.Attr -> attributes.add(p.name.lowercase())
+            is Simple.Pseudo -> p.inner?.forEach { sel(it) }
+            else -> {}
+        } }
+        fun rules(l: List<Rule>) { for (r in l) when (r) {
+            is StyleRule -> { r.selectors.forEach { sel(it) }; if (r.decls.any { it.value.contains("attr(") }) attrFunction = true }
+            is MediaRule -> rules(r.rules); is SupportsRule -> rules(r.rules); is LayerRule -> rules(r.rules)
+            else -> {}
+        } }
+        for (s in listOf(UserAgent.sheet, UserAgent.quirksSheet) + sh.map { it.first }) if (seenSheets.add(s)) { rules(s.rules); changed = true }
+        if (changed) doc.styleFeatures = app.palladium.engine.dom.StyleFeatures(HashSet(classes), HashSet(attributes), attrFunction)
     }
 
     /** The document's stylesheets right now: `<style>` text (re-parsed only when it changed) and linked sheets the page has fetched. */
