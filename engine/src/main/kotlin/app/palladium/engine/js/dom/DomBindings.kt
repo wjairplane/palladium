@@ -107,6 +107,56 @@ object DomBindings {
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
         method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
 
+        // ---- CharacterData (Text, Comment): what clocks and counters write to; each change bumps the document version (redraw)
+        fun dataOf(n: Node): String? = when (n) { is Text -> n.data; is Comment -> n.data; else -> null }
+        fun setData(n: Node, s: String) { when (n) { is Text -> n.data = s; is Comment -> n.data = s; else -> return }; n.document?.mutated(n) }
+        fun text(v: Any?) = if (JS.isNullish(v)) "" else str(v)
+        accessor(nodeProto, "nodeValue", { t, _, _ -> dataOf(self(t)) ?: JSNull }) { t, a, _ -> setData(self(t), text(a.arg(0))); Undefined }
+        accessor(textProto, "data", { t, _, _ -> dataOf(self(t)) ?: "" }) { t, a, _ -> setData(self(t), text(a.arg(0))); Undefined }
+        getter(textProto, "length") { t, _, _ -> (dataOf(self(t)) ?: "").length.toDouble() }
+        getter(textProto, "wholeText") { t, _, _ -> dataOf(self(t)) ?: "" }
+        fun span(d: String, a: Array<Any?>): IntRange {
+            val off = JS.toNumber(a.arg(0)).let { if (it.isNaN()) 0 else it.toInt() }
+            if (off < 0 || off > d.length) throw makeException(rangeErrorProto, "The offset $off is larger than the data's length (${d.length})")
+            val cnt = JS.toNumber(a.arg(1)).let { if (it.isNaN()) 0.0 else it }
+            return off until minOf(d.length.toDouble(), off + maxOf(cnt, 0.0)).toInt()
+        }
+        method(textProto, "substringData", 2) { t, a, _ -> val d = dataOf(self(t)) ?: ""; d.substring(span(d, a)) }
+        method(textProto, "appendData", 1) { t, a, _ -> val n = self(t); setData(n, (dataOf(n) ?: "") + str(a.arg(0))); Undefined }
+        method(textProto, "insertData", 2) { t, a, _ -> val n = self(t); val d = dataOf(n) ?: ""; val r = span(d, arrayOf(a.arg(0), 0.0)); setData(n, d.substring(0, r.first) + str(a.arg(1)) + d.substring(r.first)); Undefined }
+        method(textProto, "deleteData", 2) { t, a, _ -> val n = self(t); val d = dataOf(n) ?: ""; setData(n, d.removeRange(span(d, a))); Undefined }
+        method(textProto, "replaceData", 3) { t, a, _ -> val n = self(t); val d = dataOf(n) ?: ""; setData(n, d.replaceRange(span(d, a), str(a.arg(2)))); Undefined }
+
+        // ---- ChildNode / ParentNode: arguments are nodes or strings (made into Text), fragments contribute their children
+        fun nodesOf(ctx: Node, a: Array<Any?>): List<Node> = a.flatMap { x ->
+            val n = (x as? NodeObj)?.node ?: (ctx.document ?: doc).createTextNode(str(x))
+            if (n is DocumentFragment) n.children.toList() else listOf(n)
+        }
+        fun viableNext(n: Node, ns: List<Node>): Node? { var x = n.nextSibling; while (x != null && x in ns) x = x.nextSibling; return x }
+        method(nodeProto, "before", 0) { t, a, _ ->
+            val n = self(t); val p = n.parent ?: return@method Undefined; val ns = nodesOf(n, a)
+            var prev = n.previousSibling; while (prev != null && prev in ns) prev = prev.previousSibling
+            ns.forEach { it.parent?.removeChild(it) }
+            val ref = if (prev == null) p.firstChild else prev.nextSibling
+            ns.forEach { p.insertBefore(it, ref) }; Undefined
+        }
+        method(nodeProto, "after", 0) { t, a, _ ->
+            val n = self(t); val p = n.parent ?: return@method Undefined; val ns = nodesOf(n, a); val ref = viableNext(n, ns)
+            ns.forEach { it.parent?.removeChild(it) }; ns.forEach { p.insertBefore(it, ref) }; Undefined
+        }
+        method(nodeProto, "replaceWith", 0) { t, a, _ ->
+            val n = self(t); val p = n.parent ?: return@method Undefined; val ns = nodesOf(n, a); val ref = viableNext(n, ns)
+            ns.forEach { if (it !== n) it.parent?.removeChild(it) }
+            if (n !in ns) p.removeChild(n)
+            ns.forEach { p.insertBefore(it, ref) }; Undefined
+        }
+        method(nodeProto, "replaceChildren", 0) { t, a, _ ->
+            val n = self(t); val ns = nodesOf(n, a)
+            ns.forEach { it.parent?.removeChild(it) }
+            n.children.toList().forEach { n.removeChild(it) }
+            ns.forEach { n.appendChild(it) }; Undefined
+        }
+
         // ---- Element
         getter(elementProto, "tagName") { t, _, _ -> el(t).tagName }
         getter(elementProto, "localName") { t, _, _ -> el(t).localName }
@@ -127,7 +177,32 @@ object DomBindings {
             Html.fragment(str(a.arg(0))).forEach { e.appendChild(it) }
             Undefined
         }
-        getter(elementProto, "outerHTML") { t, _, _ -> serialize(el(t)) }
+        accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
+            val e = el(t); val p = e.parent ?: return@accessor Undefined
+            Html.fragment(str(a.arg(0))).forEach { p.insertBefore(it, e) }
+            p.removeChild(e); Undefined
+        }
+        // innerText: read as the text content (no rendering-aware whitespace); written, line breaks become <br>
+        accessor(elementProto, "innerText", { t, _, _ -> el(t).textContent }) { t, a, _ ->
+            val e = el(t); val d = e.document ?: doc
+            e.children.toList().forEach { e.removeChild(it) }
+            text(a.arg(0)).split("\r\n", "\n", "\r").forEachIndexed { i, line -> if (i > 0) e.appendChild(d.createElement("br")); if (line.isNotEmpty()) e.appendChild(d.createTextNode(line)) }
+            Undefined
+        }
+        fun insertAdjacent(e: Element, where: Any?, nodes: List<Node>): Boolean {
+            val p = e.parent
+            when (str(where).lowercase()) {
+                "beforebegin" -> { if (p == null || p is Document) return false; nodes.forEach { p.insertBefore(it, e) } }
+                "afterbegin" -> { val first = e.firstChild; nodes.forEach { e.insertBefore(it, first) } }
+                "beforeend" -> nodes.forEach { e.appendChild(it) }
+                "afterend" -> { if (p == null || p is Document) return false; val next = e.nextSibling; nodes.forEach { p.insertBefore(it, next) } }
+                else -> throw makeException(syntaxErrorProto, "'${str(where)}' is not a valid position")
+            }
+            return true
+        }
+        method(elementProto, "insertAdjacentHTML", 2) { t, a, _ -> insertAdjacent(el(t), a.arg(0), Html.fragment(str(a.arg(1)))); Undefined }
+        method(elementProto, "insertAdjacentText", 2) { t, a, _ -> val e = el(t); insertAdjacent(e, a.arg(0), listOf((e.document ?: doc).createTextNode(str(a.arg(1))))); Undefined }
+        method(elementProto, "insertAdjacentElement", 2) { t, a, _ -> val n = nodeOf(a.arg(1)) as? Element ?: throw typeError("Argument is not an Element"); if (insertAdjacent(el(t), a.arg(0), listOf(n))) a.arg(1) else JSNull }
         method(elementProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(el(t).descendants().filter { e -> want.isNotEmpty() && want.all { it in e.classList } }.toList()) }
         method(elementProto, "getElementsByTagName", 1) { t, a, _ -> val n = str(a.arg(0)).lowercase(); list(el(t).descendants().filter { n == "*" || it.localName == n }.toList()) }
         method(elementProto, "querySelector", 1) { t, a, _ -> wrap(select(el(t), str(a.arg(0))).firstOrNull()) }

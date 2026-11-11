@@ -60,4 +60,44 @@ class DomJsTest {
         val o = run("<p>x</p>", "try { document.querySelector('['); } catch (e) { console.log(e.name) }")
         assertEquals(listOf("SyntaxError"), o)
     }
+
+    @Test fun characterDataAndNodeValueChangeTheDocument() {
+        val o = run("<p id=p>12:00</p><!--c-->", """
+            var t = document.getElementById('p').firstChild, v = document.documentElement.ownerDocument;
+            t.nodeValue = '12:01'; console.log(t.data, t.length, document.getElementById('p').nodeValue);
+            t.data = '9:41'; t.appendData(' am'); t.insertData(0, '<'); t.deleteData(1, 1); t.replaceData(0, 1, '[');
+            console.log(document.getElementById('p').textContent, t.substringData(1, 3));
+            var c = document.body.lastChild; console.log(c.nodeType, c.nodeValue);
+            try { t.deleteData(99, 1) } catch (e) { console.log(e.name) }
+        """)
+        assertEquals(listOf("12:01 5 null", "[:41 am :41", "8 c", "RangeError"), o)
+    }
+
+    @Test fun innerTextOuterHtmlAndInsertAdjacent() {
+        val o = run("<div id=d><span id=s>x</span></div>", """
+            var d = document.getElementById('d'), s = document.getElementById('s');
+            s.insertAdjacentHTML('beforebegin', '<i>1</i>'); s.insertAdjacentHTML('afterbegin', '2'); s.insertAdjacentText('beforeend', '3<'); s.insertAdjacentHTML('afterend', '<b>4</b>');
+            console.log(d.innerHTML);
+            var e = document.createElement('em'); console.log(d.insertAdjacentElement('beforeend', e) === e, d.lastChild.tagName);
+            try { d.insertAdjacentHTML('middle', 'x') } catch (err) { console.log(err.name) }
+            s.innerText = 'a\nb'; console.log(s.innerHTML, s.innerText);
+            s.outerHTML = '<u>new</u>'; console.log(d.innerHTML, s.parentNode);
+        """)
+        assertEquals(listOf("<i>1</i><span id=\"s\">2x3&lt;</span><b>4</b>", "true EM", "SyntaxError", "a<br>b ab", "<i>1</i><u>new</u><b>4</b><em></em> null"), o)
+    }
+
+    @Test fun childNodeAndParentNodeMethods() {
+        val o = run("<ul id=l><li id=a>a</li><li id=b>b</li><li id=c>c</li></ul>", """
+            var l = document.getElementById('l'), a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');
+            function show() { console.log(Array.prototype.map.call(l.childNodes, function (n) { return n.textContent }).join(',')) }
+            b.before('x', c); show();
+            b.after(a, 'y'); show();
+            b.replaceWith('z', b); show();
+            var f = document.createDocumentFragment(); f.appendChild(document.createTextNode('f1')); f.appendChild(document.createTextNode('f2'));
+            l.append(f, 'e'); show();
+            l.replaceChildren('only', c); show(); console.log(a.parentNode, l.children.length);
+            l.replaceChildren(); console.log(l.childNodes.length);
+        """)
+        assertEquals(listOf("a,x,c,b", "x,c,b,a,y", "x,c,z,b,a,y", "x,c,z,b,a,y,f1,f2,e", "only,c", "null 1", "0"), o)
+    }
 }
