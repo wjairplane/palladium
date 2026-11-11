@@ -5,7 +5,7 @@ import app.palladium.engine.css.Declaration
 import app.palladium.engine.dom.Element
 import app.palladium.engine.js.*
 
-private fun kebab(k: String): String = when {
+internal fun kebab(k: String): String = when {
     k == "cssFloat" -> "float"
     k.startsWith("webkit") || k.startsWith("Webkit") -> "-webkit-" + kebab(k.substring(6).replaceFirstChar { it.lowercase() })
     k.startsWith("Moz") || k.startsWith("moz") -> "-moz-" + kebab(k.substring(3).replaceFirstChar { it.lowercase() })
@@ -46,7 +46,7 @@ private class ClassListObj(proto: JSObject?, val el: Element) : JSObject(proto) 
 
 /** style, classList, dataset, click(), geometry stubs and friends for elements. */
 object ElementApis {
-    fun install(r: Realm, elementProto: JSObject, wrapObj: (Element) -> JSObject, hub: EventHub) = with(r) {
+    fun install(r: Realm, elementProto: JSObject, wrapObj: (Element) -> JSObject, hub: EventHub, host: DomBindings.Host) = with(r) {
         fun el(t: Any?): Element = (t as? NodeObj)?.node as? Element ?: (t as? StyleObj)?.el ?: throw typeError("Illegal invocation")
         fun str(v: Any?) = JS.toStringSafe(v)
 
@@ -63,7 +63,9 @@ object ElementApis {
         val styles = java.util.WeakHashMap<Element, StyleObj>()
         fun styleOf(e: Element) = styles.getOrPut(e) { StyleObj(styleProto, e) }
         getter(elementProto, "style") { t, _, _ -> styleOf(el(t)) }
-        global.defineData("getComputedStyle", native("getComputedStyle", 1) { _, a, _ -> styleOf(el(a.arg(0))) }, PWC)
+        val computedProto = ComputedStyleObj.proto(r)
+        val computed = java.util.WeakHashMap<Element, ComputedStyleObj>()
+        global.defineData("getComputedStyle", native("getComputedStyle", 1) { _, a, _ -> val e = el(a.arg(0)); computed.getOrPut(e) { ComputedStyleObj(computedProto, e, host.geo) } }, PWC)
 
         // ---- classList
         val listProto = JSObject(objectProto)
@@ -99,16 +101,8 @@ object ElementApis {
 
         // ---- misc element behaviour and layout stubs (no layout information is exposed to scripts yet)
         method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent")); Undefined }
-        for (n in listOf("focus", "blur", "scrollIntoView", "scrollTo", "scrollBy")) method(elementProto, n, 0) { _, _, _ -> Undefined }
-        for (n in listOf("offsetWidth", "offsetHeight", "offsetTop", "offsetLeft", "clientWidth", "clientHeight", "clientTop", "clientLeft", "scrollWidth", "scrollHeight")) getter(elementProto, n) { _, _, _ -> 0.0 }
-        accessor(elementProto, "scrollTop", { _, _, _ -> 0.0 }) { _, _, _ -> Undefined }
-        accessor(elementProto, "scrollLeft", { _, _, _ -> 0.0 }) { _, _, _ -> Undefined }
-        method(elementProto, "getBoundingClientRect", 0) { _, _, _ ->
-            val o = JSObject(objectProto)
-            for (k in listOf("x", "y", "width", "height", "top", "right", "bottom", "left")) o.defineData(k, 0.0, PWEC)
-            o
-        }
-        method(elementProto, "getClientRects", 0) { _, _, _ -> newArray() }
+        for (n in listOf("focus", "blur")) method(elementProto, n, 0) { _, _, _ -> Undefined }
+        GeometryApis.install(r, elementProto, host, wrapObj)
         method(elementProto, "append", 1) { t, a, _ ->
             val e = el(t); val d = e.document
             for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; e.appendChild(n) }
