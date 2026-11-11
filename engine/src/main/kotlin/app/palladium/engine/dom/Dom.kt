@@ -95,7 +95,14 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     var id: String get() = attrs["id"] ?: ""; set(v) { setAttribute("id", v) }
     val className: String get() = attrs["class"] ?: ""
-    val classList: List<String> get() = className.split(' ', '\t', '\n', '\r', '\u000c').filter { it.isNotEmpty() }
+    /** The class tokens; split once per class attribute value (selector matching asks for them for every rule it tries). */
+    val classList: List<String> get() {
+        val src = attrs["class"] ?: return emptyList()
+        val c = classCache
+        if (c != null && c.first === src) return c.second
+        return splitClasses(src).also { classCache = src to it }
+    }
+    @Volatile private var classCache: Pair<String, List<String>>? = null
 
     fun getAttribute(n: String): String? = attrs[n.lowercase()]
     fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
@@ -115,9 +122,8 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     var parserInserted = false
     var forceAsync = true
 
-    fun descendants(): Sequence<Element> = sequence {
-        for (c in children) if (c is Element) { yield(c); yieldAll(c.descendants()) }
-    }
+    /** Descendant elements in tree order (an explicit stack: no coroutine per level). */
+    fun descendants(): Sequence<Element> = Sequence { DescendantIterator(this) }
 
     /** Pending form/input state owned by the engine. */
     var formValue: String? = null
@@ -128,6 +134,39 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     override fun toString() = "<$localName>"
     companion object { const val HTML_NS = "http://www.w3.org/1999/xhtml"; const val SVG_NS = "http://www.w3.org/2000/svg" }
+}
+
+private fun splitClasses(s: String): List<String> {
+    var out: ArrayList<String>? = null; var i = 0; val n = s.length
+    while (i < n) {
+        while (i < n && s[i].isClassSpace()) i++
+        val st = i
+        while (i < n && !s[i].isClassSpace()) i++
+        if (i > st) (out ?: ArrayList<String>(4).also { out = it }).add(s.substring(st, i))
+    }
+    return out ?: emptyList()
+}
+private fun Char.isClassSpace() = this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000c'
+
+private class DescendantIterator(root: Element) : Iterator<Element> {
+    // (parent, next child index) pairs; children are read live and the next element is found only when asked for, as the old lazy sequence did
+    private val parents = ArrayList<Node>(); private val idx = ArrayList<Int>()
+    private var next: Element? = null
+    private var ready = false
+    init { parents.add(root); idx.add(0) }
+    private fun advance() {
+        ready = true; next = null
+        while (parents.isNotEmpty()) {
+            val top = parents.size - 1
+            val p = parents[top]; val i = idx[top]
+            if (i >= p.children.size) { parents.removeAt(top); idx.removeAt(top); continue }
+            idx[top] = i + 1
+            val c = p.children[i]
+            if (c is Element) { next = c; parents.add(c); idx.add(0); return }
+        }
+    }
+    override fun hasNext(): Boolean { if (!ready) advance(); return next != null }
+    override fun next(): Element { if (!ready) advance(); val n = next ?: throw NoSuchElementException(); ready = false; return n }
 }
 
 interface InsertionHook {

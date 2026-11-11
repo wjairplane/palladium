@@ -5,7 +5,7 @@ import app.palladium.engine.dom.Element
 enum class Comb { NONE, DESCENDANT, CHILD, NEXT, SUBSEQUENT }
 
 sealed class Simple {
-    data class Type(val name: String) : Simple()
+    data class Type(val name: String) : Simple() { val lower = name.lowercase() }
     object Universal : Simple()
     data class Id(val id: String) : Simple()
     data class Class(val cls: String) : Simple()
@@ -70,8 +70,8 @@ class Selector(val compounds: List<Compound>) {
         fun matchCompound(parts: List<Simple>, e: Element, ctx: MatchContext): Boolean {
             for (p in parts) {
                 val ok = when (p) {
-                    is Simple.Type -> e.localName.equals(p.name, ignoreCase = e.namespace == Element.HTML_NS)
-                    Simple.Universal -> true
+                    is Simple.Type -> if (e.namespace == Element.HTML_NS) e.localName == p.lower || e.localName.equals(p.name, ignoreCase = true) else e.localName == p.name
+                    is Simple.Universal -> true   // `is`: an equality test here would call the data classes' equals for every part
                     is Simple.Id -> e.id == p.id
                     is Simple.Class -> p.cls in e.classList
                     is Simple.Attr -> matchAttr(p, e)
@@ -114,7 +114,7 @@ class Selector(val compounds: List<Compound>) {
             "empty" -> e.children.none { it is Element || (it is app.palladium.engine.dom.Text && it.data.isNotEmpty()) }
             "not" -> p.inner?.none { it.matches(e, ctx) } ?: true
             "is", "where", "matches", "-webkit-any", "-moz-any" -> p.inner?.any { it.matches(e, ctx) } ?: false
-            "has" -> p.inner?.any { s -> e.descendants().any { s.matches(it, ctx) } } ?: false
+            "has" -> p.inner?.any { s -> ctx.has?.let { m -> m.descendantMatches(s, e, ctx) } ?: e.descendants().any { s.matches(it, ctx) } } ?: false
             "link", "any-link" -> e.isHtml("a", "area") && e.hasAttribute("href")
             "checked" -> e.isHtml("input") && (e.checked ?: e.hasAttribute("checked")) || e.isHtml("option") && e.hasAttribute("selected")
             "disabled" -> e.isHtml("input", "button", "select", "textarea", "fieldset") && e.hasAttribute("disabled")
@@ -143,7 +143,20 @@ class Selector(val compounds: List<Compound>) {
     }
 }
 
-/** Dynamic state that influences selector matching. */
-class MatchContext(val hover: Element? = null, val active: Element? = null, val focus: Element? = null) {
+/** Dynamic state that influences selector matching; [has] remembers `:has()` answers while the DOM stays the same (one style pass). */
+class MatchContext(val hover: Element? = null, val active: Element? = null, val focus: Element? = null, val has: HasMemo? = null) {
     companion object { val NONE = MatchContext() }
+}
+
+/** For each `:has()` argument, whether some descendant of an element matches it: each subtree is searched once per pass, not once per ancestor tested. */
+class HasMemo {
+    private val memo = java.util.IdentityHashMap<Selector, java.util.IdentityHashMap<Element, Boolean>>()
+    fun descendantMatches(s: Selector, e: Element, ctx: MatchContext): Boolean {
+        val m = memo.getOrPut(s) { java.util.IdentityHashMap() }
+        m[e]?.let { return it }
+        var r = false
+        for (c in e.children) if (c is Element && (s.matches(c, ctx) || descendantMatches(s, c, ctx))) { r = true; break }
+        m[e] = r
+        return r
+    }
 }
