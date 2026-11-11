@@ -116,4 +116,46 @@ function done() { if (order.length == 3) document.title = order.join(',') }
         while (tab.loading) { assertTrue(System.nanoTime() < end); Thread.sleep(10) }
         tab.close()
     }
+
+    @Test fun linkedStylesheetsAreFetchedOnceThoughPreloaded() {
+        val hits = java.util.concurrent.atomic.AtomicInteger()
+        val base = server { ex ->
+            if (ex.requestURI.path == "/s.css") { hits.incrementAndGet(); ex.reply("p { margin-left: 33px }", "text/css") }
+            else ex.reply("""<!doctype html><html><head><link rel="stylesheet" href="/s.css?a=1&amp;b=2"><link rel=alternate href="/x.css"></head><body><p>x</p></body></html>""")
+        }
+        val p = Page(platform, HttpClient().also { it.cacheEnabled = false })
+        p.load("$base/")
+        val t = p.layout()
+        assertEquals(1, hits.get())
+        assertEquals(33.0, t.boxes[p.doc.getElementsByTagName("p").first()]!!.x)
+        p.shutdown()
+    }
+
+    /** A page without scripts shown before its images: one layout in all when the images match the space kept for them, two when not. */
+    @Test fun earlyTreeIsKeptWhenArrivingImagesFitIt() {
+        for ((attrs, kept) in listOf("width=10 height=10" to true, "" to false)) {
+            val go = CountDownLatch(1)
+            val base = server { ex ->
+                when (ex.requestURI.path) {
+                    "/a.png" -> { go.await(10, TimeUnit.SECONDS); ex.sendResponseHeaders(200, 3); ex.responseBody.write(byteArrayOf(1, 2, 3)) }
+                    else -> ex.reply("""<!doctype html><html><head><title>t</title></head><body><p>text</p><img src="/a.png" $attrs><p>after</p></body></html>""")
+                }
+            }
+            var early: app.palladium.engine.layout.RenderTree? = null
+            val shown = CountDownLatch(1)
+            val tab = Tab(platform, HttpClient().also { it.cacheEnabled = false }, object : TabListener {
+                override fun onInvalidate(tab: Tab) { if (shown.count > 0 && tab.page.url.startsWith(base)) { early = tab.page.tree; shown.countDown() } }
+            })
+            tab.deviceWidth = 400.0
+            tab.load("$base/")
+            assertTrue(shown.await(10, TimeUnit.SECONDS))
+            go.countDown()
+            val end = System.nanoTime() + 10_000_000_000
+            while (tab.loading) { assertTrue(System.nanoTime() < end); Thread.sleep(10) }
+            val t = tab.page.tree!!
+            assertEquals(kept, t === early, "attrs '$attrs'")
+            assertEquals(10.0, t.boxes[tab.page.doc.getElementsByTagName("img").first()]!!.h)
+            tab.close()
+        }
+    }
 }

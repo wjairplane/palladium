@@ -219,6 +219,7 @@ class BoxBuilder(
             // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives
             val aw = c.getAttribute("width")?.trim()?.toDoubleOrNull(); val ah = c.getAttribute("height")?.trim()?.toDoubleOrNull()
             if (aw != null && ah != null && aw > 0 && ah > 0 && c.getAttribute("src") != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+            c.getAttribute("src")?.let { res.imageSizeGuessed(UrlUtil.resolve(doc.url, it.trim()), rb.intrinsicW!!, rb.intrinsicH!!) }
         }
         return rb
     }
