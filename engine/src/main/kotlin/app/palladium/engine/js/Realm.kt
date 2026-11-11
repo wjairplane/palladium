@@ -77,7 +77,8 @@ class Realm {
 
     // ---- job queue
     val microtasks = ArrayDeque<() -> Unit>()
-    var onUnhandledRejection: ((Any?) -> Unit)? = null
+    /** (promise, reason) for each rejection still unhandled when the host checks ([PromiseOps.checkUnhandled]). */
+    var onUnhandledRejection: ((JSObject, Any?) -> Unit)? = null
     var hostImport: ((String, String) -> JSObject)? = null
     var hostImportMeta: ((String) -> JSObject)? = null
     var console: ((String, String) -> Unit)? = null
@@ -91,8 +92,14 @@ class Realm {
     fun makeError(proto: JSObject, msg: String): JSObject {
         val e = JSError(proto)
         e.defineData("message", msg, PWC)
-        e.defineData("stack", "${(JS.getSimple(proto, "name") as? String) ?: "Error"}: $msg\n    at <anonymous>", PWC)
+        setStack(e, "${(JS.getSimple(proto, "name") as? String) ?: "Error"}: $msg")
         return e
+    }
+    /** `stack` as V8 writes it: [head], then one "    at fn (file:line:col)" line per frame. */
+    fun setStack(e: JSObject, head: String) {
+        val t = vm.jsStack()
+        if (e is JSError) e.trace = t
+        e.defineData("stack", head + if (t.isEmpty()) "\n    at <anonymous>" else t.joinToString("") { "\n    at $it" }, PWC)
     }
     fun makeException(proto: JSObject, msg: String) = JSException(makeError(proto, msg))
     fun typeError(msg: String) = makeException(typeErrorProto, msg)
@@ -248,9 +255,8 @@ class Realm {
             val prev = enter(this)
             try {
                 if (n and 15 == 0) checkInterrupt()
-                job()
-            } catch (e: JSException) { reportError(e.value) }
-            catch (e: ScriptTerminated) { microtasks.clear(); throw e }   // a killed promise chain must not restart on the next drain
+                isolate { job() }
+            } catch (e: ScriptTerminated) { microtasks.clear(); throw e }   // a killed promise chain must not restart on the next drain
             finally { leave(prev) }
         }
     }
@@ -274,6 +280,20 @@ class Realm {
     }
     var errorReporter: ((Any?) -> Unit)? = null
     fun reportError(v: Any?) { errorReporter?.invoke(v) ?: System.err.println("Uncaught ${JSException.describe(v)}") }
+    /** Told about engine faults (Kotlin exceptions from running script) that [isolate] kept from ending the whole task. */
+    var internalErrorReporter: ((Throwable) -> Unit)? = null
+    fun reportInternal(e: Throwable) { internalErrorReporter?.invoke(e) ?: System.err.println("Engine fault in script: $e") }
+    /**
+     * Run one callback among several (an event listener, a microtask, an observer callback): an uncaught JS error is reported,
+     * and so is an engine fault, so the callbacks after it still run. Termination and out of memory still end the whole task.
+     */
+    inline fun isolate(body: () -> Unit) {
+        try { body() }
+        catch (e: JSException) { reportError(e.value) }
+        catch (e: ScriptTerminated) { throw e }
+        catch (e: OutOfMemoryError) { throw e }
+        catch (e: Throwable) { reportInternal(e) }
+    }
 
     /** Await semantics: resolve value as promise then call back. */
     fun awaitValue(v: Any?, onOk: (Any?) -> Unit, onErr: (Any?) -> Unit) = promiseOps.awaitValue(v, onOk, onErr)

@@ -73,7 +73,7 @@ class PromiseOps(val r: Realm) {
     fun checkUnhandled() {
         if (unhandled.isEmpty()) return
         val list = unhandled.toList(); unhandled.clear()
-        for (p in list) if (!p.handled) r.onUnhandledRejection?.invoke(p.result)
+        for (p in list) if (!p.handled) r.onUnhandledRejection?.invoke(p, p.result)
     }
 
     fun newCapability(): PromiseCapability {

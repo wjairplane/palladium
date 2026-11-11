@@ -46,8 +46,30 @@ class FunctionCode(
     var hasSimpleParams = true
     var usesThis = false
     var fileName = "script"
+    /** The whole script's source text (shared, not copied) and call sites as (pc after the call op, callee start, callee end) in it: error messages only. */
+    var script: String? = null
+    var callSites: IntArray = EMPTY
     override fun toString() = "FunctionCode($name)"
-    fun lineAt(pc: Int): Int { var line = 0; var i = 0; while (i + 1 < lines.size && lines[i] <= pc) { line = lines[i + 1]; i += 2 }; return line }
+    /** [lines] holds (pc, line, col) triples in pc order: the source position of the code from that pc on. Read only for error reports. */
+    private fun posIndex(pc: Int): Int { var lo = 0; var hi = lines.size / 3 - 1; var best = -1; while (lo <= hi) { val m = (lo + hi) ushr 1; if (lines[m * 3] <= pc) { best = m; lo = m + 1 } else hi = m - 1 }; return best }
+    fun lineAt(pc: Int): Int = posIndex(pc).let { if (it < 0) 0 else lines[it * 3 + 1] }
+    fun colAt(pc: Int): Int = posIndex(pc).let { if (it < 0) 0 else lines[it * 3 + 2] }
+    /** Source text of the callee of the call op ending at [pcAfter] ("el.replaceChildren"), shortened; null if unknown. */
+    fun calleeText(pcAfter: Int): String? {
+        val src = script ?: return null
+        var i = 0
+        while (i + 2 < callSites.size) {
+            if (callSites[i] == pcAfter) {
+                val a = callSites[i + 1]; val b = callSites[i + 2]
+                if (a < 0 || b > src.length || a >= b) return null
+                val t = src.substring(a, b).replace(Regex("\\s+"), " ")
+                return if (t.length > 60) t.take(57) + "..." else t
+            }
+            i += 3
+        }
+        return null
+    }
+    companion object { private val EMPTY = IntArray(0) }
 }
 
 class TemplateSite(val cooked: List<String?>, val raw: List<String>) { var cached: JSObject? = null }
