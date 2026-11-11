@@ -30,6 +30,8 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     override var events: ScriptLayoutEvents? = null
     /** How many private layouts scripts have caused (a diagnostic: reads between mutations must not add to it). */
     @Volatile var layouts = 0; private set
+    /** Their total time. */
+    @Volatile var layoutNanos = 0L; private set
     private var cache: RenderTree? = null
     private var cacheVersion = -1
     private var cacheKey = ""
@@ -57,7 +59,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sheets(), useEmbedded = false) }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
-        cache = t; cacheVersion = v; cacheKey = key; layouts++
+        cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
         t
     }
 

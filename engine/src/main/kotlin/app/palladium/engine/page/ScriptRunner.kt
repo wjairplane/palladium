@@ -161,6 +161,9 @@ class ScriptRunner(private val page: Page) {
         submit(timeoutMs + 1000) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
         // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
         if (!stopped) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000) {}
+        val tm = page.timing
+        tm.scriptsMs = (System.nanoTime() - t0) / 1_000_000; tm.forcedLayouts = layoutBridge.layouts; tm.forcedLayoutMs = layoutBridge.layoutNanos / 1_000_000
+        tm.scriptFetchWaitMs = fetchWaitNanos / 1_000_000
         page.platform.log("scripts: ${summary(t0)}")
     }
 
@@ -390,9 +393,19 @@ class ScriptRunner(private val page: Page) {
         val h = host ?: return; val r = realm ?: return
         val prev = h.currentScript
         h.currentScript = e
+        val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
         try { guarded(SCRIPT_BUDGET_MS, name) { r.runScript(code, name) } } finally { h.currentScript = prev }
         nRun++
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        if (ms >= SLOW_SCRIPT_MS && ++nSlow <= MAX_SLOW_LINES) {
+            val n = layoutBridge.layouts - l0
+            page.platform.log("js: slow script ${if (name.length > 100) name.take(70) + "..." + name.takeLast(20) else name}: $ms ms" + if (n > 0) " ($n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms)" else "")
+        }
+        if (loadDeadline != 0L) page.onScriptProgress?.invoke(nRun, maxOf(nRun, nFound - nSkippedType))
     }
+    private var nSlow = 0
+    /** Time the script thread spent waiting for script downloads during the load. */
+    private var fetchWaitNanos = 0L
 
     private fun fire(r: Realm, h: DomBindings.Host, type: String, target: JSObject, state: String) {
         h.readyState = state
@@ -426,6 +439,7 @@ class ScriptRunner(private val page: Page) {
     /** Wait (on the script thread) for a fetch until [deadline] (nanoTime, 0 = none); null if it timed out or the page stopped. */
     private fun awaitFetch(f: Future<Fetched>?, url: String, deadline: Long): Fetched? {
         if (f == null) return null
+        if (!f.isDone) { val w0 = System.nanoTime(); try { f.get(if (deadline == 0L) 60_000L else maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) } catch (e: Exception) {}; fetchWaitNanos += System.nanoTime() - w0 }
         return try { f.get(if (deadline == 0L) 60_000L else maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) }
         catch (e: TimeoutException) { deadlineHit = true; page.platform.log("js: gave up waiting for $url (load deadline)"); null }
         catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }
@@ -512,7 +526,8 @@ class ScriptRunner(private val page: Page) {
                     else if (!wait || dynQueue.isEmpty()) break
                     else {
                         val left = (deadline - System.nanoTime()) / 1_000_000
-                        if (left <= 0 || (try { arrivals.poll(left, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }) == null) break
+                        val w0 = System.nanoTime()
+                        if (left <= 0 || (try { arrivals.poll(left, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }).also { fetchWaitNanos += System.nanoTime() - w0 } == null) break
                         continue
                     }
                 }
@@ -849,6 +864,9 @@ class ScriptRunner(private val page: Page) {
         const val CLICK_QUEUE_MS = 300L
         /** Longest a click handler may run (the tap's default action waits for it). */
         const val CLICK_BUDGET_MS = 1000L
+        /** A load script taking this long gets a `js: slow script` line (at most [MAX_SLOW_LINES] per page). */
+        const val SLOW_SCRIPT_MS = 200L
+        const val MAX_SLOW_LINES = 10
         /** Fires the click timeouts: one daemon thread for all pages, so nothing waits for an answer from the script thread. */
         private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-timeout").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
     }

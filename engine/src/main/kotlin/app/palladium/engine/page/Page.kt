@@ -72,6 +72,17 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     private val cssFetches = ConcurrentHashMap<String, Future<Stylesheet>>()   // in flight or done: a sheet still loading is waited for, not fetched again
     var onInvalidate: (() -> Unit)? = null
     @Volatile var dirty = true
+    /** Where the load spent its time (the `load:` log line). */
+    val timing = LoadTiming()
+    /** Live pages: the load's scripts ran [done] of [total] scripts known so far (script thread). */
+    var onScriptProgress: ((done: Int, total: Int) -> Unit)? = null
+    /**
+     * Live pages: called on the loading thread once the DOM is parsed and styled, just before the page's scripts run, so the host can
+     * show it while they run (as browsers do with slow scripts). Not called for a page without scripts.
+     */
+    var onBeforeScripts: (() -> Unit)? = null
+    /** Set while the load's scripts run: an image arriving then doesn't ask for a relayout of a page shown early (the load ends with one). */
+    @Volatile private var inLoad = false
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
     /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
@@ -111,7 +122,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val headers = HashMap<String, String>()
         if (contentType != null) headers["Content-Type"] = contentType
         this.referrer = referrer ?: ""
+        val t0 = System.nanoTime()
         val resp = http.fetch(Request(target, method, headers, body, referrer))
+        timing.netMs = (System.nanoTime() - t0) / 1_000_000
         loadResponse(resp)
         return resp
     }
@@ -129,7 +142,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun loadHtml(html: String, baseUrl: String) {
         url = baseUrl
+        val t0 = System.nanoTime()
         doc = Html.parse(html, baseUrl, scripting = javascriptEnabled)
+        timing.parseMs = (System.nanoTime() - t0) / 1_000_000
         afterParse()
     }
 
@@ -139,15 +154,21 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         scripts?.shutdown(); scripts = null; cssCache.clear(); cssFetches.clear()
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
-            if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) collectStylesheets()
+            val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
+            if (hasScripts) { collectStylesheets(); title = titleText(); onBeforeScripts?.invoke() }
             // assigned before running, so shutdown() can reach scripts that are still loading
-            val sr = ScriptRunner(this); scripts = sr; sr.run(scriptTimeoutMs)
+            val sr = ScriptRunner(this); scripts = sr
+            inLoad = true
+            try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
         } else platform.log("scripts: off")   // so a log without script lines still says why
-        title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+        title = titleText()
         collectStylesheets()
+        val t0 = System.nanoTime()
         prefetchImages()
+        timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
+    private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
 
     private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
 
@@ -177,12 +198,16 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 entries.add(f to (e.getAttribute("media") ?: ""))
             }
         }
-        val deadline = System.nanoTime() + CSS_WAIT_MS * 1_000_000
+        val start = System.nanoTime()
+        val deadline = start + CSS_WAIT_MS * 1_000_000
+        try { waitSheets(entries, out, deadline) } finally { timing.stylesMs += (System.nanoTime() - start) / 1_000_000 }
+        synchronized(this) { sheets.clear(); sheets.addAll(out) }   // swapped in one go: a script's forced layout never sees a half-filled list
+        platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
+    }
+    private fun waitSheets(entries: List<Pair<Future<Stylesheet>, String>>, out: ArrayList<Pair<Stylesheet, String>>, deadline: Long) {
         for ((f, media) in entries) try { out.add(f.get(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) to media) }
             catch (e: InterruptedException) { Thread.currentThread().interrupt(); break }
             catch (e: Exception) { platform.log("css: $e") }
-        synchronized(this) { sheets.clear(); sheets.addAll(out) }   // swapped in one go: a script's forced layout never sees a half-filled list
-        platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
 
     private fun fetchCss(abs: String, depth: Int): Stylesheet? {
@@ -278,7 +303,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     // ------------------------------------------------------------------ Resources / PaintHost
     override fun image(url: String): ImageInfo? {
         val v = images[url]
-        if (v == null) { pool.submit { if (loadImage(url) != null) { dirty = true; onInvalidate?.invoke() } }; images.putIfAbsent(url, MISSING_PENDING) }
+        if (v == null) { try { pool.submit { if (loadImage(url) != null && !inLoad) { dirty = true; onInvalidate?.invoke() } } } catch (e: RejectedExecutionException) {}; images.putIfAbsent(url, MISSING_PENDING) }
         return v as? ImageInfo
     }
     private object MISSING_PENDING

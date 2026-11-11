@@ -37,14 +37,17 @@ interface TabListener {
      * must never wait for the tab: run [action] on the thread that drives the tab (the app posts it to the UI thread). Default: now.
      */
     fun onScriptAction(tab: Tab, action: () -> Unit) = action()
+    /** [Tab.progress] changed during a load (from the loader or the script thread). */
+    fun onProgress(tab: Tab) {}
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
     @Volatile var page: Page = newPage()
     val history = ArrayList<HistoryEntry>()
     var index = -1
-    var loading = false
-    var progress = 0
+    @Volatile var loading = false
+    @Volatile var progress = 0
+        set(v) { if (field != v) { field = v; listener?.onProgress(this) } }
     var private = false
     var searchTemplate = "https://html.duckduckgo.com/html/?q=%s"
     var deviceWidth = 400.0; var deviceHeight = 800.0
@@ -159,8 +162,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         current = loader.submit {
             var loaded: Page? = null
             try {
+                val t0 = System.nanoTime()
+                fun since() = (System.nanoTime() - t0) / 1_000_000
                 val p = newPage().also { loaded = it; loadingPage = it }
                 p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
+                // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
+                p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
+                p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
                 val resp: Response
                 if (scheme == "file") {
                     val f = java.io.File(java.net.URI(url))
@@ -169,6 +177,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
                     resp = http.fetch(Request(url, method, headers, body, referrer ?: cur))
                 }
+                p.timing.netMs = since()
                 if (gen != generation) return@submit
                 val mt = resp.mimeType
                 val disp = resp.header("content-disposition")
@@ -181,14 +190,16 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     listener?.onLoadFinished(this)
                     return@submit
                 }
-                progress = 40
+                progress = 25
                 p.loadResponse(resp)
                 if (gen != generation) return@submit
                 // the final URL (after redirects), unless the page's scripts already changed it (their pushState/replaceState edit the entries)
                 entry?.let { if (p.url == resp.url) it.url = resp.url; it.title = p.title.ifEmpty { resp.url }; it.docId = p.id }
-                progress = 70
+                progress = 85
+                val l0 = System.nanoTime()
                 p.layout()
-                page.shutdown()
+                p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
+                if (page !== p) page.shutdown()
                 page = p; loadingPage = null; p.setScriptsVisible(visible)
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
@@ -196,6 +207,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.dirty = true
                 if (gen != generation) return@submit
                 loading = false; progress = 100
+                platform.log(p.timing.line(since()))
                 listener?.onLoadFinished(this)
                 listener?.onInvalidate(this)
                 val frag = resp.url.substringAfter('#', "")
@@ -216,6 +228,23 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
         }
+    }
+
+    /**
+     * Live pages: show [p] (styled, before its scripts run) in place of the old page while its load goes on, so a page with slow
+     * scripts doesn't keep the old one on screen. Its scripts then run on the shown page; the load ends with a full layout as before.
+     */
+    private fun showEarly(p: Page): Boolean {
+        progress = 35
+        if (p.doc.body == null) return false
+        val t0 = System.nanoTime()
+        try { p.layout() } catch (e: Exception) { return false }
+        p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
+        val old = page
+        page = p; p.setScriptsVisible(visible)
+        if (old !== p) old.shutdown()
+        listener?.onInvalidate(this)
+        return true
     }
 
     /** Scroll position of the view, reported by the UI; the page forwards changes to its scripts (scrollY, `scroll` events). */
