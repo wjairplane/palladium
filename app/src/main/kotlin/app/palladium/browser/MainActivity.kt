@@ -49,6 +49,7 @@ class MainActivity : Activity(), TabListener {
     private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false } }
     private val main = Handler(Looper.getMainLooper())
 
+    private val pendingCookies = java.util.concurrent.atomic.AtomicReference<List<Cookie>?>()
     private val tabs = ArrayList<Tab>()
     private var current: Tab? = null
 
@@ -73,7 +74,8 @@ class MainActivity : Activity(), TabListener {
         CrashReporter.install(this)
         store = Store(this)
         restoreCookies()
-        cookies.persist = { list -> main.post { persistCookies(list.toList()) } }
+        // every cookie a response sets calls this (on fetch threads): keep only the newest list and write it once from the UI thread
+        cookies.persist = { list -> if (pendingCookies.getAndSet(list) == null) main.post { pendingCookies.getAndSet(null)?.let { persistCookies(it) } } }
         buildUi()
         val saved = store.savedTabs()
         val initial = intentUrl(intent)
@@ -511,6 +513,11 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     override fun onInvalidate(tab: Tab) {
         if (!invalidatePosted.compareAndSet(false, true)) return
         main.post { invalidatePosted.set(false); if (current != null) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    }
+    private val progressPosted = java.util.concurrent.atomic.AtomicBoolean()
+    override fun onProgress(tab: Tab) {
+        if (!progressPosted.compareAndSet(false, true)) return
+        main.post { progressPosted.set(false); current?.let { t -> progress.visibility = if (t.loading) View.VISIBLE else View.GONE; progress.progress = t.progress } }
     }
     override fun onOpenInNewTab(tab: Tab, url: String) = ui { newTab(url, private = tab.private) }
     override fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) = ui { download(url, mime, disposition) }
