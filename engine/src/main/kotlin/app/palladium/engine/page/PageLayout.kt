@@ -53,8 +53,10 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         cache?.let { if (cacheVersion == doc.version && cacheKey == key && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
         val v = doc.version
+        val t0 = System.nanoTime()
         val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sheets(), useEmbedded = false) }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
+            finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++
         t
     }

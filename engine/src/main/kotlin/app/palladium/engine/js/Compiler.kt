@@ -207,7 +207,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             bindPseudo("arguments", Op.CREATE_ARGUMENTS)
             for (v in fs.vars.values) if (v.name.startsWith("%fnname:")) {}
         }
-        if (fn.isExpression && fn.name != null) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
+        if (fn.isExpression && fn.name != null && !fn.nameInferred) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
         // lexical TDZ
         initLexicals(fs)
         // parameters

@@ -103,4 +103,10 @@ class PM { #n = 2; #m() { return this.#n * 10 } get #g() { return this.#n + 1 } 
 eq(new PM().run(), [50, 6, 's', true], 'private methods'); eq(new PM().run()[0] + new PM().run()[0], 100, 'private methods per instance');
 class PMD extends PM { #k() { return 'k' } k(){ return this.#k() + this.run()[0] } } eq(new PMD().k(), 'k50', 'private methods in subclass');
 throws(() => PM.prototype.run.call({}), TypeError, 'private method on foreign object');
+// an inferred name binds nothing inside the function (jQuery's Deferred: promise = { promise: function () { ... promise ... } })
+var promiseLike = { promiseLike: function () { return typeof promiseLike }, other: function () { return typeof other } }; eq([promiseLike.promiseLike(), promiseLike.other()], ['object', 'undefined'], 'inferred names bind nothing');
+var reassigned = function () { return reassigned === 2 }; var keep = reassigned; reassigned = 2; eq(keep(), true, 'inferred name of an assigned function');
+var named = function inner() { return typeof inner }; eq(named(), 'function', 'named function expression binding');
+// `in` inside a function body or brackets within a for head (core-js: for (var f = function () { 'x' in o }; ...))
+for (var inFn = function (o) { return 'a' in o }, inArr = ['a' in {a: 1}], k = 0; k < 1; k++) eq([inFn({a: 1}), inArr[0]], [true, true], 'in within for head');
 done();
