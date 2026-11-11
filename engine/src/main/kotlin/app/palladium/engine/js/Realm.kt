@@ -347,9 +347,11 @@ class Realm {
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
         try {
-            val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
-            val an = Analyzer(prog); an.run()
-            val code = try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+            val code = CompiledScripts.get(fileName, src) {
+                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+                val an = Analyzer(prog); an.run()
+                try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+            }
             return vm.runProgram(code, global)
         } finally { leave(prev) }
     }
@@ -360,4 +362,36 @@ class Realm {
         runMicrotasks()
         return v
     }
+}
+
+/**
+ * Compiled scripts kept for the session, by file name and source: the same library on the next page (a site's framework bundle,
+ * Wikipedia's startup module) or the page loaded again isn't parsed and compiled again. Compiled code holds no realm state (a
+ * tagged template's object is per realm), so pages share it. Small scripts and ones that call eval aren't kept; bounded by
+ * [MAX_CHARS] of source, least recently used first out.
+ */
+object CompiledScripts {
+    const val MIN_CHARS = 4096
+    var MAX_CHARS = 3_000_000L
+    private class Key(val name: String, val src: String) {
+        override fun hashCode() = name.hashCode() * 31 + src.hashCode()
+        override fun equals(other: Any?) = other is Key && other.src.length == src.length && other.name == name && other.src == src
+    }
+    private val map = LinkedHashMap<Key, FunctionCode>(16, 0.75f, true)
+    private var chars = 0L
+    @Volatile var hits = 0; private set
+
+    fun get(name: String, src: String, compile: () -> FunctionCode): FunctionCode {
+        if (src.length < MIN_CHARS || src.length > MAX_CHARS / 4 || src.contains("eval(")) return compile()
+        val k = Key(name, src)
+        synchronized(this) { map[k]?.let { hits++; return it } }
+        val code = compile()
+        synchronized(this) {
+            if (map.put(k, code) == null) chars += src.length
+            val it = map.entries.iterator()
+            while (chars > MAX_CHARS && it.hasNext()) { chars -= it.next().key.src.length; it.remove() }
+        }
+        return code
+    }
+    fun clear() = synchronized(this) { map.clear(); chars = 0 }
 }

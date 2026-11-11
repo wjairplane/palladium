@@ -549,7 +549,7 @@ class VM(val realm: Realm) {
                     if (cur !== TDZ) throw realm.referenceError("Super constructor may only be called once")
                     ctorFrame(f).thisVal = f.stack[f.sp - 1]
                 }
-                Op.TEMPLATE -> { val site = consts[code[pc++]] as TemplateSite; f.push(site.cached ?: realm.templateObject(site).also { site.cached = it }) }
+                Op.TEMPLATE -> { val site = consts[code[pc++]] as TemplateSite; val c = site.cached; f.push(if (c != null && site.cachedRealm === realm) c else realm.templateObject(site).also { site.cached = it; site.cachedRealm = realm }) }
                 Op.REGEXP -> { val site = consts[code[pc++]] as RegexSite; f.pc = pc; f.push(realm.newRegExp(site.pattern, site.flags)) }
 
                 Op.GET_ASYNC_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getAsyncIterator(o) }
