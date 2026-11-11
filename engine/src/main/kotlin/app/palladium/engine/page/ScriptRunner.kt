@@ -56,6 +56,10 @@ class ScriptRunner(private val page: Page) {
     private var horizon = 0L       // deterministic mode: how far virtual time may run; only load and clicks move it
     /** Event tasks that arrived while the page was hidden; run when it shows again (each kind is coalesced at its source). */
     private val held = ArrayList<() -> Unit>()
+    /** Tasks page scripts themselves queued (observer checks after a DOM change): they run right after the current callback, before the next timer. */
+    private val soon = ArrayDeque<() -> Unit>()
+    private var inSoon = false
+    private var scriptThread: Thread? = null
     private var lastInvalidate = Long.MIN_VALUE / 2
     private var pump: ScheduledFuture<*>? = null
     private var loadDeadline = 0L  // nanoTime by which the page's initial scripts must all be done; 0 = none
@@ -77,12 +81,15 @@ class ScriptRunner(private val page: Page) {
      */
     fun runEvent(task: () -> Unit) {
         if (stopped) return
+        if (Thread.currentThread() === scriptThread) { soon.add(task); return }
         try { executor.execute { if (visible) runTask(task) else held.add(task) } } catch (e: RejectedExecutionException) {}
     }
-    private fun runTask(task: () -> Unit) {
-        val r = realm ?: return
-        guarded(CALLBACK_BUDGET_MS, "event") { task(); r.runMicrotasks() }
-        afterTask()
+    private fun runTask(task: () -> Unit) { execTask(task); afterTask() }
+    private fun execTask(task: () -> Unit) { val r = realm ?: return; guarded(CALLBACK_BUDGET_MS, "event") { task(); r.runMicrotasks() } }
+    private fun runSoon() {
+        if (inSoon) return
+        inSoon = true
+        try { while (!stopped) execTask(soon.removeFirstOrNull() ?: break) } finally { inSoon = false }
     }
 
     /**
@@ -90,6 +97,7 @@ class ScriptRunner(private val page: Page) {
      * changed; a deterministic one runs the timers due before its horizon at once (see [horizon]) and marks the page dirty.
      */
     private fun afterTask() {
+        runSoon()
         if (stopped) return
         if (page.liveScripts) { noteChanges(); rearm(); return }
         drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20)
@@ -193,6 +201,7 @@ class ScriptRunner(private val page: Page) {
         val r = realm ?: return
         if (stopped) return
         synchronized(page) {
+            scriptThread = Thread.currentThread()
             val prev = Realm.enter(r)
             val remaining = if (loadDeadline != 0L) maxOf((loadDeadline - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
             r.setBudget(minOf(ms, remaining))
@@ -210,7 +219,7 @@ class ScriptRunner(private val page: Page) {
     private fun outOfMemory(what: String) {
         stopped = true; live = false
         realm?.interrupted = true
-        timers.clear(); frames.clear(); pending.clear(); held.clear(); hasPending = false
+        timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
         realm = null; host = null
         pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
         page.platform.log("js: $what: out of memory, page scripts stopped")
@@ -247,6 +256,7 @@ class ScriptRunner(private val page: Page) {
         fire(r, h, "load", target = r.global, state = "complete")
         if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
         else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }
+        runSoon()
         seenVersion = page.doc.version   // from here on, DOM changes ask for a redraw
     }
 
@@ -351,6 +361,7 @@ class ScriptRunner(private val page: Page) {
         val deadline = until
         var ran = 0
         while (!stopped) {
+            runSoon()
             dropCancelled()
             val t = timers.peek()
             val tAt = t?.at ?: Long.MAX_VALUE
@@ -383,6 +394,7 @@ class ScriptRunner(private val page: Page) {
         if (stopped || !live || !visible) return
         val sliceEnd = System.nanoTime() + SLICE_NANOS
         while (!stopped && visible) {
+            runSoon()
             dropCancelled()
             val now = realMs()
             val t = timers.peek()
@@ -392,6 +404,7 @@ class ScriptRunner(private val page: Page) {
             noteChanges()
             if (System.nanoTime() > sliceEnd) break
         }
+        runSoon()
         noteChanges()
         maybeInvalidate()
         rearm()
