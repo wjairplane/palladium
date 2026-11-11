@@ -27,7 +27,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * is complete and repeatable, and then [startLive] hands the rest to a real-time loop on the same thread that fires
  * timers at wall-clock times until [shutdown]. `Date.now()` and `performance.now()` follow the same clock in both modes
  * (virtual jumps count as elapsed time). Page scripts run holding the page's monitor, so layout (also `@Synchronized`)
- * never sees the DOM mid-change. Still missing: modules, document.write.
+ * never sees the DOM mid-change. Page events (scroll, resize, media query changes, observer checks: see [PageLayout]) run
+ * on the same thread under the same rules ([runEvent]). Still missing: modules, scripts inserted by document.write.
  */
 class ScriptRunner(private val page: Page) {
     private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?, val nesting: Int) { var runs = 0 }
