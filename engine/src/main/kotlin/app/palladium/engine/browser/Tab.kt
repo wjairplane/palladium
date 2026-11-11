@@ -61,11 +61,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     val canGoBack get() = index > 0
     val canGoForward get() = index < history.size - 1
 
-    /** False while the tab is in the background or the app isn't on screen: its page's timers wait. */
+    /**
+     * False while the tab is in the background or the app isn't on screen: its page's timers wait. Set from the UI thread without a
+     * lock: both this and the loader's page swap write their field and then read the other's (both volatile), so whichever runs
+     * second applies the current value to the new page.
+     */
     @Volatile var visible = true
-        set(v) { synchronized(swap) { field = v; page.setScriptsVisible(v) } }
-    /** Held while the loader swaps a new page in and while [visible] changes, so a change made meanwhile reaches the new page. */
-    private val swap = Any()
+        set(v) { field = v; page.setScriptsVisible(v) }
     /** True while the page's scripts still have timers or animation frames pending. */
     val scriptsBusy: Boolean get() = page.scriptsBusy
     /** Stops the page's scripts (timers, animation frames, a runaway loop). The page stays as it is until reloaded. */
@@ -80,7 +82,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.onHistoryGo = { n -> fromScript(p) { go(n) } }
     }
 
-    /** Requests from page [p]'s scripts reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
+    /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
     private fun fromScript(p: Page, action: () -> Unit) {
         val guarded = { if (p === page || p === loadingPage) action() }
         val l = listener
@@ -187,7 +189,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 progress = 70
                 p.layout()
                 page.shutdown()
-                synchronized(swap) { page = p; loadingPage = null; p.setScriptsVisible(visible) }
+                page = p; loadingPage = null; p.setScriptsVisible(visible)
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 p.prefetchCssImages(4000)
@@ -248,11 +250,25 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     // ------------------------------------------------------------------ interaction
     var focused: Element? = null
 
-    /** Handle a tap on [node]; returns true if handled (navigation, control interaction). */
-    fun click(node: Node?): Boolean {
-        val v = page.doc.version
-        if (page.dispatchClick(node)) { if (page.doc.version != v) relayout(); return true }
-        if (page.doc.version != v) relayout()
+    /**
+     * Handle a tap on [node] without waiting for page scripts: they get the click first, and its default action (follow a link,
+     * toggle a control, focus a field) runs when they answer, through [TabListener.onScriptAction] (the app's UI thread), unless
+     * a listener called preventDefault or the tab moved to another page meanwhile. [done] then gets true if the tap was handled.
+     */
+    fun click(node: Node?, done: ((Boolean) -> Unit)? = null) {
+        val p = page
+        val v = p.doc.version
+        p.dispatchClickAsync(node) { prevented ->
+            fromScript(p) {
+                if (p.doc.version != v) relayout()
+                val handled = prevented || activate(node)
+                done?.invoke(handled)
+            }
+        }
+    }
+
+    /** The default action of a tap on [node]; true if it did something (navigation, control interaction). */
+    private fun activate(node: Node?): Boolean {
         var n: Node? = node
         var label: Element? = null
         while (n != null) {
@@ -291,7 +307,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         label?.let { l ->
             val forId = l.getAttribute("for")
             val ctl = if (forId != null) page.doc.getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
-            if (ctl != null) return click(ctl)
+            if (ctl != null) { click(ctl); return true }
         }
         if (focused != null) focus(null)
         return false

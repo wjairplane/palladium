@@ -292,7 +292,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
                 12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
                 13 -> { t?.stopScripts(); toast("Page scripts stopped") }
-                10 -> t?.let { val u = it.url; newTab(null).also { nt -> nt.load("data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(it), "UTF-8").replace("+", "%20")) } }
+                10 -> t?.let { src -> Thread { val data = "data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(src), "UTF-8").replace("+", "%20"); main.post { newTab(null).load(data) } }.start() }   // a big DOM takes a while to serialize: not on the UI thread
                 11 -> showSettings()
             }
             true
@@ -477,7 +477,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     // ------------------------------------------------------------------ chrome state
     private fun updateChrome() {
         val t = current ?: return
-        if (!urlBar.hasFocus()) urlBar.setText(if (t.url == "about:home") "" else t.url)
+        val shown = if (t.url == "about:home") "" else t.url
+        if (!urlBar.hasFocus() && urlBar.text.toString() != shown) urlBar.setText(shown)   // setText relays out the toolbar: only on a change
         backBtn.alpha = if (t.canGoBack) 1f else 0.35f
         fwdBtn.alpha = if (t.canGoForward) 1f else 0.35f
         reloadBtn.text = if (t.loading) "✕" else "⟳"
@@ -505,7 +506,12 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         if (tab === current) { updateChrome(); pageView.requestLayoutAsync(); pageView.invalidate(); if (tab.lastScrollY == 0.0) pageView.scrollToY(0.0) }
     }
     override fun onLoadFailed(tab: Tab, url: String, error: String) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
-    override fun onInvalidate(tab: Tab) = ui { if (tab === current) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    /** Invalidations arrive from page scripts (up to once per frame), image loads and the loader: at most one is waiting on the UI thread. */
+    private val invalidatePosted = java.util.concurrent.atomic.AtomicBoolean()
+    override fun onInvalidate(tab: Tab) {
+        if (!invalidatePosted.compareAndSet(false, true)) return
+        main.post { invalidatePosted.set(false); if (current != null) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    }
     override fun onOpenInNewTab(tab: Tab, url: String) = ui { newTab(url, private = tab.private) }
     override fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) = ui { download(url, mime, disposition) }
     override fun onExternalUrl(tab: Tab, url: String) = ui {

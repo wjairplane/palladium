@@ -112,7 +112,7 @@ class ScriptRunner(private val page: Page) {
      */
     fun runEvent(task: () -> Unit) {
         if (stopped) return
-        if (Thread.currentThread() === scriptThread) { soon.add(task); return }
+        if (Thread.currentThread() === scriptThread && inGuarded > 0) { soon.add(task); return }   // within a task: runs right after it
         try { executor.execute { if (visible) runTask(task) else held.add(task) } } catch (e: RejectedExecutionException) {}
     }
     private fun runTask(task: () -> Unit) { execTask(task); afterTask() }
@@ -228,36 +228,54 @@ class ScriptRunner(private val page: Page) {
     }
 
     /**
-     * Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault.
-     * In a live page the caller is the UI thread, so the wait is bounded: if the script thread doesn't pick the click up within
-     * [CLICK_QUEUE_MS] (a long timer callback is running) the click goes ahead without scripts; once picked up, the handler
-     * gets [CLICK_BUDGET_MS] and is then stopped. A deterministic page waits longer, including for the timers the click starts.
+     * Dispatch a click at [node] (or its nearest element) and wait for the answer: true if a listener called preventDefault.
+     * For a deterministic page (tests, the desktop tool), which waits up to 5 s for the script thread and 10 s for the handler,
+     * including the timers the click starts. A live page's host (the UI thread) must use [dispatchClickAsync] instead.
      */
     fun dispatchClick(node: Node?): Boolean {
-        val r = realm ?: return false
-        val h = host ?: return false
-        var n = node; while (n != null && n !is Element) n = n.parent
-        val target = (n ?: return false)
-        val claimed = AtomicBoolean()
-        val budget = if (page.liveScripts) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
-        val f = try { executor.submit<Boolean> {
-            if (!claimed.compareAndSet(false, true)) return@submit false
-            var prevented = false
-            guarded(budget, "click handler") {
-                val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
-                prevented = !h.hub.dispatch(h.wrap(target) as JSObject, ev)
-                r.runMicrotasks()
-            }
-            if (!page.liveScripts) horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
-            afterTask()
-            prevented
-        } } catch (e: RejectedExecutionException) { return false }
-        try { return f.get(if (page.liveScripts) CLICK_QUEUE_MS else 5000, TimeUnit.MILLISECONDS) } catch (e: TimeoutException) {} catch (e: Exception) { return false }
-        if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); return false }
-        return try { f.get(if (page.liveScripts) budget + 500 else 10_000, TimeUnit.MILLISECONDS) }
-        catch (e: TimeoutException) { page.platform.log("js: click handler still running, default action skipped"); true }
-        catch (e: Exception) { false }
+        val q = java.util.concurrent.ArrayBlockingQueue<Boolean>(1)
+        dispatchClickAsync(node) { q.offer(it) }
+        return try { q.poll(16, TimeUnit.SECONDS) ?: true } catch (e: InterruptedException) { Thread.currentThread().interrupt(); false }
     }
+
+    /**
+     * Dispatch a click at [node] without waiting: [done] gets true if a listener called preventDefault, exactly once, on the script
+     * thread or a timeout thread. If the script thread doesn't pick the click up within [CLICK_QUEUE_MS] (a long callback is
+     * running, a forced layout holds the page) the click goes ahead without page scripts ([done] (false)); once picked up, the handler
+     * gets [CLICK_BUDGET_MS], and if no answer has come [CLICK_QUEUE_MS] + budget + 500 ms after the tap the default action is
+     * skipped ([done] (true)). A deterministic page waits 5 s and 10 s instead, and runs the timers the click starts.
+     */
+    fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) {
+        val r = realm; val h = host
+        var n = node; while (n != null && n !is Element) n = n.parent
+        val target = n
+        if (r == null || h == null || target == null || stopped) { done(false); return }
+        val claimed = AtomicBoolean(); val answered = AtomicBoolean()
+        fun answer(prevented: Boolean) { if (answered.compareAndSet(false, true)) done(prevented) }
+        val live = page.liveScripts
+        val budget = if (live) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
+        try { executor.execute {
+            if (!claimed.compareAndSet(false, true)) return@execute
+            var prevented = false
+            try {
+                guarded(budget, "click handler") {
+                    val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
+                    prevented = !h.hub.dispatch(h.wrap(target) as JSObject, ev)
+                    r.runMicrotasks()
+                }
+                if (!live) horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
+                afterTask()
+            } finally { answer(prevented) }
+        } } catch (e: RejectedExecutionException) { answer(false); return }
+        val queueMs = if (live) CLICK_QUEUE_MS else 5000L
+        try {
+            timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); answer(false) } }, queueMs, TimeUnit.MILLISECONDS)
+            timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler still running, default action skipped"); answer(true) } }, queueMs + (if (live) budget + 500 else 10_000L), TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {}
+    }
+
+    /** Nesting of [guarded] on the script thread: an event posted from inside a task joins [soon]; posted between tasks it is queued. */
+    private var inGuarded = 0
 
     /** What the script thread is running now (a script's URL, "timer", "click handler"...): named in error lines. */
     private var task = ""
@@ -270,7 +288,7 @@ class ScriptRunner(private val page: Page) {
         val r = realm ?: return
         if (stopped) return
         synchronized(page) {
-            scriptThread = Thread.currentThread()
+            scriptThread = Thread.currentThread(); inGuarded++
             val prev = Realm.enter(r)
             val prevTask = task; task = what
             val remaining = if (loadDeadline != 0L) maxOf((loadDeadline - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
@@ -281,7 +299,7 @@ class ScriptRunner(private val page: Page) {
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
-            finally { r.clearBudget(); Realm.leave(prev); task = prevTask }
+            finally { r.clearBudget(); Realm.leave(prev); task = prevTask; inGuarded-- }
         }
     }
 
@@ -829,7 +847,9 @@ class ScriptRunner(private val page: Page) {
         const val SLICE_NANOS = 12_000_000L
         /** A click waits at most this long for the script thread to become free, then goes ahead without page scripts. */
         const val CLICK_QUEUE_MS = 300L
-        /** Longest a click handler may run: the UI thread waits for it (Android reports an unresponsive app after 5 s). */
+        /** Longest a click handler may run (the tap's default action waits for it). */
         const val CLICK_BUDGET_MS = 1000L
+        /** Fires the click timeouts: one daemon thread for all pages, so nothing waits for an answer from the script thread. */
+        private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-timeout").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
     }
 }

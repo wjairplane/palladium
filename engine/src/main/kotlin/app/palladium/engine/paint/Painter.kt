@@ -150,6 +150,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val cm = filterMatrix(s.filter)
         val blur = filterBlur(s.filter)
         val alpha = s.opacity * filterOpacity(s.filter)
+        // a mask clears everything outside the border box anyway (mask-clip): clipping first keeps the layer that small (a GPU canvas sizes it by the clip)
+        if (s.masks.isNotEmpty()) g.clipRect(0.0, 0.0, b.w, b.h)
         if (alpha < 1.0 || cm != null || blur > 0 || s.masks.isNotEmpty()) { g.saveLayer(alpha, cm, blur); layer = true }
         val layers = collectLayers(b)
         val neg = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) < 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
