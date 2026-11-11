@@ -198,7 +198,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 entry?.let { if (p.url == resp.url) it.url = resp.url; it.title = p.title.ifEmpty { resp.url }; it.docId = p.id }
                 progress = 85
                 val l0 = System.nanoTime()
-                p.layout()
+                if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
+                else p.layout()
                 p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
                 if (page !== p) page.shutdown()
                 page = p; loadingPage = null; p.setScriptsVisible(visible)

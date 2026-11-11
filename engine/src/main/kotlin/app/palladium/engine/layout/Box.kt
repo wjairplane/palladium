@@ -44,6 +44,8 @@ class ImageInfo(val width: Double, val height: Double, val handle: Any?)
 
 interface Resources {
     fun image(url: String): ImageInfo?
+    /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
+    fun imageSizeGuessed(url: String, w: Double, h: Double) {}
 }
 
 object NoResources : Resources { override fun image(url: String): ImageInfo? = null }
