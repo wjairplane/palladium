@@ -19,8 +19,13 @@ class LoadTiming {
     @Volatile var earlyLayoutMs = 0L
     /** Until the page was first shown (painted before its scripts finished), 0 if it was only shown at the end. */
     @Volatile var firstShownMs = 0L
+    /** System.nanoTime() when the load started (0: not a tab load). */
+    @Volatile var startNanos = 0L
+    /** Until the host first painted a frame with text or an image of this page (first contentful paint), 0 if not yet. */
+    @Volatile var firstContentMs = 0L
 
     fun line(totalMs: Long): String = "load: net $netMs ms, parse $parseMs ms, styles $stylesMs ms, scripts $scriptsMs ms " +
         "($forcedLayouts forced layouts $forcedLayoutMs ms, $scriptFetchWaitMs ms waiting for script downloads), images $imagesMs ms, layout $layoutMs ms" +
-        (if (firstShownMs > 0) ", first shown at $firstShownMs ms (its layout $earlyLayoutMs ms)" else "") + ", total $totalMs ms"
+        (if (firstShownMs > 0) ", first shown at $firstShownMs ms (its layout $earlyLayoutMs ms)" else "") +
+        (if (firstContentMs > 0) ", first content painted at $firstContentMs ms" else "") + ", total $totalMs ms"
 }
