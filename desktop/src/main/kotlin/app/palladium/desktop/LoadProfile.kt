@@ -1,0 +1,121 @@
+package app.palladium.desktop
+
+import app.palladium.engine.browser.Tab
+import app.palladium.engine.browser.TabListener
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.page.Platform
+import app.palladium.engine.paint.PaintOptions
+import java.awt.image.BufferedImage
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Loads a page in a live [Tab] the way the app does (Android user agent, JavaScript on, a layout thread relaying out on
+ * every invalidation and a "UI" thread painting) and reports where the time went, plus a sampling profile of the engine's
+ * threads. Usage: profile <url|file> [deviceWidth] [secondsAfterLoad]
+ */
+object LoadProfile {
+    @JvmStatic fun main(args: Array<String>) {
+        val src = args.getOrNull(0) ?: error("usage: profile <url|file> [width] [seconds after load]")
+        val dw = args.getOrNull(1)?.toDouble() ?: 412.0
+        val after = args.getOrNull(2)?.toLong() ?: 5
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val platform = object : Platform by AwtPlatform {
+            override fun log(msg: String) { logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
+        }
+        val http = HttpClient()
+        val done = CountDownLatch(1)
+        val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true } }
+        val ui = Executors.newSingleThreadExecutor { r -> Thread(r, "ui").also { it.isDaemon = true } }
+        val layouts = java.util.concurrent.atomic.AtomicLong(); val layoutNs = java.util.concurrent.atomic.AtomicLong()
+        val paints = java.util.concurrent.atomic.AtomicLong(); val paintNs = java.util.concurrent.atomic.AtomicLong(); val maxPaint = java.util.concurrent.atomic.AtomicLong()
+        val invalidations = java.util.concurrent.atomic.AtomicLong()
+        val pending = java.util.concurrent.atomic.AtomicBoolean()
+        lateinit var tab: Tab
+        val img = BufferedImage(dw.toInt(), 900, BufferedImage.TYPE_INT_ARGB)
+        fun paint() = ui.execute {
+            val p = tab.page; val tr = p.tree ?: return@execute
+            val a = System.nanoTime()
+            try { p.paintTree(tr, AwtGfx(img.createGraphics(), img.width, img.height), PaintOptions(0.0, 0.0, p.layoutWidth, 900.0 / p.initialScale)) } catch (e: Exception) {}
+            val d = System.nanoTime() - a; paints.incrementAndGet(); paintNs.addAndGet(d); if (d > maxPaint.get()) maxPaint.set(d)
+        }
+        val listener = object : TabListener {
+            override fun onInvalidate(tab: Tab) {
+                invalidations.incrementAndGet()
+                if (!pending.compareAndSet(false, true)) return
+                layoutExec.execute {
+                    val p = tab.page
+                    val a = System.nanoTime()
+                    if (p.dirty || p.tree == null) { p.ensureLayout(); layouts.incrementAndGet(); layoutNs.addAndGet(System.nanoTime() - a) }
+                    pending.set(false)
+                    paint()
+                }
+            }
+            override fun onLoadFinished(tab: Tab) { done.countDown() }
+        }
+        tab = Tab(platform, http, listener)
+        tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
+        tab.deviceWidth = dw; tab.deviceHeight = 800.0
+        // sampling profiler: stack of the engine threads every 5 ms
+        val self = ConcurrentHashMap<String, Int>(); val incl = ConcurrentHashMap<String, Int>()
+        val samples = ConcurrentHashMap<String, Int>()
+        val sampling = java.util.concurrent.atomic.AtomicBoolean(true)
+        val sampler = Thread {
+            while (sampling.get()) {
+                for ((t, st) in Thread.getAllStackTraces()) {
+                    val n = t.name
+                    if (!(n.startsWith("palladium-js") || n.startsWith("palladium-loader") || n.startsWith("palladium-layout") || n == "ui")) continue
+                    if (t.state != Thread.State.RUNNABLE || st.isEmpty()) { samples.merge("$n (${t.state})", 1, Int::plus); continue }
+                    samples.merge(n, 1, Int::plus)
+                    val eng = st.firstOrNull { it.className.startsWith("app.palladium") } ?: continue
+                    self.merge("$n  ${eng.className.substringAfterLast('.')}.${eng.methodName}:${eng.lineNumber}", 1, Int::plus)
+                    val seen = HashSet<String>()
+                    for (f in st) if (f.className.startsWith("app.palladium")) { val k = "$n  ${f.className.substringAfterLast('.').substringBefore('$')}.${f.methodName}"; if (seen.add(k)) incl.merge(k, 1, Int::plus) }
+                }
+                Thread.sleep(5)
+            }
+        }.also { it.isDaemon = true; it.start() }
+        t0 = System.currentTimeMillis()
+        tab.load(if (java.io.File(src).exists()) java.io.File(src).toURI().toString() else src)
+        done.await(180, TimeUnit.SECONDS)
+        val loadMs = System.currentTimeMillis() - t0
+        Thread.sleep(after * 1000)
+        sampling.set(false)
+        System.err.println("---- log")
+        logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(it.take(400)) }
+        System.err.println("---- loaded in $loadMs ms; then ${after}s live. invalidations=${invalidations.get()} host layouts=${layouts.get()} (${layoutNs.get() / 1_000_000} ms) paints=${paints.get()} (${paintNs.get() / 1_000_000} ms, max ${maxPaint.get() / 1_000_000} ms) script layouts=${tab.page.scriptLayouts} contentH=${tab.page.contentHeight.toInt()}")
+        val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        for ((t, _) in Thread.getAllStackTraces()) if (t.name.startsWith("palladium") || t.name == "ui") { val b = mx.getThreadAllocatedBytes(t.id); if (b > 10_000_000) System.err.println("allocated by ${t.name}: ${b shr 20} MB") }
+        System.gc(); Thread.sleep(200); System.gc()
+        val rt = Runtime.getRuntime(); System.err.println("heap in use after GC: ${(rt.totalMemory() - rt.freeMemory()) shr 20} MB")
+        System.err.println("---- samples per thread (5 ms each)")
+        samples.entries.sortedByDescending { it.value }.forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        System.err.println("---- self (top engine frame)")
+        self.entries.sortedByDescending { it.value }.take(40).forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        System.err.println("---- inclusive")
+        incl.entries.sortedByDescending { it.value }.take(60).forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        // the UI thread's own costs on the final tree: painting (engine only, a Gfx that draws nothing) and hit testing
+        val p = tab.page; val tr = p.tree
+        if (tr != null) for (y in listOf(0.0, 1000.0, 3000.0, p.contentHeight / 2)) {
+            val opts = PaintOptions(0.0, y, p.layoutWidth, 800.0 / p.initialScale)
+            var a = System.nanoTime(); repeat(10) { p.paintTree(tr, app.palladium.engine.paint.HitGfx(-1.0, -1.0), opts) }; val pt = (System.nanoTime() - a) / 10_000_000.0
+            a = System.nanoTime(); repeat(10) { p.hitTestTree(tr, 100.0, 300.0, opts) }; val ht = (System.nanoTime() - a) / 10_000_000.0
+            val counts = HashMap<String, Int>()
+            val cg = object : app.palladium.engine.paint.Gfx by app.palladium.engine.paint.HitGfx(-1.0, -1.0) {
+                override fun saveLayer(alpha: Double, colorMatrix: FloatArray?, blur: Double) { counts.merge("saveLayer", 1, Int::plus) }
+                override fun setMaskMode(on: Boolean) { if (on) counts.merge("mask", 1, Int::plus) }
+                override fun drawText(text: String, x: Double, baselineY: Double, font: app.palladium.engine.layout.FontSpec, color: Int, letterSpacing: Double) { counts.merge("text", 1, Int::plus) }
+                override fun drawShadow(p: app.palladium.engine.paint.PathData, color: Int, blur: Double) { counts.merge("shadow", 1, Int::plus) }
+                override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) { counts.merge("image", 1, Int::plus) }
+            }
+            p.paintTree(tr, cg, opts)
+            System.err.println("---- gfx calls in one frame at y=${y.toInt()}: $counts")
+            System.err.println("---- at y=${y.toInt()}: paint (no drawing) %.1f ms, hit test %.1f ms".format(pt, ht))
+        }
+        tab.close()
+        System.exit(0)
+    }
+    @Volatile private var t0 = 0L
+}

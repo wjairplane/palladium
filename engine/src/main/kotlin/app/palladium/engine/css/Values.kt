@@ -246,7 +246,9 @@ object LenParser {
         if (i < lv.length && (lv[i] == '+' || lv[i] == '-')) i++
         while (i < lv.length && (lv[i].isDigit() || lv[i] == '.')) i++
         if (i < lv.length && lv[i] == 'e' && i + 1 < lv.length && (lv[i + 1].isDigit() || lv[i + 1] == '-' || lv[i + 1] == '+')) { i++; if (lv[i] == '-' || lv[i] == '+') i++; while (i < lv.length && lv[i].isDigit()) i++ }
-        val n = lv.substring(0, i).toDoubleOrNull() ?: return null
+        if (i == 0) return null
+        // the prefix holds only sign, digits, '.' and an exponent: parseDouble is enough (toDoubleOrNull screens with a regex, slow in style hot paths)
+        val n = try { java.lang.Double.parseDouble(lv.substring(0, i)) } catch (e: NumberFormatException) { return null }
         val unit = lv.substring(i)
         val px = when (unit) {
             "" -> if (n == 0.0 || allowNumberAsPx) n else return null

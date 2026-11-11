@@ -229,8 +229,9 @@ class StyleEngine(var env: Env) {
         if (pseudo != null && matches.isEmpty()) return null
         // sort: normal before important; within, origin then specificity then order
         val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
-        val custom = HashMap<String, String>(parent?.customProps ?: emptyMap())
-        for (m in sorted) if (m.decl.prop.startsWith("--")) custom[m.decl.prop] = m.decl.value
+        // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
+        var custom: Map<String, String> = parent?.customProps ?: emptyMap()
+        if (sorted.any { it.decl.prop.startsWith("--") }) { val m = HashMap(custom); for (x in sorted) if (x.decl.prop.startsWith("--")) m[x.decl.prop] = x.decl.value; custom = m }
         val longs = LinkedHashMap<String, String>()
         for (m in sorted) {
             val p = m.decl.prop
@@ -288,6 +289,13 @@ class StyleEngine(var env: Env) {
     /** Compute styles for an entire document tree. */
     fun computeTree(doc: Document): MutableMap<Element, ComputedStyle> {
         val map = java.util.IdentityHashMap<Element, ComputedStyle>()
+        // the DOM doesn't change during one pass: `:has()` answers are remembered for it
+        val base = ctx
+        ctx = MatchContext(base.hover, base.active, base.focus, HasMemo())
+        try { computeTreeInto(doc, map) } finally { ctx = base }
+        return map
+    }
+    private fun computeTreeInto(doc: Document, map: MutableMap<Element, ComputedStyle>) {
         fun walk(e: Element, parent: ComputedStyle?) {
             val cs = compute(e, parent) ?: return
             map[e] = cs
@@ -295,7 +303,6 @@ class StyleEngine(var env: Env) {
             for (c in e.children) if (c is Element) walk(c, cs)
         }
         doc.documentElement?.let { walk(it, null) }
-        return map
     }
 
     companion object {
