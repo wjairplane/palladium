@@ -153,7 +153,7 @@ document.addEventListener('click', function (ev) {
         tab.load(url)
         waitUntil("page loaded") { !tab.loading && tab.page.tree != null }
         val toggle = tab.page.doc.getElementById("t1")!!
-        assertTrue(tab.click(toggle.firstChild), "the page's click listener should handle the tap; log=${logs.takeLast(4)}")
+        assertTrue(clickAndWait(tab, toggle.firstChild), "the page's click listener should handle the tap; log=${logs.takeLast(4)}")
         assertEquals("[3 more]", toggle.textContent)
         assertEquals(listOf("comtr coll", "comtr noshow", "comtr noshow", "comtr"), (1..4).map { tab.page.doc.getElementById("$it")!!.getAttribute("class") })
         tab.close()

@@ -97,8 +97,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val scriptsBusy: Boolean get() = scripts?.busy == true
     /** Called by the script runner (off the UI thread) after scripts changed the DOM ([relayout]) or only scrolled a box. */
     internal fun scriptsChanged(relayout: Boolean) { if (relayout) dirty = true; onInvalidate?.invoke() }
-    /** Let page scripts handle a click first; true if they called preventDefault. */
+    /** Let page scripts handle a click first and wait for them; true if they called preventDefault. Not for a UI thread: see [dispatchClickAsync]. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
+    /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
+    fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, done) ?: done(false) }
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
     /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */

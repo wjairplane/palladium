@@ -118,7 +118,7 @@ class HistoryLocationTest {
     @Test fun linksToAFragmentUpdateLocationAndFireHashchange() {
         pages["/l.html"] = "<title>l</title><a id=a href='#two'>go</a><p id=two>2</p><script>addEventListener('hashchange', function () { document.title = location.hash })</script>"
         val t = tab("/l.html")
-        assertTrue(t.click(t.page.doc.getElementById("a")))
+        assertTrue(clickAndWait(t, t.page.doc.getElementById("a")))
         waitFor { title(t) == "#two" }
         assertEquals("$base/l.html#two", t.url)
     }

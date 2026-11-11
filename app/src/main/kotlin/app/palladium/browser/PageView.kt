@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -25,7 +26,7 @@ import kotlin.math.min
 /** Renders a Tab's page and handles scrolling, zooming and taps. Coordinates: CSS px of the layout viewport. */
 class PageView(context: Context, private val measurer: AndroidMeasurer) : View(context) {
     var tab: Tab? = null
-        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; scriptScroll = null; requestLayoutAsync(); invalidate() }
+        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; scriptScroll = null; nextLayoutAt = 0L; requestLayoutAsync(); invalidate() }
     var scrollXc = 0.0; var scrollYc = 0.0
     /** true while a native text editor is shown over the focused control */
     var hideFocusedControl = false
@@ -42,7 +43,11 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private val main = Handler(Looper.getMainLooper())
     private val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1 } }
     @Volatile private var tree: RenderTree? = null
+    /** A layout is queued or running on [layoutExec]: never more than one. */
     @Volatile private var layoutPending = false
+    /** Uptime before which no new layout starts: a page whose scripts change it every frame is laid out at most half the time. */
+    @Volatile private var nextLayoutAt = 0L
+    private var layoutDelayed = false
     /** Where a page script last scrolled to, while our layout is too short to get there (the script measured a newer one). */
     private var scriptScroll: DoubleArray? = null
 
@@ -60,14 +65,26 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     fun deviceCssWidth() = width / density
     fun deviceCssHeight() = height / density
 
+    /**
+     * Lay the page out on [layoutExec] if it changed. UI thread only; never waits: the layout (which may wait for a page script to
+     * finish) runs on its own thread, one at a time, and a request made meanwhile is answered when it ends.
+     */
     fun requestLayoutAsync() {
         val t = tab ?: return
         val page = t.page
         if (layoutPending) return
         if (!page.dirty && page.tree != null) { tree = page.tree; return }
+        val wait = nextLayoutAt - SystemClock.uptimeMillis()
+        if (wait > 0) {
+            if (!layoutDelayed) { layoutDelayed = true; main.postDelayed({ layoutDelayed = false; requestLayoutAsync() }, wait) }
+            return
+        }
         layoutPending = true
         layoutExec.submit {
+            val start = SystemClock.uptimeMillis()
             try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e) }
+            val end = SystemClock.uptimeMillis()
+            nextLayoutAt = end + minOf(end - start, 1000L)
             layoutPending = false
             main.post {
                 scriptScroll?.let { s -> scrollXc = s[0]; scrollYc = s[1]; if (!page.dirty) scriptScroll = null; clampScroll(); onScrollChanged?.invoke(scrollYc) }
@@ -146,7 +163,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
             val t = tab ?: return false
             try {
                 val node = hit(e.x, e.y)
-                if (!t.click(node)) { if (t.focused != null) t.focus(null) }
+                t.click(node)   // page scripts first, then the default action: later, posted back to this thread (never waits here)
             } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex) }
             invalidate(); return true
         }
