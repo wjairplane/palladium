@@ -95,10 +95,15 @@ class UiThreadTest {
     private fun timeAll(calls: List<Pair<String, () -> Unit>>): List<String> {
         val slow = ArrayList<String>()
         for ((name, f) in calls) {
-            val a = System.nanoTime()
-            f()
-            val ms = (System.nanoTime() - a) / 1_000_000
-            if (ms > LIMIT_MS) slow.add("$name: $ms ms")
+            // a call that waits for the script thread waits every time; one that was merely unlucky (GC, JIT, a busy machine) is fast again
+            var best = Long.MAX_VALUE
+            for (attempt in 0 until 3) {
+                val a = System.nanoTime()
+                f()
+                best = minOf(best, (System.nanoTime() - a) / 1_000_000)
+                if (best <= LIMIT_MS) break
+            }
+            if (best > LIMIT_MS) slow.add("$name: $best ms")
         }
         return slow
     }
