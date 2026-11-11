@@ -286,10 +286,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      */
     fun click(node: Node?, done: ((Boolean) -> Unit)? = null) {
         val p = page
-        val v = p.doc.version
+        val v = p.doc.renderVersion
         p.dispatchClickAsync(node) { prevented ->
             fromScript(p) {
-                if (p.doc.version != v) relayout()
+                if (p.doc.renderVersion != v) relayout()
                 val handled = prevented || activate(node)
                 done?.invoke(handled)
             }

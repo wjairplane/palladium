@@ -63,7 +63,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun boxScrolled(e: Element) { scripts?.layoutBridge?.boxScrolled(e) }
     /** A script asked to scroll the page (x, y): the host moves its view. */
     var onScrollRequest: ((Double, Double) -> Unit)? = null
-    /** The document version the current [tree] was built from. */
+    /** The document's [Document.renderVersion] the current [tree] was built from. */
     @Volatile var layoutDocVersion = -1
     /** Layouts that page scripts' geometry reads had to build themselves (diagnostic). */
     val scriptLayouts: Int get() = scripts?.layoutBridge?.layouts ?: 0
@@ -343,7 +343,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     // ------------------------------------------------------------------ layout & paint
     @Synchronized fun layout(): RenderTree {
-        val v = doc.version
+        val v = doc.renderVersion
         val env = env()
         val t = Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false)
         tree = t

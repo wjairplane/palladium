@@ -106,6 +106,20 @@ class ScriptGeometryTest {
         assertEquals("""{"x":0,"y":0,"width":0,"height":0,"top":0,"right":0,"bottom":0,"left":0}|0|0|0|null|0|0|0|30|0|true""", t)
     }
 
+    @Test fun changesThatCannotChangeRenderingForceNoLayout() {
+        val p = page("<head>$vp<title></title><style>body{margin:0} div{height:20px} .tall{height:50px} [data-on]{height:5px}</style></head><body><div id=a></div><script>" +
+            "var r=[a.offsetHeight];" +
+            "a.setAttribute('data-x','1'); a.setAttribute('aria-hidden','true'); a.className='nothing-styles-me'; r.push(a.offsetHeight);" +
+            "var s=document.createElement('script'); s.text='0'; document.head.appendChild(s); r.push(a.offsetHeight);" +
+            "var d=document.createElement('div'); d.appendChild(document.createElement('p')); d.className='tall'; r.push(a.offsetHeight);" +
+            "a.appendChild(document.createComment('c')); r.push(a.offsetHeight);" +
+            "a.className='nothing-styles-me tall'; r.push(a.offsetHeight); a.setAttribute('data-on',''); r.push(a.offsetHeight);" +
+            "document.title=r.join('|')</script></body>")
+        assertEquals("20|20|20|20|20|50|5", title(p))
+        // the first layout, then only the class `tall` and the selector-matched data-on attribute count
+        assertEquals(3, p.scriptLayouts, "layouts")
+    }
+
     @Test fun geometryFollowsDomAndStyleChangesWithoutRelayoutOnEveryRead() {
         val p = page("<head>$vp<title></title><style>body{margin:0} div{width:100px;height:20px}</style></head><body><div id=a></div><script>" +
             "var r=[]; r.push(a.offsetHeight); for (var i=0;i<50;i++) a.offsetHeight; r.push(document.body.offsetHeight);" +
