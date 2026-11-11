@@ -49,7 +49,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** False while the tab is in the background or the app isn't on screen: its page's timers wait. */
     @Volatile var visible = true
-        set(v) { field = v; page.setScriptsVisible(v) }
+        set(v) { synchronized(swap) { field = v; page.setScriptsVisible(v) } }
+    /** Held while the loader swaps a new page in and while [visible] changes, so a change made meanwhile reaches the new page. */
+    private val swap = Any()
     /** True while the page's scripts still have timers or animation frames pending. */
     val scriptsBusy: Boolean get() = page.scriptsBusy
     /** Stops the page's scripts (timers, animation frames, a runaway loop). The page stays as it is until reloaded. */
@@ -122,8 +124,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 progress = 70
                 p.layout()
                 page.shutdown()
-                page = p
-                p.setScriptsVisible(visible); p.startTimers()   // from here on its timers run in real time
+                synchronized(swap) { page = p; p.setScriptsVisible(visible) }
+                p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 p.prefetchCssImages(4000)
                 p.dirty = true
