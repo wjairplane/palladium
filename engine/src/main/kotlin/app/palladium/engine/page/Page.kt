@@ -113,7 +113,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
     fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, done) ?: done(false) }
-    private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
+    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
     /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
     internal fun <T> submitFetch(task: () -> T): Future<T> = pool.submit<T> { task() }
@@ -429,5 +429,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         const val CSS_WAIT_MS = 20_000L
         /** Longest the first showing of a page waits for its render-blocking scripts once its styles are in. */
         const val RENDER_BLOCKING_WAIT_MS = 1000L
+        /**
+         * Parallel downloads per page (stylesheets, scripts, images). Over HTTP/1.1 every request needs a connection of its own;
+         * 10 rather than a browser's 6 per host roughly halves the wait for a page with dozens of stylesheets (bing.com: 70).
+         */
+        val FETCH_THREADS = System.getenv("PALLADIUM_FETCH_THREADS")?.toIntOrNull() ?: 10
     }
 }
