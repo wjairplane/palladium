@@ -187,7 +187,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
                 if (box != null && st != null && (st.overflowY == "auto" || st.overflowY == "scroll" || st.overflowX == "auto" || st.overflowX == "scroll") && n !== tr.doc.documentElement && n !== tr.doc.body) {
                     val maxY = max(0.0, box.scrollH - (box.h - box.bt - box.bb)); val maxX = max(0.0, box.scrollW - (box.w - box.bl - box.br))
                     val ny = (n.scrollTop + dy).coerceIn(0.0, maxY); val nx = (n.scrollLeft + dx).coerceIn(0.0, maxX)
-                    if (ny != n.scrollTop || nx != n.scrollLeft) { n.scrollTop = ny; n.scrollLeft = nx; return true }
+                    if (ny != n.scrollTop || nx != n.scrollLeft) { n.scrollTop = ny; n.scrollLeft = nx; tab?.page?.boxScrolled(n); return true }
                 }
             }
             n = n.parent

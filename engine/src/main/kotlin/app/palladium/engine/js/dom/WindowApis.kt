@@ -3,6 +3,7 @@ package app.palladium.engine.js.dom
 import app.palladium.engine.css.MediaEval
 import app.palladium.engine.css.MediaQueries
 import app.palladium.engine.dom.Document
+import app.palladium.engine.dom.Element
 import app.palladium.engine.js.*
 
 class MqlObj(proto: JSObject?, val query: String, val media: String) : JSObject(proto) {
@@ -99,6 +100,10 @@ object WindowApis {
                     }
                 }
                 observers.flush(ro = true, io = true)
+            }
+            override fun boxesScrolled(boxes: List<Element>) {
+                for (b in boxes) (host.wrap(b) as? JSObject)?.let { fire("scroll", it, false) }
+                observers.flush(ro = false, io = true)
             }
         }
     }
