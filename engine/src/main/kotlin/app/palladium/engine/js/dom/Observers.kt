@@ -36,7 +36,6 @@ class Observers(private val r: Realm, private val host: DomBindings.Host, privat
     @Volatile private var rerun = false
     private var chain = 0
     private var listening = false
-    private val t0 = System.nanoTime()
 
     private fun watchDom() {
         if (listening) return
@@ -94,7 +93,7 @@ class Observers(private val r: Realm, private val host: DomBindings.Host, privat
             if (idx == t.index && isI == t.intersecting) continue
             t.index = idx; t.intersecting = isI
             val e = JSObject(r.objectProto)
-            e.defineData("time", (System.nanoTime() - t0) / 1e6, PWEC)
+            e.defineData("time", r.nowMillis(), PWEC)
             e.defineData("rootBounds", rects.make(bounds), PWEC)
             e.defineData("boundingClientRect", rects.make(tr), PWEC)
             e.defineData("intersectionRect", rects.make(inter ?: Rect.ZERO), PWEC)

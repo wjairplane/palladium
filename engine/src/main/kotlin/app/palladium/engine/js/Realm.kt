@@ -264,6 +264,9 @@ class Realm {
     fun poll() { if ((++pollCount and 0x3FF) == 0) checkInterrupt() }
     /** Wall-clock source for `Date`; the page's script runner swaps in one that also counts skipped virtual time. */
     @JvmField var currentTimeMillis: () -> Double = { System.currentTimeMillis().toDouble() }
+    private val created = System.nanoTime()
+    /** The page's monotonic clock in ms (`performance.now()`, `Event.timeStamp`, animation frame and observer times); the script runner swaps in its timers' clock. */
+    @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
         val d = deadlineNanos
