@@ -65,6 +65,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var scriptTimeoutMs = 15000L
     /** Real-time timers: set by a browser tab, which calls [startTimers] once the page is on screen. A bare Page keeps the deterministic virtual clock. */
     var liveScripts = false
+    /** Scripts that page scripts insert, per page, and their total size (chars): past either, the rest get `error` and don't run. */
+    var maxInsertedScripts = 300
+    var maxInsertedScriptBytes = 24L * 1024 * 1024
     /** How far (in virtual ms) a page without [liveScripts] runs its timers after loading. */
     var virtualTimerMs = 3000L
     @Volatile private var scripts: ScriptRunner? = null
@@ -74,7 +77,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Timers and animation frames wait while the page isn't visible. */
     fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
     /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. */
-    fun stopScripts() { scripts?.shutdown() }
+    fun stopScripts() { scripts?.shutdown("stopScripts()") }
     /** True while scripts still have timers or animation frames pending. */
     val scriptsBusy: Boolean get() = scripts?.busy == true
     /** Called by the script runner (off the UI thread) after scripts changed the DOM ([relayout]) or only scrolled a box. */
@@ -83,6 +86,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
+    /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
+    internal fun <T> submitFetch(task: () -> T): Future<T> = pool.submit<T> { task() }
 
     // ------------------------------------------------------------------ loading
     fun load(target: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, referrer: String? = null): Response {
@@ -120,7 +125,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             if (doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true) collectStylesheets()
             // assigned before running, so shutdown() can reach scripts that are still loading
             val sr = ScriptRunner(this); scripts = sr; sr.run(scriptTimeoutMs)
-        }
+        } else platform.log("scripts: off")   // so a log without script lines still says why
         title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
         collectStylesheets()
         prefetchImages()

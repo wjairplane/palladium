@@ -40,6 +40,9 @@ object DomBindings {
 
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
         var readyState = "loading"; var currentScript: Element? = null
+        var log: (String) -> Unit = {}
+        /** document.write from a parser script inserted these `<script>`s (already in the tree, marked started): the runner runs them next. */
+        var onWrite: (List<Element>) -> Unit = {}
         /** Layout geometry for this realm's scripts (see [ScriptLayout]). */
         val geo = GeoCache(layout)
         var rects: DomRects? = null
@@ -98,12 +101,12 @@ object DomBindings {
             Undefined
         }
         fun insert(parent: Node, n: Node, ref: Node?) {
-            if (n is DocumentFragment) n.children.toList().forEach { parent.insertBefore(it, ref) } else parent.insertBefore(n, ref)
+            if (n is DocumentFragment) doc.batch { n.children.toList().forEach { parent.insertBefore(it, ref) } } else parent.insertBefore(n, ref)
         }
         method(nodeProto, "appendChild", 1) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), null); a.arg(0) }
         method(nodeProto, "removeChild", 1) { t, a, _ -> self(t).removeChild(nodeOf(a.arg(0))); a.arg(0) }
         method(nodeProto, "insertBefore", 2) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
-        method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old); a.arg(1) }
+        method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); doc.batch { insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old) }; a.arg(1) }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
         method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
@@ -139,23 +142,23 @@ object DomBindings {
             var prev = n.previousSibling; while (prev != null && prev in ns) prev = prev.previousSibling
             ns.forEach { it.parent?.removeChild(it) }
             val ref = if (prev == null) p.firstChild else prev.nextSibling
-            ns.forEach { p.insertBefore(it, ref) }; Undefined
+            doc.batch { ns.forEach { p.insertBefore(it, ref) } }; Undefined
         }
         method(nodeProto, "after", 0) { t, a, _ ->
             val n = self(t); val p = n.parent ?: return@method Undefined; val ns = nodesOf(n, a); val ref = viableNext(n, ns)
-            ns.forEach { it.parent?.removeChild(it) }; ns.forEach { p.insertBefore(it, ref) }; Undefined
+            ns.forEach { it.parent?.removeChild(it) }; doc.batch { ns.forEach { p.insertBefore(it, ref) } }; Undefined
         }
         method(nodeProto, "replaceWith", 0) { t, a, _ ->
             val n = self(t); val p = n.parent ?: return@method Undefined; val ns = nodesOf(n, a); val ref = viableNext(n, ns)
             ns.forEach { if (it !== n) it.parent?.removeChild(it) }
             if (n !in ns) p.removeChild(n)
-            ns.forEach { p.insertBefore(it, ref) }; Undefined
+            doc.batch { ns.forEach { p.insertBefore(it, ref) } }; Undefined
         }
         method(nodeProto, "replaceChildren", 0) { t, a, _ ->
             val n = self(t); val ns = nodesOf(n, a)
             ns.forEach { it.parent?.removeChild(it) }
             n.children.toList().forEach { n.removeChild(it) }
-            ns.forEach { n.appendChild(it) }; Undefined
+            doc.batch { ns.forEach { n.appendChild(it) } }; Undefined
         }
 
         // ---- Element
@@ -178,6 +181,28 @@ object DomBindings {
         }) { t, a, _ -> val e = el(t); if (e.localName in tags) e.setAttribute(name, str(a.arg(0))); Undefined }
         urlAttr("href", setOf("a", "area", "link", "base"))
         urlAttr("src", setOf("img", "script", "iframe", "frame", "embed", "video", "audio", "source", "track", "input"))
+        // <script> (and a few other elements') reflected properties; elsewhere they read as undefined, as on the web
+        fun flag(name: String, tags: Set<String>, get: (Element) -> Boolean = { it.hasAttribute(name) }, set: (Element, Boolean) -> Unit = { e, v -> if (v) e.setAttribute(name, "") else e.removeAttribute(name) }) =
+            accessor(elementProto, if (name == "nomodule") "noModule" else name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) get(e) else Undefined } }) { t, a, _ -> el(t).let { e -> if (e.localName in tags) set(e, JS.toBoolean(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined }
+        flag("async", setOf("script"), { e -> (e.forceAsync && !e.parserInserted) || e.hasAttribute("async") }) { e, v -> e.forceAsync = false; if (v) e.setAttribute("async", "") else e.removeAttribute("async") }
+        flag("defer", setOf("script")); flag("nomodule", setOf("script"))
+        fun reflect(name: String, tags: Set<String>, attr: String = name.lowercase()) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) e.getAttribute(attr) ?: "" else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.localName in tags) e.setAttribute(attr, str(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
+        }
+        reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img")); reflect("integrity", setOf("script", "link"))
+        reflect("rel", setOf("link", "a", "area")); reflect("media", setOf("link", "style", "source")); reflect("as", setOf("link"))
+        val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")
+        accessor(elementProto, "type", { t, _, _ ->
+            val e = el(t)
+            when (e.localName) { "input" -> (e.getAttribute("type") ?: "text").lowercase(); "button" -> (e.getAttribute("type") ?: "submit").lowercase(); "textarea" -> "textarea"
+                "select" -> if (e.hasAttribute("multiple")) "select-multiple" else "select-one"; in typed -> e.getAttribute("type") ?: ""; else -> Undefined }
+        }) { t, a, _ -> val e = el(t); if (e.localName in typed || e.localName == "input" || e.localName == "button") e.setAttribute("type", str(a.arg(0))) else (t as JSObject).defineData("type", a.arg(0), PWEC); Undefined }
+        accessor(elementProto, "text", { t, _, _ -> el(t).let { e -> if (e.localName in setOf("script", "a", "option", "title")) e.textContent else Undefined } }) { t, a, _ ->
+            val e = el(t)
+            if (e.localName in setOf("script", "a", "option", "title")) { e.children.toList().forEach { e.removeChild(it) }; text(a.arg(0)).let { v -> if (v.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(v)) } }
+            else (t as JSObject).defineData("text", a.arg(0), PWEC)
+            Undefined
+        }
         method(elementProto, "getAttribute", 1) { t, a, _ -> el(t).getAttribute(str(a.arg(0))) ?: JSNull }
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
@@ -263,11 +288,20 @@ object DomBindings {
         method(docProto, "createComment", 1) { t, a, _ -> wrap(Comment(str(a.arg(0))).also { it.document = self(t) as Document }) }
         method(docProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(collect(self(t)) { e -> want.isNotEmpty() && want.all { it in e.classList } }) }
         method(docProto, "getElementsByName", 1) { t, a, _ -> list(collect(self(t)) { it.getAttribute("name") == str(a.arg(0)) }) }
+        // Only while a parser script runs (the whole document is parsed before scripts run here, so this is the common case of
+        // a script writing markup after itself): the markup goes in right after that script, and `<script>`s in it run next, as
+        // parser scripts. Anywhere else it does nothing: after load it would wipe the page, and browsers ignore it from async scripts.
         fun write(t: Any?, a: Array<Any?>) {
-            val cs = host.currentScript ?: return          // after load, document.write would replace the page: ignored
+            val cs = host.currentScript
+            if (cs == null || !cs.parserInserted || host.readyState != "loading") { host.log("document.write ignored (only supported from a parser script while loading)"); return }
             val parent = cs.parent ?: return
             val ref = cs.nextSibling
-            Html.fragment(a.joinToString("") { str(it) }).forEach { parent.insertBefore(it, ref) }
+            val written = ArrayList<Element>()
+            Html.fragment(a.joinToString("") { str(it) }).forEach { n ->
+                if (n is Element) (sequenceOf(n) + n.descendants()).forEach { if (it.isHtml("script")) { it.parserInserted = true; written.add(it) } }
+                parent.insertBefore(n, ref)
+            }
+            if (written.isNotEmpty()) host.onWrite(written)
         }
         method(docProto, "write", 1) { t, a, _ -> write(t, a); Undefined }
         method(docProto, "writeln", 1) { t, a, _ -> write(t, arrayOf<Any?>(*a, "\n")); Undefined }

@@ -47,4 +47,63 @@ class ScriptErrorsTest {
         assertEquals("ok", title(p))
         assertTrue(logs.none { it.startsWith("js: engine") }, logs.joinToString("\n"))
     }
+
+    private fun plain(html: String, js: Boolean = true) = Page(platform, HttpClient()).also { it.javascriptEnabled = js; it.loadHtml(html, "https://example.test/") }
+
+    @Test fun messagesNameTheCalleeAndThePosition() {
+        plain("<body><script>var el = {};\n  el.replaceChildren(1)</script><script>var w = {}; w.history.replaceState({}, '')</script>" +
+            "<script>var o = {f: 1}; new o.f()</script></body>")
+        val errs = logs.filter { it.startsWith("js error") }
+        assertEquals("js error: TypeError: el.replaceChildren is not a function (inline#1:2:6)", errs[0])
+        assertEquals("js error: TypeError: Cannot read properties of undefined (reading 'replaceState') (inline#2:1:23)", errs[1])
+        assertEquals("js error: TypeError: o.f is not a constructor (inline#3:1:17)", errs[2])
+    }
+
+    @Test fun stacksNameFunctionsAndLines() {
+        val p = plain("<head><title></title></head><body><script>function inner() { throw new Error('x') }\nfunction outer() { inner() }\n" +
+            "try { outer() } catch (e) { document.title = e.stack.split('\\n').slice(0, 4).join('|') }\nouter()</script></body>")
+        assertEquals("Error: x|    at inner (inline#1:1:26)|    at outer (inline#1:2:20)|    at inline#1:3:7", title(p))
+        val err = logs.first { it.startsWith("js error") }
+        assertEquals("js error: Error: x (inline#1:1:26)\n    at outer (inline#1:2:20)\n    at inline#1:4:1", err)
+    }
+
+    @Test fun onerrorAndErrorEventGetMessageSourceLineColumnAndError() {
+        val p = plain("<head><title></title></head><body><script>var got = [];" +
+            "window.onerror = function (m, f, l, c, e) { got.push([m, f, l, c, e && e.name].join('|')); return true };" +
+            "addEventListener('error', function (e) { got.push([e.message, e.filename, e.lineno, e.colno, e.error.name].join('|')) });" +
+            "setTimeout(function () { null.x }, 1); setTimeout(function () { document.title = got.join(' / ') }, 5)</script></body>")
+        val one = "Uncaught TypeError: Cannot read properties of null (reading 'x')|inline#1|1|270|TypeError"
+        assertEquals("$one / $one", title(p))
+    }
+
+    @Test fun unhandledRejectionsAreLoggedAndDispatched() {
+        val p = plain("<head><title></title></head><body><script>" +
+            "addEventListener('unhandledrejection', function (e) { document.title = 'ur:' + e.reason.message + ':' + (e.promise instanceof Promise) });" +
+            "Promise.reject(new Error('nope')); Promise.reject(new Error('handled')).catch(function () {})</script></body>")
+        assertEquals("ur:nope:true", title(p))
+        assertEquals(listOf("js unhandled rejection: Error: nope (inline#1:1:154)"), logs.filter { it.startsWith("js unhandled") })
+    }
+
+    @Test fun repeatedErrorsAreCappedAndCounted() {
+        plain("<body><script>for (var i = 0; i < 30; i++) setTimeout(function () { throw new Error('again') }, i)</script></body>")
+        assertEquals(20, logs.count { it.startsWith("js error") })
+        assertTrue(logs.any { it.startsWith("scripts: 1 found, 1 run, 30 errors (10 not shown), 0 timers pending, deterministic, ") }, logs.joinToString("\n"))
+    }
+
+    @Test fun summaryLineAlwaysSaysWhatHappened() {
+        plain("<body><script>x</script></body>", js = false)
+        assertEquals(listOf("scripts: off"), logs.filter { it.startsWith("scripts:") })
+        logs.clear()
+        plain("<body><p>no scripts</p><script type=text/template>{{x}}</script></body>")
+        assertTrue(logs.single { it.startsWith("scripts:") }.startsWith("scripts: 1 found, 0 run, 1 skipped (type), 0 errors, "), logs.joinToString("\n"))
+        logs.clear()
+        plain("<body><script>setTimeout(function () {}, 100000)</script></body>")
+        assertTrue(logs.single { it.startsWith("scripts:") }.startsWith("scripts: 1 found, 1 run, 0 errors, 1 timers pending, deterministic, "), logs.joinToString("\n"))
+    }
+
+    @Test fun onHandlerAttributesRunAndReturningFalseCancels() {
+        val p = plain("<head><title></title></head><body><a id=a href=/x onclick=\"document.title = this.id + event.type; return false\">x</a><script></script></body>")
+        assertTrue(p.dispatchClick(p.doc.getElementById("a")))
+        assertEquals("aclick", title(p))
+    }
 }

@@ -40,11 +40,11 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     }
 
     /** One listener: its error (or an engine fault) is reported and the other listeners still run. */
-    private fun call(o: JSObject, cb: Any?, ev: EventObj, args: Array<Any?> = arrayOf(ev)) {
+    private fun call(o: JSObject, cb: Any?, ev: EventObj, args: Array<Any?> = arrayOf(ev), handler: Boolean = false) {
         r.isolate {
             when {
-                // onerror returning true marks the error handled, as in browsers
-                JS.isCallable(cb) -> { val v = r.call(cb, o, args); if (args === ev.handlerArgs && v == true && ev.cancelable) ev.defaultPrevented = true }
+                // an on<type> handler returning false cancels the event (onerror: returning true marks the error handled)
+                JS.isCallable(cb) -> { val v = r.call(cb, o, args); if (handler && ev.cancelable && v == (args === ev.handlerArgs)) ev.defaultPrevented = true }
                 cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, args) }
             }
         }
@@ -59,7 +59,20 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             call(o, l.cb, ev)
             if (ev.stoppedNow) return
         }
-        if (capture != true) { val h = o.get("on" + ev.type, o); if (JS.isCallable(h)) call(o, h, ev, ev.handlerArgs ?: arrayOf(ev)) }
+        if (capture != true) { val h = o.get("on" + ev.type, o).let { if (JS.isCallable(it)) it else attributeHandler(o, ev.type) }; if (JS.isCallable(h)) call(o, h, ev, ev.handlerArgs ?: arrayOf(ev), handler = true) }
+    }
+
+    private val attrHandlers = java.util.WeakHashMap<app.palladium.engine.dom.Element, HashMap<String, Pair<String, Any?>>>()
+    /** An `on<type>="..."` content attribute, compiled once per source text as `function (event) { ... }` with the element as `this`. */
+    private fun attributeHandler(o: JSObject, type: String): Any? {
+        val e = (o as? NodeObj)?.node as? app.palladium.engine.dom.Element ?: return null
+        val src = e.getAttribute("on$type") ?: return null
+        val cache = attrHandlers.getOrPut(e) { HashMap() }
+        cache[type]?.let { if (it.first == src) return it.second }
+        var fn: Any? = null
+        r.isolate { fn = r.call(r.global.get("Function", r.global), Undefined, arrayOf("event", src)) }
+        cache[type] = src to fn
+        return fn
     }
 
     /** Dispatch [ev] at [target]; returns false if a listener called preventDefault on a cancelable event. */

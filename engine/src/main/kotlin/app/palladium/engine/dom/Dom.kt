@@ -16,6 +16,7 @@ abstract class Node {
         children.add(c)
         adopt(c)
         document?.mutated(this)
+        document?.inserted(c)
         return c
     }
 
@@ -27,6 +28,7 @@ abstract class Node {
         children.add(i, c)
         adopt(c)
         document?.mutated(this)
+        document?.inserted(c)
         return c
     }
 
@@ -54,6 +56,9 @@ abstract class Node {
     private fun collectText(n: Node, sb: StringBuilder) {
         when (n) { is Text -> sb.append(n.data); is Element, is Document, is DocumentFragment -> n.children.forEach { collectText(it, sb) }; else -> {} }
     }
+
+    /** In a document's tree (not detached, not only in a fragment). */
+    val isConnected: Boolean get() { var x: Node = this; while (true) x = x.parent ?: return x is Document }
 
     fun contains(o: Node?): Boolean { var x = o; while (x != null) { if (x === this) return true; x = x.parent }; return false }
 
@@ -102,8 +107,13 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     fun isHtml(vararg names: String) = namespace == HTML_NS && localName in names
 
     override fun cloneNode(deep: Boolean): Node {
-        val e = Element(localName, namespace); e.attrs.putAll(attrs); return cloneKids(e, deep)
+        val e = Element(localName, namespace); e.attrs.putAll(attrs); e.scriptStarted = scriptStarted; return cloneKids(e, deep)
     }
+
+    /** `<script>` processing state (HTML's "already started", "parser-inserted" and "force async" flags). */
+    var scriptStarted = false
+    var parserInserted = false
+    var forceAsync = true
 
     fun descendants(): Sequence<Element> = sequence {
         for (c in children) if (c is Element) { yield(c); yieldAll(c.descendants()) }
@@ -120,6 +130,11 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     companion object { const val HTML_NS = "http://www.w3.org/1999/xhtml"; const val SVG_NS = "http://www.w3.org/2000/svg" }
 }
 
+interface InsertionHook {
+    fun inserted(nodes: List<Node>)
+    fun attributeSet(e: Element, name: String)
+}
+
 class Document : Node() {
     override val nodeName = "#document"; override val nodeType = 9
     var url: String = "about:blank"
@@ -132,7 +147,20 @@ class Document : Node() {
     init { document = this }
 
     fun mutated(n: Node) { version++; mutationListener?.invoke(n) }
-    fun attributeChanged(e: Element, name: String) { version++; attributeListener?.invoke(e, name) }
+    fun attributeChanged(e: Element, name: String) { version++; attributeListener?.invoke(e, name); insertionHook?.attributeSet(e, name.lowercase()) }
+
+    /** Told about nodes inserted anywhere under this document (connected or not) and attribute changes: the script runner prepares `<script>`s here. */
+    var insertionHook: InsertionHook? = null
+    private var batchDepth = 0
+    private val insertedNodes = ArrayList<Node>()
+    fun inserted(n: Node) { if (insertionHook == null) return; insertedNodes.add(n); if (batchDepth == 0) flushInserted() }
+    /** Run [f] (one DOM operation that inserts several nodes) and report its insertions together afterwards, as the DOM's post-insertion steps do. */
+    fun <T> batch(f: () -> T): T { batchDepth++; try { return f() } finally { if (--batchDepth == 0) flushInserted() } }
+    private fun flushInserted() {
+        if (insertedNodes.isEmpty()) return
+        val l = ArrayList(insertedNodes); insertedNodes.clear()
+        insertionHook?.inserted(l)
+    }
 
     val documentElement: Element? get() = children.firstOrNull { it is Element } as Element?
     val head: Element? get() = documentElement?.childElements?.firstOrNull { it.localName == "head" }

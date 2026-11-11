@@ -518,8 +518,9 @@ object Html {
         val d = Document(); d.url = url
         val p = HtmlParser(src, d, scripting); p.parse(); return d to p
     }
+    /** Parse markup into detached nodes; its `<script>`s are marked already started, so inserting them never runs them (as with innerHTML). */
     fun fragment(src: String): List<Node> {
         val tmp = parse("<!doctype html><html><body>" + src)
-        return tmp.body?.children?.toList()?.onEach { it.parent?.removeChild(it) } ?: emptyList()
+        return tmp.body?.children?.toList()?.onEach { n -> n.parent?.removeChild(n); if (n is Element) (sequenceOf(n) + n.descendants()).forEach { if (it.isHtml("script")) it.scriptStarted = true } } ?: emptyList()
     }
 }
