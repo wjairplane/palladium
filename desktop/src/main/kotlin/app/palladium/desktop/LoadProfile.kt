@@ -42,7 +42,8 @@ object LoadProfile {
             try { p.paintTree(tr, g, PaintOptions(0.0, 0.0, p.layoutWidth, 900.0 / p.initialScale)) } catch (e: Exception) {}
             val d = System.nanoTime() - a; paints.incrementAndGet(); paintNs.addAndGet(d); if (d > maxPaint.get()) maxPaint.set(d)
             if (g.content > 0 && contentDoc !== tr.doc && tr.doc === p.doc && p.timing.startNanos != 0L) { contentDoc = tr.doc; val ms = (System.nanoTime() - p.timing.startNanos) / 1_000_000; p.timing.firstContentMs = ms; platform.log("paint: first content at $ms ms after the load started (page ${p.contentHeight.toInt()} px tall)") }
-            if (firstFrameDoc !== tr.doc && contentDoc !== tr.doc) { firstFrameDoc = tr.doc; platform.log("paint: first frame, ${g.content} text runs/images (page ${p.contentHeight.toInt()} px tall)") }
+            if (firstFrameDoc !== tr.doc && contentDoc !== tr.doc && tr.doc === p.doc && p.timing.startNanos != 0L) { firstFrameDoc = tr.doc; platform.log("paint: first frame, ${g.content} text runs/images (page ${p.contentHeight.toInt()} px tall)")
+                if (System.getenv("PROFILE_DEBUG") == "1") { val b = tr.doc.body; platform.log("debug: html class='${tr.doc.documentElement?.getAttribute("class")}' body children ${b?.childElements?.size} sheets ${p.sheets.size}: " + (b?.childElements?.take(8)?.joinToString { "<${it.localName} ${it.getAttribute("id") ?: ""}.${it.getAttribute("class") ?: ""} display=${tr.styles[it]?.display} h=${tr.boxes[it]?.h}>" } ?: "")) } }
         }
         val listener = object : TabListener {
             override fun onInvalidate(tab: Tab) {

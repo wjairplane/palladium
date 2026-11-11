@@ -134,7 +134,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
             if (st != 0L) { val ms = (System.nanoTime() - st) / 1_000_000; page.timing.firstContentMs = ms; log?.invoke("paint: first content at $ms ms after the load started (frame $paintMs ms, page ${contentHeight().toInt()} px tall)") }
         }
         // diagnostics: the first frame of each laid-out page and the slow ones (a few per page)
-        if (tr !== lastPaintedTree) { if (lastPaintedDoc !== tr.doc) { lastPaintedDoc = tr.doc; slowFrames = 0; log?.invoke("paint: first frame $paintMs ms (page ${contentHeight().toInt()} px tall)") }; lastPaintedTree = tr }
+        if (tr !== lastPaintedTree) { if (lastPaintedDoc !== tr.doc) { lastPaintedDoc = tr.doc; slowFrames = 0; if (tr.doc === page.doc && page.timing.startNanos != 0L) log?.invoke("paint: first frame $paintMs ms (page ${contentHeight().toInt()} px tall)") }; lastPaintedTree = tr }
         if (paintMs >= SLOW_FRAME_MS && slowFrames++ < 5) log?.invoke("paint: slow frame $paintMs ms at y=${scrollYc.toInt()}")
         canvas.restore()
         onPainted?.invoke()

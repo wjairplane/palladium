@@ -337,6 +337,18 @@ class ScriptRunner(private val page: Page) {
         return type in jsTypes && (lang.isEmpty() || lang.startsWith("javascript"))
     }
 
+    /** Called on the script thread (between scripts) once the render-blocking parser scripts have run: the page can be shown. */
+    @Volatile var onRenderBlockingDone: (() -> Unit)? = null
+    private var renderBlockingDone = false
+    /** A classic script in `<head>` that isn't async or deferred: browsers don't paint before it has run. */
+    private fun renderBlocking(s: Element): Boolean {
+        val external = !s.getAttribute("src").isNullOrBlank()
+        if (external && (s.hasAttribute("async") || s.hasAttribute("defer"))) return false
+        var n = s.parent; val head = page.doc.head ?: return false
+        while (n != null) { if (n === head) return true; n = n.parent }
+        return false
+    }
+
     /** External parser scripts, fetching on the page's pool ([prefetch]). */
     private val fetches = HashMap<Element, Future<Fetched>>()
     /** Start downloading the document's external scripts now (the page can do other work, such as showing itself, meanwhile). Loading thread. */
@@ -360,7 +372,8 @@ class ScriptRunner(private val page: Page) {
         realm = r; host = h
         h.log = { page.platform.log("js: $it") }
         WebApis.install(r, page.doc, h)
-        NetApis.install(r, page.doc, h, page.http, page.referrer)
+        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
+        else NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
         page.onRealmCreated?.invoke(r)
         page.doc.insertionHook = hook
@@ -371,6 +384,7 @@ class ScriptRunner(private val page: Page) {
         while (parserIndex < queue.size) {
             val s = queue[parserIndex]
             if (stopped) return
+            if (!renderBlockingDone && !renderBlocking(s)) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
             if (loadDeadline != 0L && System.nanoTime() > loadDeadline) { deadlineHit = true; page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
             val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
             if (src != null) {
@@ -386,6 +400,7 @@ class ScriptRunner(private val page: Page) {
             parserIndex++
         }
         parserQueue = null
+        if (!renderBlockingDone) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         // `load` waits for the scripts inserted so far (a live page only briefly: later ones run as they arrive)
         if (dynQueue.isNotEmpty()) pumpDynamic(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
