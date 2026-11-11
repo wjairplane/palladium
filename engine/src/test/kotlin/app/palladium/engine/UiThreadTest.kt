@@ -82,6 +82,10 @@ class UiThreadTest {
             "fragment link (Tab.load of #frag)" to { t.load(t.url.substringBefore('#') + "#frag") },
             "back within the document" to { t.back() },
             "find in page (walks the DOM)" to { var n = 0; p.doc.documentElement?.descendants()?.forEach { n++ }; Unit },
+            "long press (link, image, text of the paragraph)" to { el("text").textContent; p.doc.url; Unit },
+            "text field overlay and select dialog (Forms)" to { app.palladium.engine.browser.Forms.value(el("in")); app.palladium.engine.browser.Forms.options(el("sel")); Unit },
+            "Enter in a field outside a form (Tab.submitFrom)" to { t.submitFrom(el("in")) },
+            "new tab with the home page (Tab(), Page.loadHtml on the UI thread)" to { val n = Tab(platform, HttpClient(), object : TabListener {}); n.page.loadHtml("<title>New tab</title><style>p{color:red}</style><p>home", "about:home"); n.close() },
         )
     }
     /** The calls that end or replace what the page is doing: last, in this order. */
