@@ -15,26 +15,44 @@ data class FontSpec(val families: List<String>, val size: Double, val weight: In
  * Word widths and font metrics per font, for measurers whose platform calls are costly (an Android `measureText` or
  * `getFontMetrics` is a JNI call, the latter also allocates). Keyed by font, then text, so another font never gets these widths;
  * thread-safe without a lock on hits. Long texts aren't kept; a font's table is emptied when it reaches [maxPerFont].
+ * [stats] counts hits, platform calls and the time spent in them (racy plain counters: diagnostics only).
  */
 class MeasureCache(private val measure: (String, FontSpec) -> Double, private val metrics: (FontSpec) -> DoubleArray, private val maxPerFont: Int = 5000) {
     private val widths = java.util.concurrent.ConcurrentHashMap<FontSpec, java.util.concurrent.ConcurrentHashMap<String, Double>>()
     private val fontMetrics = java.util.concurrent.ConcurrentHashMap<FontSpec, DoubleArray>()
+    val stats = MeasureStats()
     fun width(text: String, font: FontSpec): Double {
-        if (text.length > 48) return measure(text, font)
+        if (text.length > 48) return timed(text, font)
         val m = widths.getOrPut(font) { java.util.concurrent.ConcurrentHashMap() }
-        m[text]?.let { return it }
-        val w = measure(text, font)
-        if (m.size >= maxPerFont) m.clear()
+        m[text]?.let { stats.hits++; return it }
+        val w = timed(text, font)
+        if (m.size >= maxPerFont) { m.clear(); stats.evictions++ }
         m[text] = w
         return w
     }
+    private fun timed(text: String, font: FontSpec): Double {
+        val a = System.nanoTime(); val w = measure(text, font)
+        stats.calls++; stats.nanos += System.nanoTime() - a
+        return w
+    }
     /** [ascent, descent] of [font]. */
-    fun metrics(font: FontSpec): DoubleArray = fontMetrics.getOrPut(font) { metrics.invoke(font) }
+    fun metrics(font: FontSpec): DoubleArray = fontMetrics.getOrPut(font) { stats.metricCalls++; metrics.invoke(font) }
     fun clear() { widths.clear(); fontMetrics.clear() }
+}
+
+/** What a measurer's cache did; [calls] and [nanos] are platform measure calls and their total time. */
+class MeasureStats {
+    @JvmField var hits = 0L; @JvmField var calls = 0L; @JvmField var nanos = 0L; @JvmField var metricCalls = 0L; @JvmField var evictions = 0L
+    fun snapshot() = longArrayOf(hits, calls, nanos, metricCalls, evictions)
+    /** "calls/hits/time" since [before] (a [snapshot]). */
+    fun since(before: LongArray): String { val c = calls - before[1]; val h = hits - before[0]
+        return "$c measure calls (${(nanos - before[2]) / 1_000_000} ms), $h cache hits (${if (c + h > 0) h * 100 / (c + h) else 0}%), ${metricCalls - before[3]} font metrics, ${evictions - before[4]} cache flushes" }
 }
 
 interface TextMeasurer {
     fun width(text: String, font: FontSpec): Double
+    /** The cache's counters, for diagnostics; null when the measurer keeps none. */
+    val stats: MeasureStats? get() = null
     fun ascent(font: FontSpec): Double
     fun descent(font: FontSpec): Double
     fun xHeight(font: FontSpec): Double = font.size * 0.5

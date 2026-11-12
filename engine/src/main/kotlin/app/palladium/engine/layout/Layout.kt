@@ -13,6 +13,9 @@ class MC(var pos: Double = 0.0, var neg: Double = 0.0) {
 }
 
 class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Double, var vh: Double) {
+    /** Work counters for diagnostics: block layouts, inline layouts (paragraphs), lines, tokens tokenized, intrinsic-size computations. */
+    @JvmField var nBlocks = 0L; @JvmField var nInline = 0L; @JvmField var nLines = 0L; @JvmField var nToks = 0L; @JvmField var nIntrinsic = 0L
+    fun counters() = "$nBlocks block layouts, $nInline inline layouts, $nLines lines, $nToks tokens, $nIntrinsic intrinsic sizes"
     private val minCache = java.util.IdentityHashMap<Box, Double>()
     private val maxCache = java.util.IdentityHashMap<Box, Double>()
 
@@ -82,6 +85,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
      * [fixedW]: a forced border-box width (flex/grid items, shrink-to-fit results).
      */
     fun layoutBlock(box: BlockBox, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean = false, fixedW: Double? = null, fixedH: Double? = null, shrink: Boolean = false) {
+        nBlocks++
         val s = box.style
         resolveBox(box, cbW)
         when (box.kind) {
