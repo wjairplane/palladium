@@ -226,10 +226,12 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 if (frag.isNotEmpty()) scrollToFragment(frag)
                 else history.getOrNull(index)?.let { if (it.scrollY > 0 && !addHistory) listener?.onScrollTo(this, it.scrollY) }
             } catch (e: InterruptedException) {
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e !is Exception && e !is OutOfMemoryError) throw e
                 if (gen != generation) return@submit
                 loading = false; progress = 100
-                val msg = e.message ?: e.javaClass.simpleName
+                if (e is OutOfMemoryError) { loaded?.let { app.palladium.engine.page.Memory.outOfMemory(it, "the load") }; app.palladium.engine.page.Memory.dropShared() }
+                val msg = if (e is OutOfMemoryError) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
                 val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight
                 p.loadHtml(errorPage(url, msg), url)
                 p.layout(); page = p

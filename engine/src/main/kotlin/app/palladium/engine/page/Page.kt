@@ -281,6 +281,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** `<img>` downloads started or done, by URL: each image is fetched once however often it is asked for. */
     private val imageFetches = ConcurrentHashMap<String, Future<*>>()
+    private val imageBytes = java.util.concurrent.atomic.AtomicLong(); private val imagesDropped = java.util.concurrent.atomic.AtomicInteger()
 
     /**
      * Start downloading the document's `<img>` sources on the pool (document order, so roughly the first screen first) and return
@@ -351,14 +352,22 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                     val info = ImageInfo(w, h, svg); images[u] = info; return info
                 }
             }
-            val info = if (r.ok) platform.decodeImage(r.body, mime) else null
-            if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed (${decodeDetail(r, mime)})" else "HTTP ${r.status}"}")
+            var info = if (r.ok) platform.decodeImage(r.body, mime) else null
+            var overBudget = false
+            if (info != null && info.handle !is Element) {
+                // decoded pixels (the app keeps at most 1280 px on the long side, 4 bytes each) are bounded per page
+                val k = minOf(1.0, 1280.0 / maxOf(info.width, info.height, 1.0))
+                if (imageBytes.addAndGet((info.width * k * info.height * k * 4).toLong()) > MAX_IMAGE_BYTES) { if (imagesDropped.getAndIncrement() == 0) platform.log("images: this page's decoded images pass ${MAX_IMAGE_BYTES shr 20} MB, the rest are not shown"); info = null; overBudget = true }
+            }
+            if (info == null && !overBudget) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed (${decodeDetail(r, mime)})" else "HTTP ${r.status}"}")
             images[u] = info ?: MISSING
             if (info != null && inLoad && shown.get()) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
             info
         } catch (e: Exception) {
             if (isCancel(e)) { noteCancelled("images"); if (e is InterruptedException) Thread.currentThread().interrupt(); return null }   // not MISSING: nothing was learned about the image
             platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null
+        } catch (e: OutOfMemoryError) {
+            Memory.outOfMemory(this, "an image decode"); images[u] = MISSING; null
         }
     }
     /** What a failed decode had in hand, so a log line tells bad bytes from a decoder problem. */
@@ -431,7 +440,19 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
     @Volatile private var layoutReports = 0
 
-    @Synchronized fun layout(): RenderTree = profiledLayout("layout") { layoutNow() }
+    @Synchronized fun layout(): RenderTree {
+        try { return profiledLayout("layout") { layoutNow() }.also { Memory.check(this) } }
+        catch (e: OutOfMemoryError) {
+            // keep showing the last tree: the page is not laid out again until something changes it
+            Memory.outOfMemory(this, "layout")
+            return tree?.also { dirty = false } ?: throw e
+        }
+    }
+
+    /** Everything this page and the engine can rebuild: parsed style texts, the style cache, the text-measure cache, the HTTP cache in memory, shared compiled scripts. */
+    fun dropCaches() {
+        styleTexts.clear(); styleCache.clear(); platform.measurer.trim(); http.cache.dropMemory(); Memory.dropShared()
+    }
     /** The load's stylesheets are collected: from here on, [refreshSheets] follows what scripts add. */
     @Volatile private var sheetsReady = false
     private var sheetsSeenVersion = -1
@@ -556,6 +577,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
 
     companion object {
+        /** Decoded pixels one page may hold (estimated from the images' sizes). */
+        const val MAX_IMAGE_BYTES = 160L shl 20
         /** A size that differs by float noise (a view measured twice) is not a change: scripts would get a `resize` and the page a second layout. */
         private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
         /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */

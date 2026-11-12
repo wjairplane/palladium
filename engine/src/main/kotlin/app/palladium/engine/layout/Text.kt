@@ -38,6 +38,7 @@ object TextUtil {
     private class Cached(val text: String, val ws: String, val wordBreak: String, val overflowWrap: String, val pieces: List<Piece>)
     /** A direct-mapped cache: every layout of a page splits the same texts again (the lists are never changed, so threads may share them). */
     private val cache = arrayOfNulls<Cached>(4096)
+    fun clearCache() { java.util.Arrays.fill(cache, null) }
 
     /** Split into pieces honoring white-space mode. Collapsible spaces become single " " pieces. */
     fun pieces(text: String, ws: String, wordBreak: String, overflowWrap: String): List<Piece> {

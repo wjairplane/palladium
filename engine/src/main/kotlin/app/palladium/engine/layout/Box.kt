@@ -17,12 +17,13 @@ data class FontSpec(val families: List<String>, val size: Double, val weight: In
  * thread-safe without a lock on hits. Long texts aren't kept; a font's table is emptied when it reaches [maxPerFont].
  * [stats] counts hits, platform calls and the time spent in them (racy plain counters: diagnostics only).
  */
-class MeasureCache(private val measure: (String, FontSpec) -> Double, private val metrics: (FontSpec) -> DoubleArray, private val maxPerFont: Int = 5000) {
+class MeasureCache(private val measure: (String, FontSpec) -> Double, private val metrics: (FontSpec) -> DoubleArray, private val maxPerFont: Int = 5000, private val maxFonts: Int = 256) {
     private val widths = java.util.concurrent.ConcurrentHashMap<FontSpec, java.util.concurrent.ConcurrentHashMap<String, Double>>()
     private val fontMetrics = java.util.concurrent.ConcurrentHashMap<FontSpec, DoubleArray>()
     val stats = MeasureStats()
     fun width(text: String, font: FontSpec): Double {
         if (text.length > 48) return timed(text, font)
+        if (widths.size >= maxFonts && !widths.containsKey(font)) { widths.clear(); stats.evictions++ }   // fonts differ in size, weight and family: bounded too, at most maxFonts x maxPerFont words
         val m = widths.getOrPut(font) { java.util.concurrent.ConcurrentHashMap() }
         m[text]?.let { stats.hits++; return it }
         val w = timed(text, font)
@@ -56,6 +57,8 @@ interface TextMeasurer {
     fun ascent(font: FontSpec): Double
     fun descent(font: FontSpec): Double
     fun xHeight(font: FontSpec): Double = font.size * 0.5
+    /** Drop what the measurer caches (the engine asks when memory runs short). */
+    fun trim() {}
 }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
