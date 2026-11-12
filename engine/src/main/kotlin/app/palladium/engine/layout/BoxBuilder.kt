@@ -356,7 +356,7 @@ class BoxBuilder(
         }
         val text = ListStyles.format(ls, value) ?: run { return }
         val bullet = if (ListStyles.isBullet(ls)) ListStyles.bulletChar(ls) else null
-        val mtext = bullet ?: (text + ". ").let { if (ls in setOf("lower-greek", "arabic-indic", "devanagari", "bengali", "thai")) "$text. " else it }
+        val mtext = bullet ?: (text + ". ").let { if (ls in SET_BOXBUILDER_1) "$text. " else it }
         box.marker = MarkerBox(ComputedStyle.inheriting(cs, "inline"), mtext, null, cs.listStylePosition == "inside", bullet)
     }
 
@@ -486,3 +486,6 @@ object UrlUtil {
         return sb.toString()
     }
 }
+
+// sets the hot paths test against, built once
+private val SET_BOXBUILDER_1 = setOf("lower-greek", "arabic-indic", "devanagari", "bengali", "thai")

@@ -21,7 +21,7 @@ object MediaEval {
         val conds = ArrayList<String>()
         var rest = q
         val m = MEDIA_TYPE.find(rest)
-        if (m != null && m.groupValues[1] !in setOf("and", "or", "not")) {
+        if (m != null && m.groupValues[1] !in SET_STYLEENGINE_1) {
             type = when (m.groupValues[1]) { "screen", "all" -> true; "print", "speech", "tty", "tv", "projection", "handheld", "braille", "embossed", "aural" -> false; else -> false }
             rest = rest.substring(m.range.last + 1).trim()
             if (rest.startsWith("and ")) rest = rest.substring(4)
@@ -586,3 +586,6 @@ class StyleEngine(var env: Env) {
             "inset", "column-count", "columns", "table-layout", "border-collapse", "border-spacing", "resize", "appearance", "scroll-behavior", "accent-color", "caret-color", "color-scheme", "will-change", "contain", "isolation", "translate", "rotate", "scale", "place-items", "place-content", "place-self", "row-gap", "column-gap", "text-wrap", "text-indent", "tab-size", "quotes", "counter-reset", "counter-increment", "-webkit-line-clamp", "line-clamp", "-webkit-appearance", "-webkit-text-fill-color", "-webkit-box-orient", "writing-mode")
     }
 }
+
+// sets the hot paths test against, built once
+private val SET_STYLEENGINE_1 = setOf("and", "or", "not")

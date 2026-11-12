@@ -20,6 +20,9 @@ private val PUNCTS = listOf(">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">
     "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
     "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "@", "#")
 
+/** [PUNCTS] by first character, longest first as in the list: most characters start none or one or two of them. */
+private val PUNCT_BY_CHAR: Array<List<String>> = Array(128) { c -> PUNCTS.filter { it[0].code == c } }
+
 /** On-demand tokenizer; the parser tells it whether a '/' starts a regex. */
 class Lexer(val src: String) {
     var pos = 0
@@ -78,7 +81,9 @@ class Lexer(val src: String) {
         if (c == '"' || c == '\'') { val s = string(c); return Token(T.STRING, s, start, pos, line, col, nl).also { it.cooked = s } }
         if (c == '`') { pos++; return template(start, col, nl) }
         if (c == '/' && regexAllowed) return regex(start, col, nl)
-        for (p in PUNCTS) {
+        val cands = if (c.code < 128) PUNCT_BY_CHAR[c.code] else PUNCTS
+        for (pi in cands.indices) {
+            val p = cands[pi]
             if (src.startsWith(p, pos)) {
                 // `?.` followed by a digit is `?` then `.5`
                 if (p == "?." && pos + 2 < src.length && src[pos + 2] in '0'..'9') continue

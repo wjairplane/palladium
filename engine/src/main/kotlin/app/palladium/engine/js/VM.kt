@@ -23,7 +23,7 @@ class Completion(val type: Int, val value: Any?, val target: Int = 0, val hDepth
     companion object { const val NORMAL = 0; const val THROW = 1; const val RETURN = 2; const val JUMP = 3; val NONE = Completion(NORMAL, null) }
 }
 
-class Frame(@JvmField val fn: Closure?, @JvmField val code: FunctionCode) {
+class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     @JvmField var pc = 0
     @JvmField var stack: Array<Any?> = arrayOfNulls(16)
     @JvmField var sp = 0
@@ -42,6 +42,9 @@ class Frame(@JvmField val fn: Closure?, @JvmField val code: FunctionCode) {
     @JvmField var homeOverride: JSObject? = null
     @JvmField var delegate: IterRecord? = null
     var generator: Any? = null
+    /** Made by the VM's call path for reuse after it returns (see [VM.release]); [next] links the free ones. */
+    @JvmField var pooled = false
+    @JvmField var next: Frame? = null
     fun push(v: Any?) { if (sp == stack.size) stack = stack.copyOf(sp * 2); stack[sp++] = v }
     fun pop(): Any? = stack[--sp]
     fun peek(): Any? = stack[sp - 1]
@@ -74,6 +77,7 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
 }
 
 class VM(val realm: Realm) {
+    private companion object { const val POOL_REGS = 24; const val POOL_DEPTH = 64 }
     private var depth = 0
     private var ticks = 0
     /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
@@ -112,8 +116,32 @@ class VM(val realm: Realm) {
         return r
     }
 
-    private fun newFrame(fn: Closure, thisArg: Any?, args: Array<Any?>, newTarget: Any?): Frame {
-        val f = Frame(fn, fn.code)
+    /**
+     * Frames of plain calls made from the interpreter loop are reused: a call allocated a frame with its operand stack and registers
+     * (about 250 bytes) that was garbage a moment later. Free frames wait per register count; a frame comes back when its function
+     * returns normally (not after a throw, and never a generator's, an async function's or a constructor's: those live on).
+     */
+    private val freeFrames = arrayOfNulls<Frame>(POOL_REGS); private val freeCount = IntArray(POOL_REGS)
+    private fun release(f: Frame) {
+        val n = f.regs.size
+        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 32) return
+        java.util.Arrays.fill(f.regs, Undefined); java.util.Arrays.fill(f.stack, null)
+        f.sp = 0; f.args = emptyArray(); f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
+        f.handlers = null; f.pending = null; f.homeOverride = null; f.delegate = null; f.generator = null; f.isConstruct = false; f.scopeDepth = 0; f.fn = null
+        f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
+    }
+    private fun takeFrame(fn: Closure): Frame {
+        val n = fn.code.nRegs
+        if (n < POOL_REGS) {
+            val f = freeFrames[n]
+            if (f != null) { freeFrames[n] = f.next; freeCount[n]--; f.next = null; f.fn = fn; f.code = fn.code; f.scope = fn.scope; f.pc = 0; return f }
+            return Frame(fn, fn.code).also { it.pooled = true }
+        }
+        return Frame(fn, fn.code)
+    }
+
+    private fun newFrame(fn: Closure, thisArg: Any?, args: Array<Any?>, newTarget: Any?, reuse: Boolean = false): Frame {
+        val f = if (reuse) takeFrame(fn) else Frame(fn, fn.code)
         f.args = args
         f.thisVal = if (fn.code.strict || fn.code.isArrow) thisArg else if (thisArg === Undefined || thisArg === JSNull || thisArg == null) realm.global else if (thisArg !is JSObject) JS.toObject(thisArg) else thisArg
         f.newTarget = newTarget
@@ -243,7 +271,7 @@ class VM(val realm: Realm) {
                     val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
                     f.pc = pc
                     if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
-                        val nf = newFrame(fn, thisV, args, Undefined)
+                        val nf = newFrame(fn, thisV, args, Undefined, reuse = true)
                         nf.caller = f; inlineDepth++; tick()
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
                     } else f.push(if (fn is JSObject && fn.isCallable) callValue(fn, thisV, args) else throw notCallable(f, fn, "a function"))
@@ -282,7 +310,9 @@ class VM(val realm: Realm) {
                     if (f === base) { f.pc = pc; currentFrame = f.caller; return v }
                     val c = f.caller!!
                     inlineDepth--
+                    val done = f
                     f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
+                    release(done)
                     f.push(v)
                 }
                 Op.RETURN_VIA_FINALLY -> {

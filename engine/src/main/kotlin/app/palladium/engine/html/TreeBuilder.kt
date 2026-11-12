@@ -134,7 +134,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     private fun generateImplied(except: String? = null) {
         while (stack.isNotEmpty()) {
             val n = stack.last().localName
-            if (n != except && n in setOf("dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc")) stack.removeAt(stack.size - 1) else break
+            if (n != except && n in SET_TREEBUILDER_1) stack.removeAt(stack.size - 1) else break
         }
     }
 
@@ -270,7 +270,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
         val a = t.attrs
         // foreign content
         val c = stack.lastOrNull()
-        if (c != null && c.namespace != Element.HTML_NS && n !in setOf("b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var")) {
+        if (c != null && c.namespace != Element.HTML_NS && n !in SET_TREEBUILDER_2) {
             val e = create(if (c.namespace == Element.SVG_NS) svgCase(n) else n, a, c.namespace)
             insertElement(e, push = !t.selfClosing); return
         }
@@ -418,7 +418,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     private fun tableTag(t: Token.StartTag) {
         val n = t.name; val a = t.attrs
         val inTable = stack.any { it.isHtml("table") }
-        if (!inTable) { if (n in setOf("td", "th", "tr", "tbody", "thead", "tfoot", "caption", "col", "colgroup")) return }
+        if (!inTable) { if (n in SET_TREEBUILDER_3) return }
         when (n) {
             "caption" -> { clearToTableContext(); formatting.add(null); insertElement(create(n, a)) }
             "colgroup" -> { clearToTableContext(); insertElement(create(n, a)) }
@@ -525,3 +525,8 @@ object Html {
         return tmp.body?.children?.toList()?.onEach { n -> n.parent?.removeChild(n); if (n is Element) (sequenceOf(n) + n.descendants()).forEach { if (it.isHtml("script")) it.scriptStarted = true } } ?: emptyList()
     }
 }
+
+// sets the hot paths test against, built once
+private val SET_TREEBUILDER_1 = setOf("dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc")
+private val SET_TREEBUILDER_2 = setOf("b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var")
+private val SET_TREEBUILDER_3 = setOf("td", "th", "tr", "tbody", "thead", "tfoot", "caption", "col", "colgroup")
