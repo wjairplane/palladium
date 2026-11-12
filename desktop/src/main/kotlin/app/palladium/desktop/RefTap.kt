@@ -80,7 +80,25 @@ object RefTap {
         }
         val r = geo.clientRects(target, 0.0, scrollY).first()
         logs.clear()
-        tap(r.x + r.w / 2, r.y + r.h / 2, "tap 1")
+        // the rect Geometry reports can sit a few px off what is painted (justified lines, raised text): look for a point that really hits the target
+        var px = r.x + r.w / 2; var py = r.y + r.h / 2
+        run {
+            val opts = PaintOptions(0.0, scrollY, vw, vh, tab.focused, true, emptyList(), false, false)
+            fun inTarget(n: app.palladium.engine.dom.Node?): Boolean { var x = n; while (x != null) { if (x === target) return true; x = x.parent }; return false }
+            if (!inTarget(ui.submit<app.palladium.engine.dom.Node?> { tab.page.hitTestTree(tree, px, py, opts) }.get())) {
+                var found = false
+                val wide = System.getenv("SCANALL") != null
+                var yy = if (wide) r.y - 70 else r.y - 20; while (yy < (if (wide) r.y + 70 else r.y + r.h + 20) && !found) { var xx = if (wide) 0.0 else r.x - 30; while (xx < (if (wide) vw else r.x + r.w + 30) && !found) { if (inTarget(ui.submit<app.palladium.engine.dom.Node?> { tab.page.hitTestTree(tree, xx, yy, opts) }.get())) { px = xx; py = yy; found = true }; xx += if (wide) 4.0 else 2.0 }; yy += if (wide) 3.0 else 2.0 }
+                println("Geometry rect centre missed the target; hit-scan ${if (found) "found it at ($px,$py) vs rect ${r.x},${r.y} ${r.w}x${r.h}" else "found nothing near it"}")
+            }
+        }
+        if (System.getenv("SCANROW") != null) {
+            val opts = PaintOptions(0.0, scrollY, vw, vh, tab.focused, true, emptyList(), false, false)
+            val sb = StringBuilder(); var xx = 40.0
+            while (xx < vw) { val n = ui.submit<app.palladium.engine.dom.Node?> { tab.page.hitTestTree(tree, xx, py, opts) }.get(); val el = n as? Element ?: n?.parent as? Element; sb.append(el?.localName ?: "-").append(' '); xx += 20.0 }
+            println("row y=$py (scrollY=${scrollY.toInt()}): $sb")
+        }
+        tap(px, py, "tap 1")
         for (i in 1..waitSec.toInt()) { Thread.sleep(1000); ui.submit { }.get() }
         probe("PROBE_AFTER"); Thread.sleep(1500)
         tree = layout()
