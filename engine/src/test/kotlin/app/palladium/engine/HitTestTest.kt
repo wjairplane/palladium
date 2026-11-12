@@ -38,4 +38,12 @@ class HitTestTest {
         val h = hit("<div id=d style='height:30px'><span id=s style='visibility:hidden'>hidden words here</span></div>", 10.0, 8.0)
         assertEquals("d", h?.getAttribute("id"))
     }
+
+    /** The hit-test Gfx draws nothing and cannot size an image: a loaded video poster or image button must not throw (a Wikipedia tap while a poster was loaded did). */
+    @Test fun loadedPosterAndImageButtonDoNotThrow() {
+        val host = object : PaintHost { override fun image(url: String): Any? = Any() }
+        val t = Pipeline.layoutHtml("<!doctype html><style>body{margin:0}</style><video id=v poster=p.jpg width=250 height=100></video><input id=b type=image src=b.png width=40 height=20>", 800.0)
+        val node = HitTest.at(t, { Painter(t, t.layout.measurer, host, PaintOptions(0.0, 0.0, 800.0, 600.0)).also { it.cullMargin = 0.0 } }, 10.0, 10.0)
+        assertEquals("v", (node as? Element)?.getAttribute("id"))
+    }
 }

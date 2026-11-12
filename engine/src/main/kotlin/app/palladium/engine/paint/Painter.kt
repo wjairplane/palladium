@@ -799,7 +799,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             ReplacedKind.CANVAS -> { val c = host.canvas(e!!); if (c != null) { val sz = g.imageSize(c) ?: return; g.drawImage(c, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) } }
             ReplacedKind.VIDEO -> {
                 val poster = e?.getAttribute("poster")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }
-                if (poster != null) { val sz = g.imageSize(poster)!!; drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) } }
+                val psz = poster?.let { g.imageSize(it) }   // null for a Gfx that cannot size images (hit testing) or a handle it does not know
+                if (poster != null && psz != null) { val sz = psz; drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) } }
                 else g.fillRect(cx, cy, cw, ch, Color.BLACK)
                 val tri = PathData().moveTo(cx + cw / 2 - 12, cy + ch / 2 - 15).lineTo(cx + cw / 2 + 16, cy + ch / 2).lineTo(cx + cw / 2 - 12, cy + ch / 2 + 15).close()
                 g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
@@ -874,7 +875,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             }
             "color" -> { g.fillRect(cx + 2, cy + 2, cw - 4, ch - 4, Color.parse(e.formValue ?: e.getAttribute("value") ?: "#000000") ?: Color.BLACK) }
             "button", "submit", "reset", "image" -> {
-                if (type == "image") { val src = e.getAttribute("src")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }; if (src != null) { val sz = g.imageSize(src)!!; g.drawImage(src, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) }; return }
+                if (type == "image") { val src = e.getAttribute("src")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }; if (src != null) { val sz = g.imageSize(src); if (sz != null) g.drawImage(src, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) }; return }
                 val label = e.getAttribute("value") ?: when (type) { "submit" -> "Submit"; "reset" -> "Reset"; else -> "" }
                 val tw = measurer.width(label, font)
                 g.save(); g.clipRect(r.bl, r.bt, r.w - r.bl - r.br, r.h - r.bt - r.bb)
