@@ -190,7 +190,31 @@ class StyleEngine(var env: Env) {
         return if (t.contains(" or ")) ok.any { it } else ok.all { it }
     }
 
+    /** What the indexed selectors look at besides an element and its ancestors, for [restyle]: siblings before it, siblings after it, descendants. */
+    var siblingSensitive = false; private set
+    var lastSensitive = false; private set
+    var nthLastSensitive = false; private set
+    /** `:has()` in the compound an element is matched as (its style then depends on its descendants), or in one for its ancestors or siblings. */
+    var hasInSubject = false; private set
+    var hasInAncestor = false; private set
+    private fun noteSelector(x: Selector, subject: Boolean = true) {
+        for ((i, c) in x.compounds.withIndex()) {
+            val isSubject = subject && i == x.compounds.size - 1
+            if (c.comb == Comb.NEXT || c.comb == Comb.SUBSEQUENT) siblingSensitive = true
+            for (p in c.parts) if (p is Simple.Pseudo) {
+                when (p.name) {
+                    "first-child", "nth-child", "first-of-type", "nth-of-type" -> siblingSensitive = true
+                    "last-child", "only-child", "last-of-type", "only-of-type" -> lastSensitive = true
+                    "nth-last-child", "nth-last-of-type" -> nthLastSensitive = true
+                    "has" -> if (isSubject) hasInSubject = true else hasInAncestor = true
+                }
+                if (p.name != "has") p.inner?.forEach { noteSelector(it, isSubject) }
+            }
+        }
+    }
+
     private fun index(ix: Indexed) {
+        noteSelector(ix.sel)
         val t = if (ix.sel.pseudoElement != null) pseudos else main
         t.size++
         val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
@@ -310,10 +334,84 @@ class StyleEngine(var env: Env) {
         val map = java.util.IdentityHashMap<Element, ComputedStyle>()
         // the DOM doesn't change during one pass: `:has()` answers are remembered for it
         val base = ctx
-        ctx = MatchContext(base.hover, base.active, base.focus, HasMemo())
+        val memo = HasMemo(); hasMemo = memo
+        ctx = MatchContext(base.hover, base.active, base.focus, memo)
         try { computeTreeInto(doc, map) } finally { ctx = base }
         return map
     }
+    /**
+     * Styles for [doc] after [changes], given [old], this engine's styles from before them (same sheets and environment). Elements the
+     * changes can't reach keep their style objects without selector matching: those outside every changed element's subtree (and,
+     * when sheets look at siblings, its later siblings' subtrees, or all its parent's children's) whose parent kept its style. A
+     * restyled element whose result equals its old one keeps the old object, so its unchanged descendants are kept too.
+     * `:has()`: the last pass's answers are kept and those a change may alter asked again (an ancestor whose answer changed is
+     * restyled with its subtree). Null when that would walk too much: the caller restyles everything. [restyled] counts matched elements.
+     */
+    fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges): MutableMap<Element, ComputedStyle>? {
+        val subtree = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
+        val self = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
+        fun allChildren(p: Node) { for (c in p.children) if (c is Element) subtree.add(c) }
+        fun following(n: Node) { val p = n.parent ?: return; var after = false; for (c in p.children) { if (c === n) after = true else if (after && c is Element) subtree.add(c) } }
+        fun prevElement(p: Node, i: Int): Element? { for (k in minOf(i, p.children.size) - 1 downTo 0) { val x = p.children[k]; if (x is Element) return x }; return null }
+        fun nextElement(p: Node, i: Int): Element? { for (k in i until p.children.size) { val x = p.children[k]; if (x is Element) return x }; return null }
+        /** Children of [p] before index [before] and from index [from] on are its old neighbours of a child added or removed there. */
+        fun around(p: Node, before: Int, from: Int) {
+            if (p is Element) self.add(p)
+            if (nthLastSensitive) { allChildren(p); return }
+            if (siblingSensitive) for (k in from until p.children.size) { val x = p.children[k]; if (x is Element) subtree.add(x) }
+            if (lastSensitive) { prevElement(p, before)?.let { subtree.add(it) }; nextElement(p, from)?.let { subtree.add(it) } }   // :last-child, :only-child
+        }
+        for (e in changes.attrs) { subtree.add(e); if (siblingSensitive) following(e) }
+        for (c in changes.inserted) {
+            val p = c.parent ?: continue
+            if (c !is Element) { allChildren(p); continue }   // a fragment or the like: everything there
+            subtree.add(c)
+            val i = p.children.indexOf(c)
+            around(p, i, i + 1)
+        }
+        for ((k, p) in changes.removed.withIndex()) { val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
+        for (p in changes.textChanged) if (p is Element) self.add(p)
+        val memo = hasMemo ?: HasMemo()
+        val base = ctx
+        if (hasInSubject || hasInAncestor) {
+            // `:has()` answers of the last pass are kept; those a change may alter are taken out: every element in a changed element's
+            // subtree, and its ancestors, which are asked again: an ancestor whose answer changed is restyled with its subtree
+            var walked = 0
+            for (e in changes.attrs) for (d in sequenceOf(e) + e.descendants()) { memo.forget(d); if (++walked > MAX_HAS_WALK) return null }
+            val ancestors = java.util.LinkedHashSet<Element>()
+            fun up(n: Node?) { var a = n; while (a is Element) { ancestors.add(a); a = a.parent } }
+            for (e in changes.attrs) up(e.parent); for (c in changes.inserted) up(c.parent); for (p in changes.removed) up(p); for (p in changes.textChanged) up(p)
+            val before = ancestors.map { it to memo.forget(it) }
+            val c = MatchContext(base.hover, base.active, base.focus, memo)
+            for ((a, answers) in before) for ((sel, was) in answers) if (memo.descendantMatches(sel, a, c) != was) { subtree.add(a); if (siblingSensitive || lastSensitive) a.parent?.let { allChildren(it) }; break }
+        }
+        hasMemo = memo
+        val map = java.util.IdentityHashMap<Element, ComputedStyle>()
+        ctx = MatchContext(base.hover, base.active, base.focus, memo)
+        restyled = 0
+        fun walk(e: Element, parent: ComputedStyle?, parentKept: Boolean, dirty: Boolean) {
+            val d = dirty || e in subtree
+            val o = old[e]
+            val cs: ComputedStyle; val kept: Boolean
+            if (!d && parentKept && o != null && e !in self) { cs = o; kept = true }
+            else {
+                pseudoMemo.remove(e)
+                val n = computeStyle(e, parent, null) ?: return
+                restyled++
+                if (o != null && parentKept && n.raw == o.raw && n.customProps == o.customProps) { cs = o; kept = true } else { cs = n; kept = false }
+            }
+            map[e] = cs
+            if (cs.display == "none") return
+            for (c in e.children) if (c is Element) walk(c, cs, kept, d)
+        }
+        try { doc.documentElement?.let { walk(it, null, true, false) } } finally { ctx = base }
+        return map
+    }
+    /** The last pass's `:has()` answers, for [restyle]. */
+    private var hasMemo: HasMemo? = null
+    /** Elements [restyle] matched selectors for (the rest kept their styles). */
+    var restyled = 0; private set
+
     private fun computeTreeInto(doc: Document, map: MutableMap<Element, ComputedStyle>) {
         fun walk(e: Element, parent: ComputedStyle?) {
             val cs = compute(e, parent) ?: return
@@ -325,6 +423,7 @@ class StyleEngine(var env: Env) {
     }
 
     companion object {
+        private const val MAX_HAS_WALK = 20000
         private val INHERIT_RAW = listOf("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "clip-rule", "text-anchor", "dominant-baseline", "paint-order", "shape-rendering", "font-kerning", "text-rendering")
         val KNOWN_PROPS = setOf("display", "position", "float", "clear", "visibility", "overflow", "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding", "border", "border-radius", "top", "right", "bottom", "left", "z-index",
             "color", "background", "background-color", "background-image", "font", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration", "text-transform", "white-space", "opacity", "box-shadow", "transform",

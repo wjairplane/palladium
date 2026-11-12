@@ -136,7 +136,7 @@ class ScriptRunner(private val page: Page) {
         if (dirtyPending) { dirtyPending = false; page.scriptsChanged(relayoutPending); relayoutPending = false }
     }
 
-    private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }.also {
+    private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true; Profiler.watch(it) } }.also {
         it.removeOnCancelPolicy = true; it.setKeepAliveTime(30, TimeUnit.SECONDS); it.allowCoreThreadTimeOut(true)
     }
 

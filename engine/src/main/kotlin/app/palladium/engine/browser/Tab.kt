@@ -56,7 +56,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     @Volatile private var generation = 0
     /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
     @Volatile private var loadingPage: Page? = null
-    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true } }
+    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
@@ -161,11 +161,16 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         listener?.onLoadStarted(this, url)
         current = loader.submit {
             var loaded: Page? = null
+            var prof: app.palladium.engine.page.Profiler.Session? = null
             try {
                 val t0 = System.nanoTime()
                 fun since() = (System.nanoTime() - t0) / 1_000_000
                 val p = newPage().also { loaded = it; loadingPage = it }
                 p.timing.startNanos = t0
+                // private tabs: their timing line only, no samples
+                p.profiling = !private
+                val measure0 = platform.measurer.stats?.snapshot()
+                prof = if (private) null else app.palladium.engine.page.Profiler.begin("load of").also { p.loadProfile = it }
                 p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
@@ -212,6 +217,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 if (gen != generation) return@submit
                 loading = false; progress = 100
                 platform.log(p.timing.line(since()))
+                p.loadProfile = null
+                for (l in app.palladium.engine.page.Profiler.end(prof, PROFILE_LOAD_MS, listOfNotNull(measure0?.let { "text: " + platform.measurer.stats!!.since(it) }, "style and layout: " + p.layoutStats.summary()))) platform.log(l)
+                prof = null
                 listener?.onLoadFinished(this)
                 listener?.onInvalidate(this)
                 val frag = resp.url.substringAfter('#', "")
@@ -228,6 +236,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
             } finally {
+                app.palladium.engine.page.Profiler.end(prof, Long.MAX_VALUE); loaded?.loadProfile = null
                 if (loadingPage === loaded) loadingPage = null
                 loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
@@ -393,4 +402,5 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
     fun close() { generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
 }

@@ -77,3 +77,44 @@ class StyleCacheTest {
         assertEquals(2, stats.styled)
     }
 }
+
+class IncrementalRestyleTest {
+    private val css = """
+        .on { color: red } .on .kid { color: blue } .a + .b { color: green } .a ~ .c { font-size: 30px }
+        li:first-child { color: #010101 } li:last-child { color: #020202 } li:only-child { color: #030303 } li:nth-child(2n) { margin-top: 3px }
+        li:nth-last-child(2) { padding-top: 4px } p:empty { height: 9px } .box:has(.flag) { color: #040404 } .box:has(.flag) .kid { color: #050505 }
+        .box:has(.flag) + .after { color: #060606 } [data-x='1'] span { color: #070707 } input:checked + label { color: #080808 }
+    """
+    @Test fun incrementalStylesEqualAFullPass() {
+        val doc = app.palladium.engine.html.Html.parse("""<div id=top><ul id=ul><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li></ul>
+            <div id=box class=box><span class=kid>k</span><i id=deep><b id=f>f</b></i></div><div id=after class=after>x</div>
+            <p id=p></p><div id=s1>a</div><div id=s2>b</div><div id=s3>c</div><input id=cb type=checkbox><label>l</label><div id=dx><span>s</span></div></div>""")
+        val sheets = listOf(app.palladium.engine.css.CssParser.parse(css) to "")
+        val cache = StyleCache(); val stats = LayoutStats()
+        fun lay() = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sheets, useEmbedded = false, styleCache = cache, stats = stats)
+        fun full() = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sheets, useEmbedded = false)
+        fun e(id: String) = doc.getElementById(id)!!
+        val steps = listOf<Pair<String, () -> Unit>>(
+            "class on ancestor" to { e("top").setAttribute("class", "on") },
+            "sibling class" to { e("s1").setAttribute("class", "a"); e("s2").setAttribute("class", "b"); e("s3").setAttribute("class", "c") },
+            "append li" to { e("ul").appendChild(doc.createElement("li")) },
+            "remove first li" to { e("ul").removeChild(e("l1")) },
+            "remove to one li" to { e("ul").removeChild(e("l2")); e("ul").removeChild(e("ul").children.filterIsInstance<app.palladium.engine.dom.Element>().last()) },
+            "has flag" to { e("f").setAttribute("class", "flag") },
+            "has flag gone" to { e("deep").removeChild(e("f")) },
+            "has flag inserted deep" to { e("deep").appendChild(doc.createElement("em").also { it.setAttribute("class", "flag") }) },
+            "text into empty p" to { e("p").appendChild(doc.createTextNode("t")) },
+            "attribute selector" to { e("dx").setAttribute("data-x", "1") },
+            "checked" to { e("cb").checked = true },
+            "remove sibling a" to { e("top").removeChild(e("s1")) },
+        )
+        lay()
+        for ((what, f) in steps) {
+            f()
+            val inc = lay(); val ref = full()
+            for ((el, cs) in ref.styles) assertEquals(cs.raw, inc.styles[el]?.raw, "$what: <${el.localName} id=${el.id}>")
+            assertEquals(ref.styles.size, inc.styles.size, what)
+        }
+        assertTrue(stats.elementsStyled < stats.styled * 30L, "restyles were partial: ${stats.summary()}")
+    }
+}

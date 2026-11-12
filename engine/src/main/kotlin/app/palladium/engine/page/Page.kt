@@ -166,7 +166,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             if (hasScripts) {
                 sr.prefetch(); collectStylesheets(); startImages(); title = titleText()
                 sr.onRenderBlockingDone = { showNow() }
-                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} }, "palladium-show").also { it.isDaemon = true }.start()
+                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
             }
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
@@ -410,7 +410,21 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Every layout of this page (its own and its scripts'), for the diagnostics. */
     val layoutStats = LayoutStats()
 
-    @Synchronized fun layout(): RenderTree {
+    /** False for private tabs: no profile of their layouts. */
+    @Volatile var profiling = true
+    /** The profile of this page's load while it lasts (its layouts are part of it). */
+    @Volatile var loadProfile: Profiler.Session? = null
+    /** A layout outside a load (forced by a script, or the host's) profiled on its own: reported when slower than [PROFILE_LAYOUT_MS]. */
+    internal fun <T> profiledLayout(what: String, f: () -> T): T {
+        val s = if (profiling && loadProfile == null && layoutReports < 3) Profiler.begin(what) else null
+        try { return f() } finally {
+            if (s != null) Profiler.end(s, PROFILE_LAYOUT_MS, listOf("style and layout so far: " + layoutStats.summary())).let { if (it.isNotEmpty()) { layoutReports++; it.forEach(platform::log) } }
+        }
+    }
+    @Volatile private var layoutReports = 0
+
+    @Synchronized fun layout(): RenderTree = profiledLayout("layout") { layoutNow() }
+    private fun layoutNow(): RenderTree {
         val v = doc.renderVersion
         val env = env()
         val sv = sheetsVersion
@@ -491,6 +505,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         const val CSS_WAIT_MS = 20_000L
         /** Longest the first showing of a page waits for its render-blocking scripts once its styles are in. */
         const val RENDER_BLOCKING_WAIT_MS = 1000L
+        /** Layouts outside a load at least this slow get a profile in the log (at most 3 per page). */
+        const val PROFILE_LAYOUT_MS = 1000L
         /**
          * Parallel downloads per page (stylesheets, scripts, images). Over HTTP/1.1 every request needs a connection of its own;
          * 10 rather than a browser's 6 per host roughly halves the wait for a page with dozens of stylesheets (bing.com: 70).

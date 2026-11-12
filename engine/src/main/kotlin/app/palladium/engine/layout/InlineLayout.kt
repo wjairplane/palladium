@@ -264,7 +264,7 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
             if (dropCount > 0) {
                 // move j back: need token indices; map lineToks back to toks by identity
                 val lastKept = lineToks[keep - 1]
-                val idx = toks.indexOfLast { it === lastKept }
+                var idx = j - 1; while (idx >= 0 && toks[idx] !== lastKept) idx--   // on this line: not a search of the whole paragraph per line
                 endIdx = idx + 1
                 while (lineToks.size > keep) lineToks.removeAt(lineToks.size - 1)
             }
@@ -291,7 +291,10 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
             if (i >= n) break
             continue
         }
-        val isLast = i >= n || toks.drop(i).none { it.kind == T_WORD || it.kind == T_ATOMIC || it.kind == T_NEWLINE || it.kind == T_SPACE && !it.collapsible }
+        // from the end: copying the rest of the paragraph per line made long paragraphs quadratic
+        var lastVisible = toks.size - 1
+        while (lastVisible >= i && toks[lastVisible].let { !(it.kind == T_WORD || it.kind == T_ATOMIC || it.kind == T_NEWLINE || it.kind == T_SPACE && !it.collapsible) }) lastVisible--
+        val isLast = i >= n || lastVisible < i
         val line = finishLine(box, lineToks, openStack, y, left, right, startX, contentW, first, forced || isLast, strutAsc, strutDesc, strutHL, strutLH, rtl, insideMarkerW)
         lines.add(line); nLines++
         if (firstBaseline == null) firstBaseline = line.y + line.baseline
