@@ -230,26 +230,25 @@ class StyleEngine(var env: Env) {
 
     private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean)
 
-    private fun collect(e: Element, pseudo: String?, inlineStyle: List<Declaration>?): List<Match> {
-        val out = ArrayList<Match>()
+    /** The rules whose selectors match [e] (as [pseudo]), into [out]: what its style is built from, besides hints and inline style. */
+    private fun collectRules(e: Element, pseudo: String?, out: ArrayList<Indexed>) {
         val t = if (pseudo == null) main else pseudos
+        if (t.size == 0) return
         fun consider(list: List<Indexed>?) {
             if (list == null) return
-            for (ix in list) {
-                if (ix.sel.pseudoElement != pseudo) continue
-                if (ix.sel.matches(e, ctx)) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
-            }
+            for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, ctx)) out.add(ix)
         }
-        if (t.size > 0) {
-            if (e.id.isNotEmpty()) consider(t.byId[e.id])
-            for (c in e.classList) consider(t.byClass[c])
-            consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
-            consider(t.universal)
-        }
-        if (pseudo == null) {
-            for (d in PresentationalHints.declarations(e)) out.add(Match(d, 1, -1, -1, false))
-            inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
-        }
+        if (e.id.isNotEmpty()) consider(t.byId[e.id])
+        for (c in e.classList) consider(t.byClass[c])
+        consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
+        consider(t.universal)
+    }
+
+    private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): List<Match> {
+        val out = ArrayList<Match>()
+        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
+        for (d in hints) out.add(Match(d, 1, -1, -1, false))
+        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
         return out
     }
 
@@ -266,9 +265,50 @@ class StyleEngine(var env: Env) {
         memo.add(pseudo); memo.add(parent); memo.add(r)
         return r
     }
+
+    /**
+     * Style sharing: a style is a function of the matched rules, the presentational hints, the inline style and the parent's style,
+     * so elements alike in all four (list items, links in one paragraph, table cells, cousins under shared parents) get one object,
+     * built once. The root and body are never shared: their overflow is changed after the pass (see Pipeline.propagateOverflow).
+     */
+    private class ShareKey(val parent: ComputedStyle?, val pseudo: String?, val rules: IntArray, val hints: List<Declaration>, val inline: String?) {
+        private val h: Int = run {
+            var x = (parent?.uid ?: 0) * 31 + (pseudo?.hashCode() ?: 0)
+            for (r in rules) x = x * 31 + r
+            for (d in hints) x = x * 31 + d.prop.hashCode() * 7 + d.value.hashCode()
+            x * 31 + (inline?.hashCode() ?: 0)
+        }
+        override fun hashCode() = h
+        override fun equals(other: Any?): Boolean {
+            if (other !is ShareKey || other.h != h || other.parent !== parent || other.pseudo != pseudo || other.inline != inline || !rules.contentEquals(other.rules) || other.hints.size != hints.size) return false
+            for (i in hints.indices) { val a = hints[i]; val b = other.hints[i]; if (a.prop != b.prop || a.value != b.value || a.important != b.important) return false }
+            return true
+        }
+    }
+    private val shared = HashMap<ShareKey, ComputedStyle>()
+    private val ruleBuf = ArrayList<Indexed>()
+    /** Inline `style` attributes parsed once per text. */
+    private val inlineParsed = HashMap<String, List<Declaration>>()
+    /** Elements given a shared style (a diagnostic). */
+    var sharedHits = 0L; private set
+
     private fun computeStyle(e: Element, parent: ComputedStyle?, pseudo: String?): ComputedStyle? {
-        val inline = e.getAttribute("style")?.let { if (pseudo == null) CssParser.parseDeclarations(it) else null }
-        val matches = collect(e, pseudo, inline)
+        val styleAttr = if (pseudo == null) e.getAttribute("style") else null
+        val inline = styleAttr?.let { a -> inlineParsed[a] ?: CssParser.parseDeclarations(a).also { if (inlineParsed.size > 4000) inlineParsed.clear(); inlineParsed[a] = it } }
+        val rules = ruleBuf; rules.clear()
+        try { collectRules(e, pseudo, rules) } catch (x: Throwable) { rules.clear(); throw x }
+        val hints = if (pseudo == null) PresentationalHints.declarations(e) else emptyList()
+        if (pseudo != null && rules.isEmpty()) return null
+        val shareable = parent != null && !(e.localName == "body" && e.parent?.parent is Document)
+        val ids = IntArray(rules.size) { rules[it].seq }.also { it.sort() }
+        val key = if (shareable) ShareKey(parent, pseudo, ids, hints, styleAttr) else null
+        if (key != null) shared[key]?.let { sharedHits++; return if (it === NO_STYLE) null else it }
+        val r = buildStyle(e, parent, pseudo, matchesOf(ArrayList(rules), hints, inline))
+        if (key != null) { if (shared.size > MAX_SHARED) shared.clear(); shared[key] = r ?: NO_STYLE }
+        return r
+    }
+
+    private fun buildStyle(e: Element, parent: ComputedStyle?, pseudo: String?, matches: List<Match>): ComputedStyle? {
         if (pseudo != null && matches.isEmpty()) return null
         // sort: normal before important; within, origin then specificity then order
         val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
@@ -331,12 +371,14 @@ class StyleEngine(var env: Env) {
 
     /** Compute styles for an entire document tree. */
     fun computeTree(doc: Document): MutableMap<Element, ComputedStyle> {
+        shared.clear()
         val map = java.util.IdentityHashMap<Element, ComputedStyle>()
         // the DOM doesn't change during one pass: `:has()` answers are remembered for it
         val base = ctx
         val memo = HasMemo(); hasMemo = memo
-        ctx = MatchContext(base.hover, base.active, base.focus, memo)
-        try { computeTreeInto(doc, map) } finally { ctx = base }
+        val f = AncestorFilter()
+        ctx = MatchContext(base.hover, base.active, base.focus, memo, f)
+        try { computeTreeInto(doc, map, f) } finally { ctx = base }
         return map
     }
     /**
@@ -387,7 +429,8 @@ class StyleEngine(var env: Env) {
         }
         hasMemo = memo
         val map = java.util.IdentityHashMap<Element, ComputedStyle>()
-        ctx = MatchContext(base.hover, base.active, base.focus, memo)
+        val f = AncestorFilter()
+        ctx = MatchContext(base.hover, base.active, base.focus, memo, f)
         restyled = 0
         fun walk(e: Element, parent: ComputedStyle?, parentKept: Boolean, dirty: Boolean) {
             val d = dirty || e in subtree
@@ -395,6 +438,7 @@ class StyleEngine(var env: Env) {
             val cs: ComputedStyle; val kept: Boolean
             if (!d && parentKept && o != null && e !in self) { cs = o; kept = true }
             else {
+                f.top = e
                 pseudoMemo.remove(e)
                 val n = computeStyle(e, parent, null) ?: return
                 restyled++
@@ -402,7 +446,9 @@ class StyleEngine(var env: Env) {
             }
             map[e] = cs
             if (cs.display == "none") return
-            for (c in e.children) if (c is Element) walk(c, cs, kept, d)
+            f.push(e)
+            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
+            f.pop()
         }
         try { doc.documentElement?.let { walk(it, null, true, false) } } finally { ctx = base }
         return map
@@ -412,18 +458,25 @@ class StyleEngine(var env: Env) {
     /** Elements [restyle] matched selectors for (the rest kept their styles). */
     var restyled = 0; private set
 
-    private fun computeTreeInto(doc: Document, map: MutableMap<Element, ComputedStyle>) {
+    private fun computeTreeInto(doc: Document, map: MutableMap<Element, ComputedStyle>, f: AncestorFilter) {
         fun walk(e: Element, parent: ComputedStyle?) {
+            f.top = e
             val cs = compute(e, parent) ?: return
             map[e] = cs
-            if (cs.display == "none" || cs.display == "contents" && false) { return }
-            for (c in e.children) if (c is Element) walk(c, cs)
+            if (cs.display == "none") return
+            f.push(e)
+            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
+            f.pop()
         }
         doc.documentElement?.let { walk(it, null) }
+        f.top = null
     }
 
     companion object {
         private const val MAX_HAS_WALK = 20000
+        private const val MAX_SHARED = 50000
+        /** A shared "no style" answer (a pseudo-element without content). */
+        private val NO_STYLE = ComputedStyle()
         private val INHERIT_RAW = listOf("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "clip-rule", "text-anchor", "dominant-baseline", "paint-order", "shape-rendering", "font-kerning", "text-rendering")
         val KNOWN_PROPS = setOf("display", "position", "float", "clear", "visibility", "overflow", "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding", "border", "border-radius", "top", "right", "bottom", "left", "z-index",
             "color", "background", "background-color", "background-image", "font", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration", "text-transform", "white-space", "opacity", "box-shadow", "transform",

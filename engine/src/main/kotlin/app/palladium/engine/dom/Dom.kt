@@ -6,6 +6,14 @@ abstract class Node {
     var document: Document? = null
     /** Opaque slot for host bindings (JS wrappers, layout boxes). */
     var userData: Any? = null
+    /** Where this node was last seen in its parent's children: checked before use, so a stale hint costs one indexOf (sibling lookups were a linear scan each). */
+    @JvmField var indexHint = -1
+    /** This node's index in [p]'s children, or -1. */
+    fun indexIn(p: Node): Int {
+        val h = indexHint; val ch = p.children
+        if (h >= 0 && h < ch.size && ch[h] === this) return h
+        val i = ch.indexOf(this); indexHint = i; return i
+    }
 
     abstract val nodeName: String
     abstract val nodeType: Int
@@ -23,7 +31,7 @@ abstract class Node {
     fun insertBefore(c: Node, ref: Node?): Node {
         if (ref == null) return appendChild(c)
         c.parent?.removeChild(c)
-        val i = children.indexOf(ref).let { if (it < 0) children.size else it }
+        val i = (if (ref.parent === this) ref.indexIn(this) else -1).let { if (it < 0) children.size else it }
         c.parent = this
         children.add(i, c)
         adopt(c)
@@ -33,7 +41,7 @@ abstract class Node {
     }
 
     fun removeChild(c: Node): Node {
-        val i = children.indexOf(c)
+        val i = c.indexIn(this)
         if (i >= 0) { children.removeAt(i); c.parent = null; document?.mutated(this, c, i) }
         return c
     }
@@ -48,8 +56,8 @@ abstract class Node {
 
     val firstChild get() = children.firstOrNull()
     val lastChild get() = children.lastOrNull()
-    val nextSibling: Node? get() { val p = parent ?: return null; val i = p.children.indexOf(this); return p.children.getOrNull(i + 1) }
-    val previousSibling: Node? get() { val p = parent ?: return null; val i = p.children.indexOf(this); return p.children.getOrNull(i - 1) }
+    val nextSibling: Node? get() { val p = parent ?: return null; val i = indexIn(p); return p.children.getOrNull(i + 1)?.also { it.indexHint = i + 1 } }
+    val previousSibling: Node? get() { val p = parent ?: return null; val i = indexIn(p); return (if (i > 0) p.children[i - 1] else null)?.also { it.indexHint = i - 1 } }
 
     open val textContent: String
         get() = StringBuilder().also { sb -> collectText(this, sb) }.toString()
@@ -96,19 +104,18 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     var id: String get() = attrs["id"] ?: ""; set(v) { setAttribute("id", v) }
     val className: String get() = attrs["class"] ?: ""
-    /** The class tokens; split once per class attribute value (selector matching asks for them for every rule it tries). */
-    val classList: List<String> get() {
-        val src = attrs["class"] ?: return emptyList()
-        val c = classCache
-        if (c != null && c.first === src) return c.second
-        return splitClasses(src).also { classCache = src to it }
-    }
-    @Volatile private var classCache: Pair<String, List<String>>? = null
+    /**
+     * The class tokens, split once per class attribute value: selector matching asks for them for every rule it tries, so they are
+     * kept without a map lookup, and dropped by [setAttribute], [removeAttribute] and [attrsReplaced] (call it after writing [attrs] directly).
+     */
+    val classList: List<String> get() = classCache ?: (attrs["class"]?.let { splitClasses(it) } ?: emptyList()).also { classCache = it }
+    @Volatile private var classCache: List<String>? = null
+    fun attrsReplaced() { classCache = null }
 
     fun getAttribute(n: String): String? = attrs[n.lowercase()]
     fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
-    fun setAttribute(n: String, v: String) { val old = attrs.put(if (namespace == HTML_NS) n.lowercase() else n, v); document?.attributeChanged(this, n, old) }
-    fun removeAttribute(n: String) { val old = attrs.remove(n.lowercase()); document?.attributeChanged(this, n, old) }
+    fun setAttribute(n: String, v: String) { val k = if (namespace == HTML_NS) n.lowercase() else n; val old = attrs.put(k, v); if (k == "class") classCache = null; document?.attributeChanged(this, n, old) }
+    fun removeAttribute(n: String) { val k = n.lowercase(); val old = attrs.remove(k); if (k == "class") classCache = null; document?.attributeChanged(this, n, old) }
 
     val childElements: List<Element> get() = children.filterIsInstance<Element>()
 
