@@ -31,6 +31,7 @@ class TapTest {
         override fun log(msg: String) { logs.add(msg) }
     }
     private val pages = ConcurrentHashMap<String, String>()
+    private val delays = ConcurrentHashMap<String, Long>()
     private lateinit var server: HttpServer
     private lateinit var base: String
     private val tabs = ArrayList<Tab>()
@@ -40,6 +41,7 @@ class TapTest {
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.executor = java.util.concurrent.Executors.newCachedThreadPool()
         server.createContext("/") { ex ->
+            delays[ex.requestURI.path]?.let { Thread.sleep(it) }
             val b = (pages[ex.requestURI.path] ?: "<title>${ex.requestURI.path.removePrefix("/")}</title>").toByteArray()
             ex.responseHeaders.add("Content-Type", "text/html"); ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
         }
@@ -138,6 +140,24 @@ class TapTest {
         val ms = tapAndTimeLoad(t)
         assertNotNull(ms, "the tap was lost; logs=${logs.takeLast(5)}")
         assertTrue(ms < 1000, "the link waited $ms ms for work queued after the handler")
+    }
+
+    /** A tap while the page is still loading (a slow script and an image are on their way, and the page is already shown) follows the link. */
+    @Test fun aTapDuringTheLoadFollowsTheLink() {
+        pages["/start.html"] = "<!doctype html><title>start</title><p>Text <a id=link href=/next.html>next page</a></p><img src=/slow.png><script src=/slow.js async></script>"
+        delays["/slow.png"] = 4000; delays["/slow.js"] = 4000
+        pages["/slow.js"] = "document.getElementById('link').addEventListener('click', function () { window.handled = true })"
+        val t = Tab(platform, HttpClient().also { it.cacheEnabled = false }, object : TabListener {
+            override fun onLoadStarted(tab: Tab, url: String) { loads.add(url.substringAfterLast('/')) }
+        })
+        t.javascriptEnabled = true; t.deviceWidth = 412.0; t.deviceHeight = 800.0
+        tabs.add(t)
+        t.load("$base/start.html")
+        assertEquals("start.html", loads.poll(5, TimeUnit.SECONDS))
+        waitFor(what = "page shown") { t.page.tree != null }
+        assertTrue(t.loading, "the load should still be going")
+        t.click(link(t).firstChild)
+        assertEquals("next.html", loads.poll(3, TimeUnit.SECONDS), "the tap during the load was lost; logs=${logs.takeLast(5)}")
     }
 
     /** A tap navigates while the page's own scripts keep running; a late request from the old page doesn't take the tab back. */
