@@ -76,4 +76,37 @@ class HitTestTest {
             assertTrue(checked > 4000)
         }
     }
+
+    /** Wikipedia's reference number: the link's text sits in a span with pointer-events:none, and the tap must still reach the link. */
+    @Test fun pointerEventsNoneOnInlineTextLetsTheEnclosingInlineTakeTheTap() {
+        val html = "<p style='margin:0'>text <sup id=su><a id=ref href=#n><span id=num style='pointer-events:none'>[1]</span></a></sup> more</p>"
+        val t = Pipeline.layoutHtml("<!doctype html><style>body{margin:0}</style>$html", 800.0)
+        val g = Geometry.of(t, 800.0, 600.0)
+        val r = g.clientRects(t.doc.getElementById("ref")!!, 0.0, 0.0).first()
+        for (full in listOf(false, true)) {
+            val node = HitTest.at(t, { Painter(t, t.layout.measurer, object : PaintHost {}, PaintOptions(0.0, 0.0, 800.0, 600.0)).also { it.cullMargin = 0.0 } }, r.x + r.w / 2, r.y + r.h / 2, full)
+            var e: Node? = node; while (e != null && e !is Element) e = e.parent
+            assertEquals("ref", (e as? Element)?.id, "full=$full")
+        }
+    }
+
+    @Test fun pointerEventsNoneWithoutAnEnclosingInlineFallsToTheBlock() {
+        val h = hit("<div id=d style='height:30px'><span id=s style='pointer-events:none'>words here</span></div>", 10.0, 8.0)
+        assertEquals("d", h?.getAttribute("id"))
+    }
+
+    /** Floats paint above the block boxes of what follows them in the source: a tap on a floated thumbnail reaches it, not the paragraph beside it. */
+    @Test fun aFloatIsAboveAFollowingBlock() {
+        val html = "<div><div id=f style='float:right;width:120px;height:100px'><a id=l href=/x style='display:block;height:100px'>img</a></div><p id=p style='margin:0'>short text</p><p style='margin:0;height:200px'>more</p></div>"
+        val t = Pipeline.layoutHtml("<!doctype html><style>body{margin:0}</style>$html", 800.0)
+        val node = HitTest.at(t, { Painter(t, t.layout.measurer, object : PaintHost {}, PaintOptions(0.0, 0.0, 800.0, 600.0)).also { it.cullMargin = 0.0 } }, 790.0, 50.0)
+        val h = node as? Element
+        assertEquals("l", h?.getAttribute("id"))
+    }
+
+    /** A table row is under the cells of the rows above it that span into it. */
+    @Test fun aRowSpannedByAnEarlierCellDoesNotCoverTheCell() {
+        val h = hit("<table style='border-spacing:0'><tr id=r1><td id=c rowspan=2 style='width:100px;height:60px'>spanning</td><td>a</td></tr><tr id=r2><td>b</td></tr></table>", 20.0, 45.0)
+        assertEquals("c", h?.getAttribute("id"))
+    }
 }

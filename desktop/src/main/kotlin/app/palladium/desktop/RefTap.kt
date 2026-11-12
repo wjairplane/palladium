@@ -28,6 +28,11 @@ object RefTap {
         val parts = sel.split(' ').filter { it.isNotEmpty() }
         return root.descendants().filter { e -> matches(e, parts.last()) && (parts.size == 1 || run { var ok = parts.size - 2; var p = e.parent; while (p != null && ok >= 0) { if (p is Element && matches(p, parts[ok])) ok--; p = p.parent }; ok < 0 }) }.drop(index).firstOrNull()
     }
+    private fun selText(s: app.palladium.engine.css.Selector): String = s.compounds.joinToString("") { c ->
+        (when (c.comb) { app.palladium.engine.css.Comb.DESCENDANT -> " "; app.palladium.engine.css.Comb.CHILD -> " > "; app.palladium.engine.css.Comb.NEXT -> " + "; app.palladium.engine.css.Comb.SUBSEQUENT -> " ~ "; else -> "" }) +
+        c.parts.joinToString("") { p -> when (p) {
+            is app.palladium.engine.css.Simple.Type -> p.name; app.palladium.engine.css.Simple.Universal -> "*"; is app.palladium.engine.css.Simple.Id -> "#" + p.id; is app.palladium.engine.css.Simple.Class -> "." + p.cls
+            is app.palladium.engine.css.Simple.Attr -> "[" + p.name + (p.op ?: "") + p.value + "]"; is app.palladium.engine.css.Simple.Pseudo -> ":" + p.name + (p.arg?.let { "($it)" } ?: ""); is app.palladium.engine.css.Simple.PseudoElement -> "::" + p.name } } }
     private fun desc(e: Element) = "<${e.localName}${e.getAttribute("id")?.let { " id=$it" } ?: ""}${e.getAttribute("class")?.let { " class=" + it.take(60) } ?: ""}>"
 
     @JvmStatic fun main(args: Array<String>) {
@@ -59,13 +64,14 @@ object RefTap {
             val run = sr.javaClass.getMethod("runEvent", kotlin.jvm.functions.Function0::class.java)
             val realm = rf.get(sr) as app.palladium.engine.js.Realm
             run.invoke(sr, { try { realm.runScript(code) } catch (e: Throwable) { logs.add("probe failed: $e") } })
+            Thread.sleep(400); synchronized(logs) { for (l in logs.filter { it.contains("console:") || it.contains("probe failed") }.takeLast(10)) println("  $env: " + l.substringAfter(' ')) }
         } catch (e: Throwable) { println("probe reflection failed: $e") } } }
         probe("PROBE_BEFORE"); Thread.sleep(500)
         val before = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>()); tree.doc.documentElement!!.descendants().forEach { before.add(it) }
         val vw = dw / scale; val vh = dh / scale
         val geo = Geometry.of(tree, vw, vh)
         val r0 = geo.clientRects(target, 0.0, 0.0).firstOrNull()
-        println("page ${url} width=$dw initialScale=${"%.3f".format(scale)} layoutWidth=${tab.page.layoutWidth} js=${tab.javascriptEnabled}; target ${desc(target)} rect=$r0")
+        println("page ${url} width=$dw initialScale=${"%.3f".format(scale)} layoutWidth=${tab.page.layoutWidth} js=${tab.javascriptEnabled}; target ${desc(target)} rect=${r0?.let { "x=%.1f y=%.1f w=%.1f h=%.1f".format(it.x, it.y, it.w, it.h) }}")
         if (r0 == null) { tab.close(); System.exit(1); return }
         val scrollY = (r0.y - vh / 3).coerceAtLeast(0.0)
         fun tap(cx: Double, cy: Double, label: String) {
@@ -114,6 +120,14 @@ object RefTap {
             val st = tree.styles[e]; val b = tree.boxes[e]
             println("  [by class] ${desc(e)} display=${st?.display} pos=${st?.position} vis=${st?.visibility} op=${st?.opacity} box=${b?.let { "${it.w.toInt()}x${it.h.toInt()}" }}")
         }
+        // PNG=file: what is on screen now (viewport at scrollY, as the page shows it), painted with the Java2D backend
+        fun snapshot(tag: String) = System.getenv("PNG")?.let { f ->
+            val img = java.awt.image.BufferedImage(dw.toInt(), dh.toInt(), java.awt.image.BufferedImage.TYPE_INT_ARGB)
+            val g2 = AwtGfx(img.createGraphics(), img.width, img.height)
+            tab.page.paintTree(tree, g2, PaintOptions(0.0, scrollY, vw, vh, null, true, emptyList(), false, false))
+            javax.imageio.ImageIO.write(img, "png", java.io.File(f.replace(".png", "-$tag.png"))); println("wrote " + f.replace(".png", "-$tag.png"))
+        }
+        snapshot("after-tap")
         // where the overlay is and what a tap lands on: FOLLOW="selector" shows that element's rect and the hit at its centre, then taps (10,10) (outside) and reports again
         System.getenv("FOLLOW")?.let { fsel ->
             fun report(tag: String) {
@@ -124,11 +138,22 @@ object RefTap {
                 val opts = PaintOptions(0.0, scrollY, vw, vh, tab.focused, true, emptyList(), false, false)
                 val ctr = rr?.let { ui.submit<app.palladium.engine.dom.Node?> { tab.page.hitTestTree(tree, it.x + it.w / 2, it.y + it.h / 2, opts) }.get() }
                 val corner = ui.submit<app.palladium.engine.dom.Node?> { tab.page.hitTestTree(tree, 10.0, 10.0, opts) }.get()
-                println("[$tag] '$fsel' ${fe?.let { desc(it) }} vis=${fe?.let { tree.styles[it]?.visibility }} pos=${fe?.let { tree.styles[it]?.position }} display=${fe?.let { tree.styles[it]?.display }} top=${fe?.let { tree.styles[it]?.top }} rect=${rr?.let { "x=${it.x.toInt()} y=${it.y.toInt()} w=${it.w.toInt()} h=${it.h.toInt()}" }} viewport=${vw.toInt()}x${vh.toInt()}; hit at its centre: ${(ctr as? Element ?: ctr?.parent as? Element)?.let { desc(it) }}; hit at (10,10): ${(corner as? Element ?: corner?.parent as? Element)?.let { desc(it) }}")
+                println("[$tag] '$fsel' ${fe?.let { desc(it) }} vis=${fe?.let { tree.styles[it]?.visibility }} pos=${fe?.let { tree.styles[it]?.position }} display=${fe?.let { tree.styles[it]?.display }} top=${fe?.let { tree.styles[it]?.top }} rect=${rr?.let { "x=${it.x.toInt()} y=${it.y.toInt()} w=${it.w.toInt()} h=${it.h.toInt()}" }} viewport=${vw.toInt()}x${vh.toInt()}; bg=${fe?.let { "#%08x raw=%s color=#%08x".format(tree.styles[it]?.backgroundColor ?: 0, tree.styles[it]?.raw?.get("background-color") ?: tree.styles[it]?.raw?.get("background"), tree.styles[it]?.color ?: 0) }}; hit at its centre: ${(ctr as? Element ?: ctr?.parent as? Element)?.let { desc(it) }}; hit at (10,10): ${(corner as? Element ?: corner?.parent as? Element)?.let { desc(it) }}")
             }
             report("overlay open")
+            // WHY=prop: the page's rules that match the FOLLOW element and declare prop, with the @media / @supports / @layer they sit in
+            System.getenv("WHY")?.let { prop ->
+                val fe = find(tree.doc.documentElement!!, fsel, 0)
+                fun walk(rules: List<app.palladium.engine.css.Rule>, ctx: String, sheet: Int) { for (r in rules) when (r) {
+                    is app.palladium.engine.css.StyleRule -> if (fe != null && r.decls.any { it.prop == prop } && r.selectors.any { try { it.matches(fe) } catch (e: Throwable) { false } }) println("  [why] sheet $sheet $ctx ${r.selectors.joinToString(", ") { selText(it) }.take(200)} { ${r.decls.filter { it.prop == prop }.joinToString("; ") { it.prop + ": " + it.value + if (it.important) " !important" else "" }} }")
+                    is app.palladium.engine.css.MediaRule -> walk(r.rules, "$ctx @media ${r.query}", sheet)
+                    is app.palladium.engine.css.SupportsRule -> walk(r.rules, "$ctx @supports ${r.cond}", sheet)
+                    is app.palladium.engine.css.LayerRule -> walk(r.rules, "$ctx @layer ${r.name}", sheet); else -> {} } }
+                tab.page.sheets.forEachIndexed { i, (sh, media) -> walk(sh.rules, if (media.isEmpty()) "" else "[media=$media]", i) }
+                println("  [why] html class='${tree.doc.documentElement?.getAttribute("class")}' env.dark=${tab.darkMode}")
+            }
             run { val (tx, ty) = (System.getenv("TAP2") ?: "10,10").split(",").map { it.toDouble() }; tap(tx, ty, "tap 2 outside") }; Thread.sleep(2500); ui.submit { }.get()
-            report("after tap outside")
+            report("after tap outside"); snapshot("after-dismiss")
             for (l in logs.filter { it.contains("tap:") || it.contains("js ") || it.contains("PROBE") }.takeLast(8)) println("  " + l.take(600))
         }
         println("--- log (tap/js/script lines) ---")
