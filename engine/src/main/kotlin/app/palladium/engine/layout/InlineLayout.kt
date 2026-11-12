@@ -84,10 +84,12 @@ internal fun LayoutEngine.tokenize(box: BlockBox, contentW: Double, layoutAtomic
         }
     }
     for (c in box.children) visit(c, null)
+    nToks += out.size
     return out
 }
 
 internal fun LayoutEngine.inlineIntrinsic(box: BlockBox, min: Boolean): Double {
+    nIntrinsic++
     val toks = tokenizeForIntrinsic(box)
     var best = 0.0; var cur = 0.0
     var firstLine = true
@@ -127,6 +129,7 @@ private fun LayoutEngine.outerMaxOrMin(b: Box): Double = outerMax(b)
 
 internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, bfc: FloatCtx, bfcX: Double, bfcY: Double, ownBfc: Boolean): Double {
     val s = box.style
+    nInline++
     val toks = tokenize(box, contentW, true)
     for (t in toks) if (t.kind == T_OPEN && t.box!!.style.isPositioned) inlineContainer[t.box as InlineBox] = box
     val lines = ArrayList<LineBox>()
@@ -290,7 +293,7 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
         }
         val isLast = i >= n || toks.drop(i).none { it.kind == T_WORD || it.kind == T_ATOMIC || it.kind == T_NEWLINE || it.kind == T_SPACE && !it.collapsible }
         val line = finishLine(box, lineToks, openStack, y, left, right, startX, contentW, first, forced || isLast, strutAsc, strutDesc, strutHL, strutLH, rtl, insideMarkerW)
-        lines.add(line)
+        lines.add(line); nLines++
         if (firstBaseline == null) firstBaseline = line.y + line.baseline
         lastBaseline = line.y + line.baseline
         // floats that did not fit alongside must be below: nothing else

@@ -9,6 +9,15 @@ class TableTest {
     private fun Box.absX(): Double { var x = 0.0; var b: Box? = this; while (b != null) { x += b.x; b.parent?.let { x += it.childOffsetX }; b = b.parent }; return x }
     private fun Box.absY(): Double { var y = 0.0; var b: Box? = this; while (b != null) { y += b.y; b.parent?.let { y += it.childOffsetY }; b = b.parent }; return y }
 
+    @Test fun nestedTablesLayEachCellOutOnce() {
+        // each level used to lay its cells out twice (once for the row height, once at it), so 12 levels made 2^12 layouts
+        val depth = 12
+        val t = lay("<table><tr><td>".repeat(depth) + "<span id=x>deep</span>" + "</td></tr></table>".repeat(depth) + "<table><tr><td id=a style='height:60px'>x</td><td id=b style='vertical-align:middle'>y</td></tr></table>")
+        assertTrue(t.layout.nBlocks < 100, "block layouts: ${t.layout.nBlocks}")
+        val b = t.box("b") as BlockBox
+        assertEquals(60.0, b.h, 0.01); assertEquals((60 - 19.2) / 2, b.pt, 0.01, "middle: half the free height above the line")
+        assertEquals(b.pt + b.lines[0].y + b.lines[0].baseline, b.baselineOffset!!, 0.01, "the baseline moves with the content")
+    }
     @Test fun simpleTable() {
         val t = lay("<table id=t><tr><td id=a style='width:100px;height:20px'></td><td id=b style='width:50px'></td></tr><tr><td id=c style='height:30px'></td></tr></table>")
         assertEquals(100.0, t.box("a").w, 0.01); assertEquals(50.0, t.box("b").w, 0.01)
