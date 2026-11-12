@@ -87,7 +87,7 @@ class MainActivity : Activity(), TabListener {
         CrashReporter.install(this)
         // once per process, before anything logs: the lines survive a kill, and a stalled UI thread gets its stack logged
         platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
-        if (!watchdogStarted) { watchdogStarted = true; MainThreadWatchdog { platform.log(it) }.start() }
+        if (watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
         store = Store(this)
         setUpProfiler()
         restoreCookies()
@@ -111,8 +111,10 @@ class MainActivity : Activity(), TabListener {
         // ART's own counters (API 23+): collections and their total time since the process started
         Profiler.gcStats = {
             val n = android.os.Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull(); val ms = android.os.Debug.getRuntimeStat("art.gc.gc-time")?.toLongOrNull()
-            if (n != null && ms != null) longArrayOf(n, ms) else null
+            val bn = android.os.Debug.getRuntimeStat("art.gc.blocking-gc-count")?.toLongOrNull(); val bms = android.os.Debug.getRuntimeStat("art.gc.blocking-gc-time")?.toLongOrNull()
+            if (n != null && ms != null) (if (bn != null && bms != null) longArrayOf(n, ms, bn, bms) else longArrayOf(n, ms)) else null
         }
+        Profiler.allocatedBytes = { android.os.Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() ?: -1L }
         if (!appInfoLogged) {
             appInfoLogged = true
             val rt = Runtime.getRuntime()
@@ -132,10 +134,11 @@ class MainActivity : Activity(), TabListener {
         else -> null
     }
 
-    override fun onResume() { super.onResume(); onScreen = true; applyVisibility() }
+    override fun onResume() { super.onResume(); watchdog?.resume(); onScreen = true; applyVisibility() }
 
     override fun onPause() {
         super.onPause()
+        watchdog?.pause()   // time spent in the background is not the UI thread stalling
         onScreen = false; applyVisibility()
         store.saveTabs(tabs.filter { !it.private }.map { it.url })
     }
@@ -221,7 +224,13 @@ class MainActivity : Activity(), TabListener {
 
     private fun onViewportChanged() {
         val w = pageView.deviceCssWidth(); val h = pageView.deviceCssHeight()
-        for (t in tabs) { t.deviceWidth = if (store.desktopMode) 1024.0 else w; t.deviceHeight = h; t.page.deviceWidth = t.deviceWidth; t.page.deviceHeight = h; t.page.dirty = true }
+        for (t in tabs) {
+            val dw = if (store.desktopMode) 1024.0 else w
+            // the same size again (the view measured after coming back to the screen) changes nothing: no resize event, no layout
+            val changed = Math.abs(t.page.deviceWidth - dw) > 0.01 || Math.abs(t.page.deviceHeight - h) > 0.01
+            t.deviceWidth = dw; t.deviceHeight = h; t.page.deviceWidth = dw; t.page.deviceHeight = h
+            if (changed) t.page.dirty = true
+        }
         pageView.requestLayoutAsync(); pageView.invalidate()
     }
 
@@ -594,7 +603,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     companion object {
         private var diskLog: DiskLog? = null
-        private var watchdogStarted = false
+        private var watchdog: MainThreadWatchdog? = null
         private var appInfoLogged = false
         private val PRIVATE_LOG_PREFIXES = listOf("load:", "styles:", "scripts:")
         private val URL_PATTERN = Regex("[a-zA-Z][a-zA-Z0-9+.-]*:(//)?[^\\s,;)]+")

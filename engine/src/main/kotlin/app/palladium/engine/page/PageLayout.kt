@@ -52,7 +52,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val env = page.env()
         val key = key(env)
         // the page's own tree when it is current: same DOM, same environment (a rotation may not have marked it dirty yet)
-        page.tree?.let { if (!page.dirty && page.layoutDocVersion == doc.renderVersion && it.doc === doc && key(it.engine.env) == key) return it }
+        page.tree?.let { if ((!page.dirty || page.treeStillCurrent()) && page.layoutDocVersion == doc.renderVersion && it.doc === doc && key(it.engine.env) == key) return it }
         cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
         val v = doc.renderVersion

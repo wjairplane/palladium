@@ -41,7 +41,7 @@ object Profiler {
         @Volatile internal var open = true
         val elapsedMs get() = (System.nanoTime() - startNanos) / 1_000_000
     }
-    internal class ThreadSamples { var samples = 0; var running = 0; val self = HashMap<String, Int>(); val engineSelf = HashMap<String, Int>(); val incl = HashMap<String, Int>() }
+    internal class ThreadSamples { var samples = 0; var running = 0; val self = HashMap<String, Int>(); val engineSelf = HashMap<String, Int>(); val incl = HashMap<String, Int>(); val inclPos = HashMap<String, Long>() }
 
     /** Open a session (null when off); close it with [end]. */
     fun begin(what: String): Session? {
@@ -81,7 +81,7 @@ object Profiler {
                     ts.self.merge(frame(st[0], true), 1, Int::plus)
                     st.firstOrNull { it.className.startsWith(ENGINE) }?.let { ts.engineSelf.merge(frame(it, true), 1, Int::plus) }
                     val seen = HashSet<String>()
-                    for (f in st) if (f.className.startsWith(ENGINE)) { val k = frame(f, false); if (seen.add(k)) ts.incl.merge(k, 1, Int::plus) }
+                    for (i in st.indices) { val f = st[i]; if (f.className.startsWith(ENGINE)) { val k = frame(f, false); if (seen.add(k)) { ts.incl.merge(k, 1, Int::plus); ts.inclPos.merge(k, i.toLong(), Long::plus) } } }
                     }
                 }
             }
@@ -122,11 +122,11 @@ object Profiler {
             if (ts.running == 0) continue
             fun pct(v: Int) = v * 100 / ts.running
             fun top(m: Map<String, Int>, n: Int) = m.entries.sortedByDescending { it.value }.take(n).filter { pct(it.value) > 0 }.joinToString(" | ") { "${pct(it.value)}% ${it.key}" }
-            out.add("profile: $name ${ts.running}/${ts.samples} samples running (${ts.running * 100 / maxOf(1, ts.samples)}%); self: " + top(ts.self, 10))
+            out.add("profile: $name ${ts.running}/${ts.samples} samples running (${ts.running * 100 / maxOf(1, ts.samples)}%); self: " + top(ts.self, 8))
             out.add("profile: $name self in engine: " + top(ts.engineSelf, 8))
-            // inclusive: chains of frames with one share, outermost first
-            val groups = ts.incl.entries.filter { !synthetic(it.key) && pct(it.value) >= 2 }.groupBy { pct(it.value) }.entries.sortedByDescending { it.key }.take(12)
-            out.add("profile: $name inclusive: " + groups.joinToString(" | ") { (p, l) -> "$p% " + l.sortedByDescending { it.value }.joinToString(" < ") { it.key }.let { c -> if (c.length > 160) c.take(157) + "..." else c } })
+            // inclusive: chains of frames with one share, outermost first (by average stack position)
+            val groups = ts.incl.entries.filter { !synthetic(it.key) && pct(it.value) >= 2 }.groupBy { it.value }.entries.sortedByDescending { it.key }.take(12)   // exactly the same count: one call chain
+            out.add("profile: $name inclusive: " + groups.joinToString(" | ") { (n, l) -> "${pct(n)}% " + l.sortedByDescending { (ts.inclPos[it.key] ?: 0L).toDouble() / it.value }.joinToString(" < ") { it.key }.let { c -> if (c.length > 160) c.take(157) + "..." else c } })
         }
         return out
     }
