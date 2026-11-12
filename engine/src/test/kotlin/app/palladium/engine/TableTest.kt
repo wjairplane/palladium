@@ -59,3 +59,21 @@ class TableTest {
         assertNotNull(t.box("n"))
     }
 }
+
+class StyleCacheTest {
+    @Test fun stylesAreReusedUntilAStyleRelevantChange() {
+        val doc = app.palladium.engine.html.Html.parse("<p id=p class=a>text</p><p id=q>other</p>")
+        val sheets = listOf(app.palladium.engine.css.CssParser.parse(".b { color: red }") to "")
+        val cache = StyleCache(); val stats = LayoutStats()
+        fun lay() = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sheets, useEmbedded = false, styleCache = cache, stats = stats)
+        val t1 = lay(); val t2 = lay()
+        assertSame(t1.styles, t2.styles, "nothing changed: the same style pass"); assertEquals(1, stats.styled)
+        doc.styleFeatures = app.palladium.engine.dom.StyleFeatures(setOf("b"), emptySet(), false, usesEmpty = false)
+        (doc.getElementById("q")!!.children[0] as app.palladium.engine.dom.Text).data = "changed"; doc.mutated(doc.getElementById("q")!!.children[0])
+        assertSame(t1.styles, lay().styles, "a text change keeps the styles when no sheet uses :empty")
+        doc.getElementById("p")!!.setAttribute("class", "a b")
+        val t4 = lay()
+        assertNotSame(t1.styles, t4.styles); assertEquals(app.palladium.engine.css.Color.parse("red"), t4.styles[doc.getElementById("p")!!]!!.color)
+        assertEquals(2, stats.styled)
+    }
+}

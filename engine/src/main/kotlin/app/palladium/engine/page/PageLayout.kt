@@ -35,7 +35,6 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     private var cache: RenderTree? = null
     private var cacheVersion = -1
     private var cacheKey = ""
-    private var parsedStyles = HashMap<String, Stylesheet>()
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
     private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean(); private val boxesPending = AtomicBoolean()
     private val scrolledBoxes: MutableSet<Element> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -58,7 +57,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val t0 = System.nanoTime()
         val sh = sheets()
         noteFeatures(doc, sh)
-        val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false) }
+        val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, page.styleCache, page.layoutStats) }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
@@ -66,14 +65,14 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     }
 
     private val seenSheets = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Stylesheet, Boolean>())
-    private val classes = HashSet<String>(); private val attributes = HashSet<String>(); private var attrFunction = false
+    private val classes = HashSet<String>(); private val attributes = HashSet<String>(); private var attrFunction = false; private var usesEmpty = false
     /** Collect what the sheets' selectors mention (each sheet once) into the document's [app.palladium.engine.dom.StyleFeatures]. */
     private fun noteFeatures(doc: app.palladium.engine.dom.Document, sh: List<Pair<Stylesheet, String>>) {
         var changed = doc.styleFeatures == null
         fun sel(x: Selector) { for (c in x.compounds) for (p in c.parts) when (p) {
             is Simple.Class -> classes.add(p.cls)
             is Simple.Attr -> attributes.add(p.name.lowercase())
-            is Simple.Pseudo -> p.inner?.forEach { sel(it) }
+            is Simple.Pseudo -> { if (p.name == "empty") usesEmpty = true; p.inner?.forEach { sel(it) } }
             else -> {}
         } }
         fun rules(l: List<Rule>) { for (r in l) when (r) {
@@ -82,14 +81,13 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
             else -> {}
         } }
         for (s in listOf(UserAgent.sheet, UserAgent.quirksSheet) + sh.map { it.first }) if (seenSheets.add(s)) { rules(s.rules); changed = true }
-        if (changed) doc.styleFeatures = app.palladium.engine.dom.StyleFeatures(HashSet(classes), HashSet(attributes), attrFunction)
+        if (changed) doc.styleFeatures = app.palladium.engine.dom.StyleFeatures(HashSet(classes), HashSet(attributes), attrFunction, usesEmpty)
     }
 
     /** The document's stylesheets right now: `<style>` text (re-parsed only when it changed) and linked sheets the page has fetched. */
     private fun sheets(): List<Pair<Stylesheet, String>> {
         val out = ArrayList<Pair<Stylesheet, String>>()
-        val old = parsedStyles; val parsed = HashMap<String, Stylesheet>(); parsedStyles = parsed   // keeps only texts still in the page
-        fun parse(text: String) = parsed.getOrPut(text) { old[text] ?: CssParser.parse(text) }
+        fun parse(text: String) = page.parsedStyle(text)
         if (page.javascriptEnabled) out.add(parse(NOSCRIPT) to "")
         val root = page.doc.documentElement ?: return out
         for (e in sequenceOf(root) + root.descendants()) {
@@ -136,7 +134,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         if (boxesPending.compareAndSet(false, true)) post { boxesPending.set(false); val l = scrolledBoxes.toList(); scrolledBoxes.removeAll(l.toSet()); events?.boxesScrolled(l) }
     }
 
-    private companion object {
+    internal companion object {
         const val NOSCRIPT = "noscript { display: none !important }"
         fun key(e: Env) = "${e.vw}x${e.vh}/${e.darkMode}/${e.resolution}/${e.deviceW}x${e.deviceH}"
     }

@@ -127,7 +127,9 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     /** Pending form/input state owned by the engine. */
     var formValue: String? = null
+        set(v) { if (field != v) { field = v; document?.formStateChanged() } }
     var checked: Boolean? = null
+        set(v) { if (field != v) { field = v; document?.formStateChanged() } }
     var selectedIndex: Int? = null
     var scrollTop = 0.0
     var scrollLeft = 0.0
@@ -137,7 +139,7 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 }
 
 /** Class names and attribute names used in a page's selectors, and whether any declaration uses `attr()`. */
-class StyleFeatures(val classes: Set<String>, val attributes: Set<String>, val attrFunction: Boolean)
+class StyleFeatures(val classes: Set<String>, val attributes: Set<String>, val attrFunction: Boolean, val usesEmpty: Boolean = true)
 
 private fun splitClasses(s: String): List<String> {
     var out: ArrayList<String>? = null; var i = 0; val n = s.length
@@ -188,6 +190,10 @@ class Document : Node() {
     var version = 0
     /** Bumped only by changes that can change how the page looks (see [affectsRendering]): layouts are cached against this one. */
     var renderVersion = 0
+    /** Bumped only by changes that can change computed styles (not text, unless a sheet uses `:empty`): styles are reused against this one. */
+    var styleVersion = 0
+    /** A control's checked state or value changed (`:checked`, `:placeholder-shown`). */
+    fun formStateChanged() { styleVersion++ }
     /**
      * What the page's stylesheets look at, set by the layout that scripts force (null until then: every change counts). Only grows,
      * so a stale value never hides a change: a stylesheet added later is itself a change that counts.
@@ -197,10 +203,18 @@ class Document : Node() {
     init { document = this }
 
     /** [n]'s content changed: its text, or its children ([child] inserted or removed). */
-    fun mutated(n: Node, child: Node? = null) { version++; if (affectsRendering(n, child)) { renderVersion++; mutationListener?.invoke(n) } }
+    fun mutated(n: Node, child: Node? = null) {
+        version++
+        if (affectsRendering(n, child)) {
+            renderVersion++
+            // text (its own change, or a text node added or removed) only matters to style through :empty
+            if (!(n is Text || child is Text) || styleFeatures?.usesEmpty != false) styleVersion++
+            mutationListener?.invoke(n)
+        }
+    }
     fun attributeChanged(e: Element, name: String, old: String? = null) {
         version++
-        if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; attributeListener?.invoke(e, name) }
+        if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; styleVersion++; attributeListener?.invoke(e, name) }
         insertionHook?.attributeSet(e, name.lowercase())
     }
 

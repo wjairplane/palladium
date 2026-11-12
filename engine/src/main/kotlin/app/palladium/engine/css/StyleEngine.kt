@@ -147,10 +147,11 @@ object MediaEval {
 private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int)
 
 class StyleEngine(var env: Env) {
-    private val byId = HashMap<String, ArrayList<Indexed>>()
-    private val byClass = HashMap<String, ArrayList<Indexed>>()
-    private val byTag = HashMap<String, ArrayList<Indexed>>()
-    private val universal = ArrayList<Indexed>()
+    /** Rules by the key of their last compound; those for pseudo-elements apart, so an element's own pass never scans them and its `::before`/`::after` passes scan only them. */
+    private class Index { val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0 }
+    private val main = Index(); private val pseudos = Index()
+    /** Pseudo-element styles by element: (pseudo, parent style, result), for the parent style they were computed under. */
+    private val pseudoMemo = java.util.IdentityHashMap<Element, ArrayList<Any?>>()
     private var seq = 0
     val keyframes = HashMap<String, KeyframesRule>()
     val fontFaces = ArrayList<FontFaceRule>()
@@ -190,6 +191,9 @@ class StyleEngine(var env: Env) {
     }
 
     private fun index(ix: Indexed) {
+        val t = if (ix.sel.pseudoElement != null) pseudos else main
+        t.size++
+        val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
         val last = ix.sel.compounds.last().parts
         val id = last.filterIsInstance<Simple.Id>().firstOrNull()
         if (id != null) { byId.getOrPut(id.id) { ArrayList() }.add(ix); return }
@@ -204,6 +208,7 @@ class StyleEngine(var env: Env) {
 
     private fun collect(e: Element, pseudo: String?, inlineStyle: List<Declaration>?): List<Match> {
         val out = ArrayList<Match>()
+        val t = if (pseudo == null) main else pseudos
         fun consider(list: List<Indexed>?) {
             if (list == null) return
             for (ix in list) {
@@ -211,10 +216,12 @@ class StyleEngine(var env: Env) {
                 if (ix.sel.matches(e, ctx)) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
             }
         }
-        if (e.id.isNotEmpty()) consider(byId[e.id])
-        for (c in e.classList) consider(byClass[c])
-        consider(byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(byTag[e.localName.lowercase()])
-        consider(universal)
+        if (t.size > 0) {
+            if (e.id.isNotEmpty()) consider(t.byId[e.id])
+            for (c in e.classList) consider(t.byClass[c])
+            consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
+            consider(t.universal)
+        }
         if (pseudo == null) {
             for (d in PresentationalHints.declarations(e)) out.add(Match(d, 1, -1, -1, false))
             inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
@@ -224,6 +231,18 @@ class StyleEngine(var env: Env) {
 
     /** Compute style for [e]; [parent] is the parent's computed style (or null for root). */
     fun compute(e: Element, parent: ComputedStyle?, pseudo: String? = null): ComputedStyle? {
+        if (pseudo == null) return computeStyle(e, parent, null)
+        if (pseudos.size == 0) return null
+        // kept with the engine, so a layout that reuses the styles of the last one (see StyleCache) also reuses these
+        val memo = pseudoMemo.getOrPut(e) { ArrayList(3) }
+        var i = 0
+        while (i < memo.size) { if (memo[i] == pseudo && memo[i + 1] === parent) return memo[i + 2] as ComputedStyle?; i += 3 }
+        val r = computeStyle(e, parent, pseudo)
+        i = 0; while (i < memo.size) { if (memo[i] == pseudo) { memo[i + 1] = parent; memo[i + 2] = r; return r }; i += 3 }
+        memo.add(pseudo); memo.add(parent); memo.add(r)
+        return r
+    }
+    private fun computeStyle(e: Element, parent: ComputedStyle?, pseudo: String?): ComputedStyle? {
         val inline = e.getAttribute("style")?.let { if (pseudo == null) CssParser.parseDeclarations(it) else null }
         val matches = collect(e, pseudo, inline)
         if (pseudo != null && matches.isEmpty()) return null

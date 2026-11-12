@@ -10,6 +10,9 @@ class BoxBuilder(
     private val res: Resources,
     private val formState: (Element) -> String? = { null },
 ) {
+    /** One style for all text directly in an element (it only inherits): a new one per text node was a fifth of style's allocation. */
+    private val textStyles = java.util.IdentityHashMap<ComputedStyle, ComputedStyle>()
+    private fun textStyle(cs: ComputedStyle) = textStyles.getOrPut(cs) { ComputedStyle.inheriting(cs, "inline") }
     private class Counter(var value: Int, val owner: Node?)
     private val counters = HashMap<String, ArrayList<Counter>>()
     private var quoteDepth = 0
@@ -54,7 +57,7 @@ class BoxBuilder(
             for (c in e.children) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
         } else for (c in e.children) {
             when (c) {
-                is Text -> if (c.data.isNotEmpty()) items.add(TextBox(ComputedStyle.inheriting(cs, "inline"), c, c.data).also { it.style.visibility = cs.visibility })
+                is Text -> if (c.data.isNotEmpty()) items.add(TextBox(textStyle(cs), c, c.data))
                 is Element -> items.addAll(childBoxes(c, cs, container))
                 else -> {}
             }
@@ -72,7 +75,7 @@ class BoxBuilder(
             val out = ArrayList<Box>()
             val saved = enterCounters(c, cs)
             for (g in c.children) when (g) {
-                is Text -> if (g.data.isNotEmpty()) out.add(TextBox(ComputedStyle.inheriting(cs, "inline"), g, g.data))
+                is Text -> if (g.data.isNotEmpty()) out.add(TextBox(textStyle(cs), g, g.data))
                 is Element -> out.addAll(childBoxes(g, cs, container))
                 else -> {}
             }
