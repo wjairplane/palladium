@@ -114,7 +114,7 @@ object CssParser {
                 p.ws(); if (p.eof()) break
                 val sel = p.until('{').trim(); if (p.eof()) break
                 val body = p.block()
-                val offs = sel.split(',').mapNotNull { when (val t = it.trim().lowercase()) { "from" -> 0.0; "to" -> 1.0; else -> t.removeSuffix("%").toDoubleOrNull()?.div(100) } }
+                val offs = sel.split(',').mapNotNull { when (val t = it.trim().lowercase()) { "from" -> 0.0; "to" -> 1.0; else -> t.removeSuffix("%").toDoubleFast()?.div(100) } }
                 out.add(offs to P(body).declarations(null))
             }
             return out

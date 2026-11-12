@@ -22,7 +22,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         root = svg
         g.save()
         g.translate(x, y)
-        val vb = svg.getAttribute("viewbox")?.trim()?.splitWsComma()?.mapNotNull { it.toDoubleOrNull() }
+        val vb = svg.getAttribute("viewbox")?.let { SvgCache.numbers(it) }
         if (vb != null && vb.size == 4 && vb[2] > 0 && vb[3] > 0) {
             vbW = vb[2]; vbH = vb[3]
             val par = (svg.getAttribute("preserveaspectratio") ?: "xMidYMid meet").trim()
@@ -51,7 +51,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     private fun applyStyle(e: Element, st: St) {
         val css = styles?.get(e)?.raw
         val parentCss = (e.parent as? Element)?.let { styles?.get(it)?.raw }
-        val inline = attr(e, "style")?.let { CssParser.parseDeclarations(it).associate { d -> d.prop to d.value } } ?: emptyMap()
+        val inline = attr(e, "style")?.let { SvgCache.style(it) } ?: emptyMap()
         fun v(name: String): String? {
             inline[name]?.let { return it }
             val cssV = css?.get(name)
@@ -72,9 +72,9 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         v("fill-rule")?.let { st.fillRule = it.trim() }
         v("stroke-linecap")?.let { st.cap = it.trim() }
         v("stroke-linejoin")?.let { st.join = it.trim() }
-        v("stroke-miterlimit")?.let { st.miter = it.toDoubleOrNull() ?: 4.0 }
-        v("stroke-dasharray")?.let { d -> st.dash = if (d.trim() == "none") null else d.splitWsComma().mapNotNull { it.trim().removeSuffix("px").toDoubleOrNull() }.let { l -> if (l.isEmpty() || l.all { it == 0.0 }) null else if (l.size % 2 == 1) (l + l).toDoubleArray() else l.toDoubleArray() } }
-        v("stroke-dashoffset")?.let { st.dashOffset = it.removeSuffix("px").toDoubleOrNull() ?: 0.0 }
+        v("stroke-miterlimit")?.let { st.miter = it.toDoubleFast() ?: 4.0 }
+        v("stroke-dasharray")?.let { d -> st.dash = if (d.trim() == "none") null else d.splitWsComma().mapNotNull { it.trim().removeSuffix("px").toDoubleFast() }.let { l -> if (l.isEmpty() || l.all { it == 0.0 }) null else if (l.size % 2 == 1) (l + l).toDoubleArray() else l.toDoubleArray() } }
+        v("stroke-dashoffset")?.let { st.dashOffset = it.removeSuffix("px").toDoubleFast() ?: 0.0 }
         v("font-size")?.let { st.fontSize = len(it, st.fontSize) }
         v("font-family")?.let { st.fontFamily = StyleBuilder.families(it) }
         v("font-weight")?.let { st.fontWeight = when (it.trim()) { "bold" -> 700; "normal" -> 400; else -> it.trim().toIntOrNull() ?: 400 } }
@@ -82,13 +82,13 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         v("visibility")?.let { st.visibility = it.trim() }
     }
 
-    private fun num(s: String, def: Double): Double { val t = s.trim(); return if (t.endsWith("%")) (t.dropLast(1).toDoubleOrNull() ?: def * 100) / 100 else t.toDoubleOrNull() ?: def }
+    private fun num(s: String, def: Double): Double { val t = s.trim(); return if (t.endsWith("%")) (t.dropLast(1).toDoubleFast() ?: def * 100) / 100 else t.toDoubleFast() ?: def }
     private fun diag() = sqrt((vbW * vbW + vbH * vbH) / 2)
     private fun len(s: String?, base: Double): Double {
         if (s == null) return 0.0
         val t = s.trim()
-        if (t.endsWith("%")) return (t.dropLast(1).toDoubleOrNull() ?: 0.0) * base / 100
-        return LenParser.parse(t, UnitCtx(16.0, 16.0, vbW, vbH), true)?.resolve(base) ?: t.toDoubleOrNull() ?: 0.0
+        if (t.endsWith("%")) return (t.dropLast(1).toDoubleFast() ?: 0.0) * base / 100
+        return LenParser.parse(t, UnitCtx(16.0, 16.0, vbW, vbH), true)?.resolve(base) ?: t.toDoubleFast() ?: 0.0
     }
     private fun ax(e: Element, n: String, base: Double = vbW) = len(attr(e, n), base)
 
@@ -128,22 +128,24 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
             "ellipse" -> { val rx = ax(e, "rx"); val ry = ax(e, "ry", vbH); if (rx > 0 && ry > 0) { val cx = ax(e, "cx"); val cy = ax(e, "cy", vbH); shape(g, PathData().ellipse(cx, cy, rx, ry), st, cx - rx, cy - ry, 2 * rx, 2 * ry) } }
             "line" -> { val p = PathData().moveTo(ax(e, "x1"), ax(e, "y1", vbH)).lineTo(ax(e, "x2"), ax(e, "y2", vbH)); st.fill = "none"; shape(g, p, st, 0.0, 0.0, vbW, vbH) }
             "polyline", "polygon" -> {
-                val nums = (attr(e, "points") ?: "").splitWsComma().mapNotNull { it.toDoubleOrNull() }
+                val nums = SvgCache.numbers(attr(e, "points") ?: "")
                 if (nums.size >= 4) {
                     val p = PathData().moveTo(nums[0], nums[1])
                     var i = 2; while (i + 1 < nums.size) { p.lineTo(nums[i], nums[i + 1]); i += 2 }
                     if (name == "polygon") p.close()
-                    shape(g, p, st, nums.filterIndexed { k, _ -> k % 2 == 0 }.min(), nums.filterIndexed { k, _ -> k % 2 == 1 }.min(), 1.0, 1.0)
+                    var minX = Double.MAX_VALUE; var minY = Double.MAX_VALUE
+                    for (k in nums.indices) if (k % 2 == 0) minX = min(minX, nums[k]) else minY = min(minY, nums[k])
+                    shape(g, p, st, minX, minY, 1.0, 1.0)
                 }
             }
-            "path" -> { val d = attr(e, "d"); if (d != null) { val p = parsePath(d); val bb = bounds(p); shape(g, p, st, bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]) } }
+            "path" -> { val d = attr(e, "d"); if (d != null) { val cp = SvgCache.path(d); val bb = cp.bounds; shape(g, cp.copy(), st, bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1]) } }
             "use" -> {
                 val href = attr(e, "href") ?: attr(e, "xlink:href")
                 val target = href?.takeIf { it.startsWith("#") }?.let { findById(it.substring(1)) }
                 if (target != null) {
                     g.translate(ax(e, "x"), ax(e, "y", vbH))
                     if (target.localName == "symbol") {
-                        val vb = target.getAttribute("viewbox")?.splitWsComma()?.mapNotNull { it.toDoubleOrNull() }
+                        val vb = target.getAttribute("viewbox")?.let { SvgCache.numbers(it) }
                         val w = attr(e, "width")?.let { len(it, vbW) } ?: vb?.getOrNull(2) ?: vbW; val h = attr(e, "height")?.let { len(it, vbH) } ?: vb?.getOrNull(3) ?: vbH
                         if (vb != null && vb.size == 4 && vb[2] > 0 && vb[3] > 0) { val k = min(w / vb[2], h / vb[3]); g.concat(k, 0.0, 0.0, k, (w - vb[2] * k) / 2 - vb[0] * k, (h - vb[3] * k) / 2 - vb[1] * k) }
                         val st2 = st.copy(); applyStyle(target, st2); children(g, target, st2)
@@ -164,7 +166,9 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         g.restore()
     }
 
-    private fun findById(id: String): Element? {
+    private val ids = HashMap<String, Element?>()
+    private fun findById(id: String): Element? = if (ids.containsKey(id)) ids[id] else findByIdNow(id).also { ids[id] = it }
+    private fun findByIdNow(id: String): Element? {
         var r: Node = root
         while (r.parent != null) r = r.parent!!
         val top = r as? Element ?: (r as? Document)?.documentElement ?: root
@@ -199,7 +203,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         val offs = ArrayList<Double>(); val cols = ArrayList<Int>()
         var last = 0.0
         for (s in stopsEl) {
-            val inline = attr(s, "style")?.let { CssParser.parseDeclarations(it).associate { d -> d.prop to d.value } } ?: emptyMap()
+            val inline = attr(s, "style")?.let { SvgCache.style(it) } ?: emptyMap()
             val css = styles?.get(s)?.raw
             val o = (attr(s, "offset") ?: "0").let { num(it, 0.0) }.coerceIn(0.0, 1.0).coerceAtLeast(last); last = o
             val c = (inline["stop-color"] ?: css?.get("stop-color") ?: attr(s, "stop-color") ?: "black").let { Color.parse(it) ?: Color.BLACK }
@@ -240,8 +244,8 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 "rect" -> PathData().rect(ax(c, "x"), ax(c, "y", vbH), ax(c, "width"), ax(c, "height", vbH))
                 "circle" -> { val r = len(attr(c, "r"), diag()); PathData().ellipse(ax(c, "cx"), ax(c, "cy", vbH), r, r) }
                 "ellipse" -> PathData().ellipse(ax(c, "cx"), ax(c, "cy", vbH), ax(c, "rx"), ax(c, "ry", vbH))
-                "path" -> attr(c, "d")?.let { parsePath(it) }
-                "polygon" -> { val n = (attr(c, "points") ?: "").splitWsComma().mapNotNull { it.toDoubleOrNull() }; if (n.size >= 4) { val pp = PathData().moveTo(n[0], n[1]); var i = 2; while (i + 1 < n.size) { pp.lineTo(n[i], n[i + 1]); i += 2 }; pp.close() } else null }
+                "path" -> attr(c, "d")?.let { SvgCache.path(it).copy() }
+                "polygon" -> { val n = SvgCache.numbers(attr(c, "points") ?: ""); if (n.size >= 4) { val pp = PathData().moveTo(n[0], n[1]); var i = 2; while (i + 1 < n.size) { pp.lineTo(n[i], n[i + 1]); i += 2 }; pp.close() } else null }
                 else -> null
             }
             if (p != null) out.ops.addAll(p.ops)
@@ -280,9 +284,8 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     }
 
     private fun applyTransform(g: Gfx, t: String) {
-        for (m in SVG_FN.findAll(t)) {
-            val a = m.groupValues[2].trim().splitWsComma().mapNotNull { it.toDoubleOrNull() }
-            when (m.groupValues[1]) {
+        for ((fn, a) in SvgCache.transform(t)) {
+            when (fn) {
                 "translate" -> g.translate(a.getOrElse(0) { 0.0 }, a.getOrElse(1) { 0.0 })
                 "scale" -> { val sx = a.getOrElse(0) { 1.0 }; g.concat(sx, 0.0, 0.0, a.getOrElse(1) { sx }, 0.0, 0.0) }
                 "rotate" -> {
@@ -294,14 +297,6 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 "matrix" -> if (a.size == 6) g.concat(a[0], a[1], a[2], a[3], a[4], a[5])
             }
         }
-    }
-
-    private fun bounds(p: PathData): DoubleArray {
-        var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE; var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
-        fun add(x: Double, y: Double) { x0 = min(x0, x); y0 = min(y0, y); x1 = max(x1, x); y1 = max(y1, y) }
-        for (o in p.ops) when (o) { is PathData.Op.Move -> add(o.x, o.y); is PathData.Op.Line -> add(o.x, o.y); is PathData.Op.Quad -> { add(o.x1, o.y1); add(o.x, o.y) }; is PathData.Op.Cubic -> { add(o.x1, o.y1); add(o.x2, o.y2); add(o.x, o.y) }; else -> {} }
-        if (x0 > x1) return doubleArrayOf(0.0, 0.0, 1.0, 1.0)
-        return doubleArrayOf(x0, y0, x1, y1)
     }
 
     companion object {
@@ -322,7 +317,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 while (i < d.length && (d[i].isDigit() || (d[i] == '.' && !dot))) { if (d[i] == '.') dot = true; i++ }
                 if (i < d.length && (d[i] == 'e' || d[i] == 'E')) { i++; if (i < d.length && (d[i] == '+' || d[i] == '-')) i++; while (i < d.length && d[i].isDigit()) i++ }
                 if (i == st) return null
-                return d.substring(st, i).toDoubleOrNull()
+                return d.substring(st, i).toDoubleFast()
             }
             fun flag(): Boolean? { skip(); if (i >= d.length) return null; val c = d[i]; if (c == '0' || c == '1') { i++; return c == '1' }; return null }
             var guard = 0
@@ -372,3 +367,53 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
 private fun String.splitWsComma() = app.palladium.engine.css.Scan.splitWsComma(this)
 private fun String.collapseWs() = app.palladium.engine.css.Scan.collapseWs(this)
 private val SVG_FN = Regex("([a-zA-Z]+)\\s*\\(([^)]*)\\)")
+
+/**
+ * What the SVG painter works out from attribute strings, kept by the string itself (so it is parsed again only when the attribute changed,
+ * and the same path text used by many icons is parsed once). Bounded: each table is emptied when it reaches [MAX] entries, and strings over
+ * [MAX_CHARS] are not kept; [app.palladium.engine.page.Memory.dropShared] empties them too.
+ */
+object SvgCache {
+    private const val MAX = 2048
+    /** One string longer than this is parsed every time, and a table holds at most [MAX_TOTAL] characters of keys (the parsed form is a few times larger). */
+    private const val MAX_CHARS = 100_000
+    private const val MAX_TOTAL = 1_000_000L
+    class ParsedPath(val ops: List<PathData.Op>, val bounds: DoubleArray) {
+        /** A path of one's own to hand to the Gfx (the painter sets its fill rule). */
+        fun copy() = PathData().also { it.ops.addAll(ops) }
+    }
+    private val paths = java.util.concurrent.ConcurrentHashMap<String, ParsedPath>()
+    private val numbers = java.util.concurrent.ConcurrentHashMap<String, DoubleArray>()
+    private val transforms = java.util.concurrent.ConcurrentHashMap<String, List<Pair<String, DoubleArray>>>()
+    private val styles = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+
+    private val totals = java.util.IdentityHashMap<Any, Long>()
+    @Synchronized private fun room(m: java.util.concurrent.ConcurrentHashMap<*, *>, add: Int): Boolean {
+        val t = (totals[m] ?: 0L) + add
+        if (m.size >= MAX || t > MAX_TOTAL) { m.clear(); totals[m] = add.toLong() } else totals[m] = t
+        return true
+    }
+    private fun <T : Any> get(m: java.util.concurrent.ConcurrentHashMap<String, T>, k: String, make: () -> T): T {
+        if (k.length > MAX_CHARS) return make()
+        m[k]?.let { return it }
+        val v = make()
+        room(m, k.length)
+        m[k] = v
+        return v
+    }
+    fun path(d: String): ParsedPath = get(paths, d) { val p = SvgPainter.parsePath(d); ParsedPath(ArrayList(p.ops), bounds(p)) }
+    /** The numbers in a list separated by white space and commas (`points`, `viewBox`); items that aren't numbers are left out. */
+    fun numbers(s: String): DoubleArray = get(numbers, s) { Scan.splitWsComma(s.trim()).mapNotNull { it.toDoubleFast() }.toDoubleArray() }
+    /** `transform="translate(1 2) rotate(30)"`: function names with their numbers, in order. */
+    fun transform(t: String): List<Pair<String, DoubleArray>> = get(transforms, t) { SVG_FN.findAll(t).map { m -> m.groupValues[1] to Scan.splitWsComma(m.groupValues[2].trim()).mapNotNull { it.toDoubleFast() }.toDoubleArray() }.toList() }
+    fun style(s: String): Map<String, String> = get(styles, s) { CssParser.parseDeclarations(s).associate { d -> d.prop to d.value } }
+    @Synchronized fun clear() { paths.clear(); numbers.clear(); transforms.clear(); styles.clear(); totals.clear() }
+
+    private fun bounds(p: PathData): DoubleArray {
+        var x0 = Double.MAX_VALUE; var y0 = Double.MAX_VALUE; var x1 = -Double.MAX_VALUE; var y1 = -Double.MAX_VALUE
+        fun add(x: Double, y: Double) { x0 = min(x0, x); y0 = min(y0, y); x1 = max(x1, x); y1 = max(y1, y) }
+        for (o in p.ops) when (o) { is PathData.Op.Move -> add(o.x, o.y); is PathData.Op.Line -> add(o.x, o.y); is PathData.Op.Quad -> { add(o.x1, o.y1); add(o.x, o.y) }; is PathData.Op.Cubic -> { add(o.x1, o.y1); add(o.x2, o.y2); add(o.x, o.y) }; else -> {} }
+        if (x0 > x1) return doubleArrayOf(0.0, 0.0, 1.0, 1.0)
+        return doubleArrayOf(x0, y0, x1, y1)
+    }
+}

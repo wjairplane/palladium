@@ -91,7 +91,7 @@ object StyleBuilder {
         if (lh == null) { cs.lineHeight = parent?.lineHeight; cs.lineHeightNum = parent?.lineHeightNum }
         else when {
             lh == "normal" -> {}
-            lh.toDoubleOrNull() != null -> cs.lineHeightNum = lh.toDouble()
+            lh.toDoubleFast() != null -> cs.lineHeightNum = lh.toDouble()
             else -> LenParser.parse(lh, u)?.let { cs.lineHeight = it.resolve(cs.fontSize) }
         }
         cs.letterSpacing = m["letter-spacing"]?.let { if (it == "normal") 0.0 else LenParser.parse(it, u)?.resolve(cs.fontSize) } ?: parent?.letterSpacing ?: 0.0
@@ -119,7 +119,7 @@ object StyleBuilder {
         cs.listStyleType = str("list-style-type", parent?.listStyleType ?: "disc")
         cs.listStylePosition = str("list-style-position", parent?.listStylePosition ?: "outside")
         cs.listStyleImage = m["list-style-image"]?.let { if (it == "none") null else it } ?: if (m.containsKey("list-style-image")) null else parent?.listStyleImage
-        cs.opacity = m["opacity"]?.trim()?.let { if (it.endsWith("%")) it.dropLast(1).toDoubleOrNull()?.div(100) else it.toDoubleOrNull() }?.coerceIn(0.0, 1.0) ?: 1.0
+        cs.opacity = m["opacity"]?.trim()?.let { if (it.endsWith("%")) it.dropLast(1).toDoubleFast()?.div(100) else it.toDoubleFast() }?.coerceIn(0.0, 1.0) ?: 1.0
         cs.boxShadow = shadows(m["box-shadow"], u, cs.color)
         cs.textShadow = m["text-shadow"]?.let { shadows(it, u, cs.color) } ?: parent?.textShadow ?: emptyList()
         cs.transform = transform(m["transform"], u)
@@ -142,8 +142,8 @@ object StyleBuilder {
 
         // flex & grid
         cs.flexDirection = str("flex-direction", "row"); cs.flexWrap = str("flex-wrap", "nowrap")
-        cs.flexGrow = m["flex-grow"]?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-        cs.flexShrink = m["flex-shrink"]?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 1.0
+        cs.flexGrow = m["flex-grow"]?.toDoubleFast()?.coerceAtLeast(0.0) ?: 0.0
+        cs.flexShrink = m["flex-shrink"]?.toDoubleFast()?.coerceAtLeast(0.0) ?: 1.0
         cs.flexBasis = len("flex-basis", Len.Auto).let { if (m["flex-basis"] == "content") Len.Keyword("max-content") else it }
         cs.justifyContent = str("justify-content", "normal"); cs.alignItems = str("align-items", "normal"); cs.alignSelf = str("align-self", "auto"); cs.alignContent = str("align-content", "normal")
         cs.justifyItems = str("justify-items", "normal"); cs.justifySelf = str("justify-self", "auto")
@@ -167,7 +167,7 @@ object StyleBuilder {
         cs.columnCount = m["column-count"]?.toIntOrNull(); cs.columnWidth = len("column-width", Len.Auto)
         cs.objectFit = str("object-fit", "fill")
         m["object-position"]?.let { op -> val p = TopLevel.splitSpace(op).map { posKw(it, u) }; if (p.isNotEmpty()) { cs.objectPositionX = p[0]; if (p.size > 1) cs.objectPositionY = p[1] } }
-        cs.aspectRatio = m["aspect-ratio"]?.let { ar -> val t = ar.replace("auto", "").trim(); if (t.contains('/')) { val (a, b) = t.split('/'); val x = a.trim().toDoubleOrNull(); val y = b.trim().toDoubleOrNull(); if (x != null && y != null && y != 0.0) x / y else null } else t.toDoubleOrNull() }
+        cs.aspectRatio = m["aspect-ratio"]?.let { ar -> val t = ar.replace("auto", "").trim(); if (t.contains('/')) { val (a, b) = t.split('/'); val x = a.trim().toDoubleFast(); val y = b.trim().toDoubleFast(); if (x != null && y != null && y != 0.0) x / y else null } else t.toDoubleFast() }
         cs.outlineStyle = str("outline-style", "none")
         cs.outlineWidth = if (cs.outlineStyle == "none") 0.0 else (m["outline-width"] ?: "medium").let { when (it) { "thin" -> 1.0; "medium" -> 3.0; "thick" -> 5.0; else -> LenParser.parse(it, u)?.resolve(0.0) ?: 3.0 } }
         cs.outlineColor = color("outline-color", Color.CURRENT).let { if (it == Color.CURRENT) cs.color else it }
@@ -206,7 +206,7 @@ object StyleBuilder {
         "normal" -> 400; "bold" -> 700
         "bolder" -> if (parent < 400) 400 else if (parent < 600) 700 else 900
         "lighter" -> if (parent < 600) 100 else if (parent < 800) 400 else 700
-        else -> l.toDoubleOrNull()?.toInt()?.coerceIn(1, 1000) ?: parent
+        else -> l.toDoubleFast()?.toInt()?.coerceIn(1, 1000) ?: parent
     }
 
     fun families(v: String): List<String> = TopLevel.splitComma(v).map { it.trim().trim('"', '\'') }.filter { it.isNotEmpty() }
@@ -275,10 +275,10 @@ object StyleBuilder {
     private fun angle(t: String): Double? {
         val l = t.lowercase()
         return when {
-            l.endsWith("deg") -> l.dropLast(3).toDoubleOrNull()
-            l.endsWith("grad") -> l.dropLast(4).toDoubleOrNull()?.times(0.9)
-            l.endsWith("rad") -> l.dropLast(3).toDoubleOrNull()?.times(180 / PI)
-            l.endsWith("turn") -> l.dropLast(4).toDoubleOrNull()?.times(360)
+            l.endsWith("deg") -> l.dropLast(3).toDoubleFast()
+            l.endsWith("grad") -> l.dropLast(4).toDoubleFast()?.times(0.9)
+            l.endsWith("rad") -> l.dropLast(3).toDoubleFast()?.times(180 / PI)
+            l.endsWith("turn") -> l.dropLast(4).toDoubleFast()?.times(360)
             l == "0" -> 0.0
             else -> null
         }
@@ -294,8 +294,8 @@ object StyleBuilder {
             for (a in args) {
                 val an = angle(a)
                 if (an != null && !name.startsWith("translate") && name != "perspective") angs.add(an)
-                else if (name.startsWith("scale") || name == "matrix" || name == "matrix3d" || name.startsWith("rotate3d") || (name.startsWith("rotate") && false)) a.toDoubleOrNull()?.let { lens.add(Len.Abs(it)) }
-                else if (name.startsWith("rotate") && an == null) a.toDoubleOrNull()?.let { lens.add(Len.Abs(it)) }
+                else if (name.startsWith("scale") || name == "matrix" || name == "matrix3d" || name.startsWith("rotate3d") || (name.startsWith("rotate") && false)) a.toDoubleFast()?.let { lens.add(Len.Abs(it)) }
+                else if (name.startsWith("rotate") && an == null) a.toDoubleFast()?.let { lens.add(Len.Abs(it)) }
                 else LenParser.parse(a, u, true)?.let { lens.add(it) }
             }
             out.add(TransformFn(name, lens, angs))
@@ -303,7 +303,7 @@ object StyleBuilder {
         return out
     }
 
-    private fun secs(t: String): Double = t.trim().lowercase().let { if (it.endsWith("ms")) (it.dropLast(2).toDoubleOrNull() ?: 0.0) / 1000 else if (it.endsWith("s")) it.dropLast(1).toDoubleOrNull() ?: 0.0 else 0.0 }
+    private fun secs(t: String): Double = t.trim().lowercase().let { if (it.endsWith("ms")) (it.dropLast(2).toDoubleFast() ?: 0.0) / 1000 else if (it.endsWith("s")) it.dropLast(1).toDoubleFast() ?: 0.0 else 0.0 }
 
     private fun transitions(m: Map<String, String>, u: UnitCtx): List<Transition> {
         val props = TopLevel.splitComma(m["transition-property"] ?: return emptyList())
@@ -318,7 +318,7 @@ object StyleBuilder {
         fun l(p: String, d: String) = TopLevel.splitComma(m[p] ?: d)
         val dur = l("animation-duration", "0s"); val fn = l("animation-timing-function", "ease"); val del = l("animation-delay", "0s"); val it = l("animation-iteration-count", "1")
         val dir = l("animation-direction", "normal"); val fill = l("animation-fill-mode", "none"); val ps = l("animation-play-state", "running")
-        return names.mapIndexed { i, n -> AnimationSpec(n, secs(dur[i % dur.size]), Easing.parse(fn[i % fn.size]), secs(del[i % del.size]), if (it[i % it.size] == "infinite") Double.POSITIVE_INFINITY else it[i % it.size].toDoubleOrNull() ?: 1.0, dir[i % dir.size], fill[i % fill.size], ps[i % ps.size] == "paused") }
+        return names.mapIndexed { i, n -> AnimationSpec(n, secs(dur[i % dur.size]), Easing.parse(fn[i % fn.size]), secs(del[i % del.size]), if (it[i % it.size] == "infinite") Double.POSITIVE_INFINITY else it[i % it.size].toDoubleFast() ?: 1.0, dir[i % dir.size], fill[i % fill.size], ps[i % ps.size] == "paused") }
     }
 }
 

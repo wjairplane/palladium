@@ -34,4 +34,17 @@ class ScanTest {
         assertEquals(1.5, f("1.5abc")); assertEquals(5.0, f("5.")); assertEquals(0.5, f(".5e0x")); assertEquals(100.0, f("1e2")); assertEquals(1.0, f("1e")); assertEquals(-3.0, f("  -3")); assertTrue(f(".").isNaN()); assertTrue(f("abc").isNaN()); assertTrue(f("").isNaN()); assertTrue(f("-").isNaN())
         assertEquals(Double.NEGATIVE_INFINITY, f("-Infinityx")); assertEquals(Double.POSITIVE_INFINITY, f("Infinity")); assertEquals(1000.0, f("1e+3")); assertEquals(-0.5, f("-.5"))
     }
+
+    private fun same(s: String) { val a = s.toDoubleOrNull(); val b = Scan.double(s); assertTrue(a == b || (a != null && b != null && a.isNaN() && b.isNaN()), "'$s': toDoubleOrNull=$a Scan.double=$b") }
+
+    @Test fun doubleGivesWhatToDoubleOrNullGave() {
+        for (s in listOf("", " ", "0", "-0", "+0", "1", "12", "-12", "+12", "1.5", ".5", "5.", "-.5", "+.5e3", "1e3", "1E3", "1e+3", "1e-3", "1e", "1e+", "e3", ".", "-", "+", "..", "1..2", "1.2.3", "12px", "12%", "50%", "1.5em", "NaN", "-NaN", "Infinity", "-Infinity", "+Infinity", "infinity", "nan", "0x10", "0X1p3", "0x1.8p1", "-0x1p-2", "1f", "1F", "1d", "1D", "1.5f", ".5d", "1ff", "1l", " 12", "12 ", " 12 ", "\t12\n", "1 2", "1,5", "1_0", "--1", "+-1", "1e5e5", "9" .repeat(400), "1e400", "-1e400", "4.9e-324", "1e-400", "0.1", "00012", "١٢", "１２", "12\u0000", "\u000012", "1e2.5", "1.e2", "-.e2", "0x", "0x.p1", "1x"))
+            same(s)
+        // random strings over the alphabet the grammar uses, plus a few letters that are not in it
+        val alpha = "0123456789+-.eEfFdDxXpPnNaAiItTyYbcg \t_%"
+        val rnd = java.util.Random(11)
+        repeat(300_000) { val len = 1 + rnd.nextInt(9); same(String(CharArray(len) { alpha[rnd.nextInt(alpha.length)] })) }
+        // and plausible decimals, with and without an exponent
+        repeat(100_000) { val x = (rnd.nextDouble() - 0.5) * Math.pow(10.0, (rnd.nextInt(30) - 15).toDouble()); same(x.toString()); same(String.format(java.util.Locale.ROOT, "%.3f", x)) }
+    }
 }

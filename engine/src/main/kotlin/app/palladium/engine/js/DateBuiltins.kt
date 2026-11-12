@@ -1,5 +1,7 @@
 package app.palladium.engine.js
 
+import app.palladium.engine.css.toDoubleFast
+
 import java.time.Instant
 import java.time.ZoneId
 import kotlin.math.*
@@ -105,7 +107,7 @@ object DateBuiltins {
                 l in listOf("am", "pm") -> pm = l == "pm"
                 l.startsWith("gmt") || l.startsWith("utc") || l == "z" -> { val rest = l.substring(if (l == "z") 1 else 3); offset = if (rest.isEmpty()) 0.0 else tzOffset(rest) }
                 l.matches(TZ_NUM) -> offset = tzOffset(l)
-                l.contains(':') -> { val p = l.split(':'); h = p[0].toDoubleOrNull() ?: return Double.NaN; mi = p.getOrNull(1)?.toDoubleOrNull() ?: 0.0; se = p.getOrNull(2)?.toDoubleOrNull() ?: 0.0 }
+                l.contains(':') -> { val p = l.split(':'); h = p[0].toDoubleFast() ?: return Double.NaN; mi = p.getOrNull(1)?.toDoubleFast() ?: 0.0; se = p.getOrNull(2)?.toDoubleFast() ?: 0.0 }
                 l.matches(MDY) -> { val p = l.split('/'); mo = p[0].toDouble() - 1; d = p[1].toDouble(); y = p[2].toDouble().let { if (it < 100) it + 1900 + (if (it < 50) 100 else 0) else it } }
                 l.matches(YMD) -> { val p = l.split('/'); y = p[0].toDouble(); mo = p[1].toDouble() - 1; d = p[2].toDouble() }
                 l.matches(DIGITS) -> { val n = l.toDouble(); if (d == null && n <= 31 && l.length <= 2) d = n else y = n }
