@@ -191,6 +191,12 @@ object DomBindings {
         fun reflect(name: String, tags: Set<String>, attr: String = name.lowercase()) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) e.getAttribute(attr) ?: "" else Undefined } }) { t, a, _ ->
             el(t).let { e -> if (e.localName in tags) e.setAttribute(attr, str(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
         }
+        // HTMLElement's own reflected strings: "" when absent (scripts call string methods on them: mobile Wikipedia reads
+        // document.documentElement.lang.indexOf(...)); dir only keeps its known values
+        fun htmlString(name: String, get: (String?) -> String = { it ?: "" }) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.namespace == Element.HTML_NS) get(e.getAttribute(name)) else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.namespace == Element.HTML_NS) e.setAttribute(name, str(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
+        }
+        htmlString("lang"); htmlString("title"); htmlString("dir") { v -> v?.lowercase()?.takeIf { it == "ltr" || it == "rtl" || it == "auto" } ?: "" }
         reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img")); reflect("integrity", setOf("script", "link"))
         reflect("rel", setOf("link", "a", "area")); reflect("media", setOf("link", "style", "source")); reflect("as", setOf("link"))
         val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")

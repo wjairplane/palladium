@@ -12,7 +12,7 @@ fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 /** A JavaScript realm: global object, intrinsics, job queue. */
 class Realm {
     companion object {
-        const val LAYOUT_CREDIT_NANOS = 6_000_000_000L
+        const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
@@ -264,13 +264,13 @@ class Realm {
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
     @Volatile var interrupted = false
     @Volatile var deadlineNanos = 0L
-    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(2 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
     /** A deadline [excludeTime] never moves past (the page's load deadline); 0 = none. */
     @Volatile var hardDeadlineNanos = 0L
     private var layoutCredit = 0L
     /**
      * Engine work a script forced (a synchronous layout of a long page can take seconds on a phone) doesn't count against its
-     * budget, up to twice the budget (at most [LAYOUT_CREDIT_NANOS]), so a loop that forces layouts still ends.
+     * budget, up to three times the budget (at most [LAYOUT_CREDIT_NANOS]: three 3 s layouts on a slow phone), so a loop that forces layouts still ends.
      */
     fun excludeTime(nanos: Long) {
         val d = deadlineNanos
