@@ -37,6 +37,7 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Cookie
 import app.palladium.engine.net.CookieJar
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.page.Profiler
 import app.palladium.engine.paint.Highlight
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,6 +45,17 @@ import org.json.JSONObject
 class MainActivity : Activity(), TabListener {
     private lateinit var store: Store
     private val platform by lazy { AndroidPlatform() }
+    /**
+     * Private tabs log only their timing summaries, with any URL replaced: the engine's other lines (slow scripts, console messages,
+     * script errors) name the page's URLs or show its content, and the log is kept on disk.
+     */
+    private val privatePlatform by lazy {
+        object : app.palladium.engine.page.Platform by platform {
+            override fun log(msg: String) {
+                if (PRIVATE_LOG_PREFIXES.any { msg.startsWith(it) }) platform.log("(private tab) " + msg.replace(URL_PATTERN, "(url)"))
+            }
+        }
+    }
     private val cookies = CookieJar()
     /** The disk cache lives in the app's private cache dir (the system may clear it); private tabs use [privateHttp], which keeps nothing. */
     private val http by lazy { HttpClient(cookies).also { it.cache.dir = java.io.File(cacheDir, "http") } }
@@ -77,6 +89,7 @@ class MainActivity : Activity(), TabListener {
         platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
         if (!watchdogStarted) { watchdogStarted = true; MainThreadWatchdog { platform.log(it) }.start() }
         store = Store(this)
+        setUpProfiler()
         restoreCookies()
         // every cookie a response sets calls this (on fetch threads): keep only the newest list and write it once from the UI thread
         cookies.persist = { list -> if (pendingCookies.getAndSet(list) == null) main.post { pendingCookies.getAndSet(null)?.let { persistCookies(it) } } }
@@ -86,6 +99,25 @@ class MainActivity : Activity(), TabListener {
         if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
         if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
         CrashReporter.showIfPending(this)
+    }
+
+    /** The engine's sampling profiler (slow loads and layouts into the diagnostics log), and the device facts its reports start with. */
+    private fun setUpProfiler() {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val build = (if (debuggable) "debuggable" else "not debuggable") + " build, " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL +
+            ", Android " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")"
+        Profiler.enabled = store.profiler
+        Profiler.describeRuntime = { build }
+        // ART's own counters (API 23+): collections and their total time since the process started
+        Profiler.gcStats = {
+            val n = android.os.Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull(); val ms = android.os.Debug.getRuntimeStat("art.gc.gc-time")?.toLongOrNull()
+            if (n != null && ms != null) longArrayOf(n, ms) else null
+        }
+        if (!appInfoLogged) {
+            appInfoLogged = true
+            val rt = Runtime.getRuntime()
+            platform.log("app: $build, ${rt.availableProcessors()} cores, heap limit ${rt.maxMemory() shr 20} MB, profiler ${if (store.profiler) "on" else "off"}")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -204,7 +236,7 @@ class MainActivity : Activity(), TabListener {
 
     // ------------------------------------------------------------------ tabs
     private fun newTab(url: String?, select: Boolean = true, private: Boolean = false): Tab {
-        val t = Tab(platform, if (private) privateHttp else http, this)
+        val t = Tab(if (private) privatePlatform else platform, if (private) privateHttp else http, this)
         t.private = private
         t.searchTemplate = store.searchEngine
         t.darkMode = store.darkMode
@@ -326,7 +358,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     private fun showSettings() {
         val engines = listOf("DuckDuckGo (HTML)" to "https://html.duckduckgo.com/html/?q=%s", "DuckDuckGo Lite" to "https://lite.duckduckgo.com/lite/?q=%s", "Google" to "https://www.google.com/search?q=%s", "Bing" to "https://www.bing.com/search?q=%s", "Wikipedia" to "https://en.m.wikipedia.org/w/index.php?search=%s", "Startpage" to "https://www.startpage.com/do/search?q=%s")
-        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "Diagnostics log", "About")
+        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "Diagnostics log", "Profile slow loads: " + (if (store.profiler) "on" else "off"), "About")
         AlertDialog.Builder(this).setTitle("Settings").setItems(opts) { _, i ->
             when {
                 i < engines.size -> { store.searchEngine = engines[i].second; for (t in tabs) t.searchTemplate = store.searchEngine; toast("Search engine: ${engines[i].first}") }
@@ -334,6 +366,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 i == engines.size + 1 -> { cookies.clear(); toast("Cookies cleared") }
                 i == engines.size + 2 -> { http.clearCache(); toast("Cache cleared") }
                 i == engines.size + 3 -> CrashReporter.show(this, "Diagnostics log", platform.recentLog().ifEmpty { "(empty)" })
+                i == engines.size + 4 -> { store.profiler = !store.profiler; Profiler.enabled = store.profiler; toast("Profiling slow loads " + (if (store.profiler) "on" else "off")) }
                 else -> AlertDialog.Builder(this).setTitle("Palladium").setMessage("A web browser with its own engine written from scratch: HTML parser, CSS cascade, layout (block, inline, float, flex, grid, table), painting and SVG. No Chromium, Gecko or WebKit.").setPositiveButton("OK", null).show()
             }
         }.show()
@@ -562,6 +595,9 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     companion object {
         private var diskLog: DiskLog? = null
         private var watchdogStarted = false
+        private var appInfoLogged = false
+        private val PRIVATE_LOG_PREFIXES = listOf("load:", "styles:", "scripts:")
+        private val URL_PATTERN = Regex("[a-zA-Z][a-zA-Z0-9+.-]*:(//)?[^\\s,;)]+")
         const val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Safari/537.36"
     }
 }
