@@ -88,6 +88,10 @@ abstract class Box(val style: ComputedStyle, val node: Node?) {
     var isFixedPos = false
     /** Extra top padding used for table-cell vertical alignment. */
     var padExtraTop = 0.0
+    /** The highest [LayoutEngine.layoutBlock] sequence number finished by this box or any box below it (see there). */
+    @JvmField var touchedSeq = 0
+    /** Out-of-flow boxes among the descendants: 0 not looked at, 1 none, 2 some. */
+    @JvmField var oofBelow = 0
     val element: Element? get() = node as? Element
 
     val contentW get() = (w - pl - pr - bl - br).coerceAtLeast(0.0)
@@ -116,6 +120,9 @@ open class BlockBox(style: ComputedStyle, node: Node?, var kind: Kind = Kind.BLO
     /** Out-of-flow descendants whose containing block is this box (laid out after size is known). */
     val abspos = ArrayList<Box>()
     var anonymous = false
+    /** What the last memoized [LayoutEngine.layoutBlock] of this box was given and left behind, and its sequence number. */
+    @JvmField var memo: BlockMemo? = null
+    @JvmField var memoSeq = 0
     /** Scroll extents for overflow containers (content size). */
     var scrollW = 0.0; var scrollH = 0.0
     // table data
@@ -183,4 +190,21 @@ class AtomicFragment(val box: Box) : Fragment()
 class LineBox(val y: Double, val height: Double, val baseline: Double) {
     val fragments = ArrayList<Fragment>()
     var x = 0.0; var width = 0.0
+}
+
+/** The inputs of a block layout and the geometry it left on the box itself: the same inputs and the same geometry later mean the same result. */
+class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink: Boolean, private val geo: DoubleArray) {
+    fun sameGeometry(b: BlockBox): Boolean {
+        val g = geo
+        return g[0] == b.w && g[1] == b.h && g[2] == b.mt && g[3] == b.mr && g[4] == b.mb && g[5] == b.ml && g[6] == b.pt && g[7] == b.pr && g[8] == b.pb && g[9] == b.pl &&
+            g[10] == b.bt && g[11] == b.br && g[12] == b.bb && g[13] == b.bl && g[14] == b.relX && g[15] == b.relY && g[16] == b.padExtraTop && g[17] == b.scrollW && g[18] == b.scrollH &&
+            g[19] == (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0) &&
+            g[20].toRawBits() == (b.baselineOffset ?: Double.NaN).toRawBits() && g[21].toRawBits() == (b.lastBaselineOffset ?: Double.NaN).toRawBits()
+    }
+    companion object {
+        fun bits(d: Double?) = if (d == null) 0x7ff8dead00000000L else d.toRawBits()
+        fun of(b: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean) = BlockMemo(cbW, bits(fixedW), bits(fixedH), shrink, doubleArrayOf(
+            b.w, b.h, b.mt, b.mr, b.mb, b.ml, b.pt, b.pr, b.pb, b.pl, b.bt, b.br, b.bb, b.bl, b.relX, b.relY, b.padExtraTop, b.scrollW, b.scrollH,
+            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN))
+    }
 }

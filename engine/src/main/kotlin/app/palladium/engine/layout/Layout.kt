@@ -13,6 +13,7 @@ class MC(var pos: Double = 0.0, var neg: Double = 0.0) {
 }
 
 class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Double, var vh: Double) {
+    companion object { /** Off for the desktop harness that checks the memo changes no geometry. */ @JvmField @Volatile var memoEnabled = true }
     /** Work counters for diagnostics: block layouts, inline layouts (paragraphs), lines, tokens tokenized, intrinsic-size computations. */
     @JvmField var nBlocks = 0L; @JvmField var nInline = 0L; @JvmField var nLines = 0L; @JvmField var nToks = 0L; @JvmField var nIntrinsic = 0L
     fun counters() = "$nBlocks block layouts, $nInline inline layouts, $nLines lines, $nToks tokens, $nIntrinsic intrinsic sizes"
@@ -84,7 +85,39 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
      * and the BFC position of the parent's content origin. Sets x,w,h.
      * [fixedW]: a forced border-box width (flex/grid items, shrink-to-fit results).
      */
+    private var seq = 0
+    @JvmField var nMemoSkipped = 0L
+
+    /**
+     * Lay out [box]. A box that is its own formatting context ([forceBfc], nothing in [bfc] yet: flex and grid items, table cells,
+     * inline-blocks) is laid out the same way every time it is given the same width, height and mode, and flex layouts ask again and
+     * again (a hypothetical size, then the real one, at every level of nesting). So such a box that was laid out with these inputs
+     * last time, with nothing below it laid out since ([Box.touchedSeq]) and its own geometry as that layout left it, keeps what is
+     * there. Not for boxes with out-of-flow descendants, which register with containing blocks outside.
+     */
     fun layoutBlock(box: BlockBox, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean = false, fixedW: Double? = null, fixedH: Double? = null, shrink: Boolean = false) {
+        val memoable = memoEnabled && forceBfc && pBfcX == 0.0 && pBfcY == 0.0 && bfc.isEmpty() && !hasOutOfFlowBelow(box)
+        if (memoable) {
+            val m = box.memo
+            if (m != null && box.memoSeq == box.touchedSeq && m.cbW == cbW && m.fixedW == BlockMemo.bits(fixedW) && m.fixedH == BlockMemo.bits(fixedH) && m.shrink == shrink && m.sameGeometry(box)) { nMemoSkipped++; return }
+        }
+        layoutBlockNow(box, cbW, bfc, pBfcX, pBfcY, forceBfc, fixedW, fixedH, shrink)
+        val d = ++seq
+        box.memoSeq = d
+        var p: Box? = box
+        while (p != null && p.touchedSeq < d) { p.touchedSeq = d; p = p.parent }
+        box.memo = if (memoable) BlockMemo.of(box, cbW, fixedW, fixedH, shrink) else null
+    }
+
+    private fun hasOutOfFlowBelow(b: Box): Boolean {
+        if (b.oofBelow != 0) return b.oofBelow == 2
+        var r = false
+        for (i in b.children.indices) { val c = b.children[i]; if (c.isOutOfFlow || hasOutOfFlowBelow(c)) { r = true; break } }
+        b.oofBelow = if (r) 2 else 1
+        return r
+    }
+
+    private fun layoutBlockNow(box: BlockBox, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean, fixedW: Double?, fixedH: Double?, shrink: Boolean) {
         nBlocks++
         val s = box.style
         resolveBox(box, cbW)
