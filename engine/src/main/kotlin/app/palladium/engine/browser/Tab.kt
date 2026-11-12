@@ -86,8 +86,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
-    private fun fromScript(p: Page, action: () -> Unit) {
-        val guarded = { if (p === page || p === loadingPage) action() }
+    private fun fromScript(p: Page, dropped: (() -> Unit)? = null, action: () -> Unit) {
+        val guarded: () -> Unit = { if (p === page || p === loadingPage) action() else if (dropped != null) dropped() }
         val l = listener
         if (l != null) l.onScriptAction(this, guarded) else guarded()
     }
@@ -216,7 +216,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.dirty = true
                 if (gen != generation) return@submit
                 loading = false; progress = 100
-                platform.log(p.timing.line(since()))
+                platform.log(p.timing.line(since(), p.url))
                 p.loadProfile = null
                 for (l in app.palladium.engine.page.Profiler.end(prof, PROFILE_LOAD_MS, listOfNotNull(measure0?.let { "text: " + platform.measurer.stats!!.since(it) }, "style and layout: " + p.layoutStats.summary()))) platform.log(l)
                 prof = null
@@ -297,16 +297,46 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      * toggle a control, focus a field) runs when they answer, through [TabListener.onScriptAction] (the app's UI thread), unless
      * a listener called preventDefault or the tab moved to another page meanwhile. [done] then gets true if the tap was handled.
      */
-    fun click(node: Node?, done: ((Boolean) -> Unit)? = null) {
+    fun click(node: Node?, at: String = "", done: ((Boolean) -> Unit)? = null) {
         val p = page
         val v = p.doc.renderVersion
-        p.dispatchClickAsync(node) { prevented ->
-            fromScript(p) {
-                if (p.doc.renderVersion != v) relayout()
-                val handled = prevented || activate(node)
-                done?.invoke(handled)
+        val target = try { tapTarget(node) } catch (e: Exception) { "? ($e)" }
+        val handlers = java.util.concurrent.atomic.AtomicReference("?")
+        // one `tap:` line per tap: where it landed, what the page's handlers did, what the default action did
+        fun report(def: String) { platform.log("tap: " + (if (at.isEmpty()) "" else "$at ") + "→ $target | handlers: ${handlers.get()} | default: $def") }
+        p.dispatchClickAsync(node, { handlers.set(it) }) { prevented ->
+            fromScript(p, { report("dropped (page no longer shown)") }) {
+                try {
+                    if (p.doc.renderVersion != v) relayout()
+                    defaultNote = "nothing (no link or control)"
+                    val handled = if (prevented) { defaultNote = "none (preventDefault)"; true } else activate(node)
+                    report(defaultNote)
+                    done?.invoke(handled)
+                } catch (e: Exception) { platform.log("tap: default action failed: ${e.javaClass.simpleName}: ${e.message}"); throw e }
             }
         }
+    }
+
+    /** What the last [activate] did, in words for the `tap:` line. */
+    private var defaultNote = ""
+
+    /** The tapped element for the `tap:` line: tag, id, class and, for a link, where it goes; otherwise its position and size (an overlay shows up here). */
+    private fun tapTarget(node: Node?): String {
+        var e: Node? = node; while (e != null && e !is Element) e = e.parent
+        val el = e as? Element ?: return "no element"
+        var a: Node? = el; while (a != null && !(a is Element && a.isHtml("a", "area") && a.hasAttribute("href"))) a = a.parent
+        val sb = StringBuilder("<").append(el.localName)
+        el.getAttribute("id")?.takeIf { it.isNotEmpty() }?.let { sb.append(" id=").append(it.take(30)) }
+        el.getAttribute("class")?.takeIf { it.isNotEmpty() }?.let { sb.append(" class=").append(it.take(40).replace(' ', '.')) }
+        if (a is Element) { if (a !== el) sb.append("> in <a"); sb.append(" href=").append(LogUrl.plain(a.getAttribute("href") ?: "")) }
+        sb.append('>')
+        if (a == null) {
+            val t = page.tree
+            val st = t?.styles?.get(el); val b = t?.boxes?.get(el)
+            if (st != null) sb.append(' ').append(st.position)
+            if (b != null) sb.append(' ').append(b.w.toInt()).append('x').append(b.h.toInt())
+        }
+        return sb.toString()
     }
 
     /** The default action of a tap on [node]; true if it did something (navigation, control interaction). */
@@ -318,27 +348,34 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 when {
                     n.isHtml("a", "area") && n.hasAttribute("href") -> {
                         val href = n.getAttribute("href")!!.trim()
-                        if (href.startsWith("javascript:") || href.isEmpty() && false) return false
+                        if (href.startsWith("javascript:")) { defaultNote = "none (javascript: link)"; return false }
                         val abs = UrlUtil.resolve(page.doc.url, href)
                         val target = n.getAttribute("target")
-                        if (n.hasAttribute("download")) { listener?.onDownload(this, abs, "", "attachment"); return true }
-                        if (target == "_blank") listener?.onOpenInNewTab(this, abs) else load(abs, referrer = page.url)
+                        if (n.hasAttribute("download")) { defaultNote = "download ${LogUrl.plain(abs)}"; listener?.onDownload(this, abs, "", "attachment"); return true }
+                        if (target == "_blank") { defaultNote = "open in new tab ${LogUrl.plain(abs)}"; listener?.onOpenInNewTab(this, abs) }
+                        else {
+                            val sameDoc = abs.contains('#') && abs.substringBefore('#') == url.substringBefore('#')
+                            defaultNote = (if (sameDoc) "fragment of this page " else "navigate ") + LogUrl.plain(abs) + (if (loading && !sameDoc) " (cancels the load in progress)" else "")
+                            load(abs, referrer = page.url)
+                        }
                         return true
                     }
                     n.isHtml("label") -> { label = n }
                     n.isHtml("input") -> return activateInput(n)
-                    n.isHtml("textarea") -> { focus(n); return true }
-                    n.isHtml("select") -> { if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
+                    n.isHtml("textarea") -> { defaultNote = "focus text area"; focus(n); return true }
+                    n.isHtml("select") -> { defaultNote = "select"; if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
                     n.isHtml("button") -> {
-                        if (n.hasAttribute("disabled")) return true
+                        defaultNote = "button"
+                        if (n.hasAttribute("disabled")) { defaultNote = "none (button disabled)"; return true }
                         val type = (n.getAttribute("type") ?: "submit").lowercase()
                         val form = Forms.formOf(n)
-                        if (type == "submit" && form != null) { submit(form, n); return true }
+                        if (type == "submit" && form != null) { defaultNote = "submit form"; submit(form, n); return true }
                         if (type == "reset" && form != null) { Forms.reset(form); invalidate(); return true }
                         return false
                     }
                     n.isHtml("summary") && (n.parent as? Element)?.isHtml("details") == true -> {
                         val d = n.parent as Element
+                        defaultNote = "toggle details"
                         if (d.hasAttribute("open")) d.removeAttribute("open") else d.setAttribute("open", "")
                         relayout(); return true
                     }
@@ -349,14 +386,15 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         label?.let { l ->
             val forId = l.getAttribute("for")
             val ctl = if (forId != null) page.doc.getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
-            if (ctl != null) { click(ctl); return true }
+            if (ctl != null) { defaultNote = "label: tap its control"; click(ctl); return true }
         }
         if (focused != null) focus(null)
         return false
     }
 
     private fun activateInput(e: Element): Boolean {
-        if (e.hasAttribute("disabled")) return true
+        defaultNote = "input ${Forms.inputType(e)}"
+        if (e.hasAttribute("disabled")) { defaultNote = "none (input disabled)"; return true }
         when (Forms.inputType(e)) {
             "checkbox" -> { e.checked = !Forms.isChecked(e); invalidate() }
             "radio" -> {
