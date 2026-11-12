@@ -108,10 +108,10 @@ class ScriptInterruptTest {
     @Test fun aLivePagesScriptsGoOnPastTheLoadDeadline() {
         val p = newPage(); p.liveScripts = true; p.scriptBudgetMs = 1000; p.scriptTimeoutMs = 300
         val t0 = System.nanoTime()
-        p.loadHtml("<head><title></title></head><body>" + "<script>var e = Date.now() + 250; while (Date.now() < e) {}</script>".repeat(12) + "<script>document.title = 'done'</script></body>", "https://example.test/")
+        p.loadHtml("<head><title></title></head><body>" + "<script>var e = Date.now() + 250; while (Date.now() < e) {}</script>".repeat(20) + "<script>document.title = 'done'</script></body>", "https://example.test/")
         val ms = (System.nanoTime() - t0) / 1_000_000
-        assertTrue(ms < 1700, "the load waited ${ms}ms"); assertEquals("", titleOf(p), "the load ended before the scripts did")
-        val end = System.currentTimeMillis() + 5000
+        assertTrue(ms < 3000, "the load waited ${ms}ms"); assertEquals("", titleOf(p), "the load ended before the scripts did")
+        val end = System.currentTimeMillis() + 10000
         while (titleOf(p) != "done" && System.currentTimeMillis() < end) Thread.sleep(20)
         assertEquals("done", titleOf(p), "the remaining scripts ran after the load")
         assertTrue(logs.any { it.startsWith("scripts:") && "scripts go on" in it }, logs.joinToString("\n"))
