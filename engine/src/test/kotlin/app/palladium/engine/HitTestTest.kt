@@ -46,4 +46,34 @@ class HitTestTest {
         val node = HitTest.at(t, { Painter(t, t.layout.measurer, host, PaintOptions(0.0, 0.0, 800.0, 600.0)).also { it.cullMargin = 0.0 } }, 10.0, 10.0)
         assertEquals("v", (node as? Element)?.getAttribute("id"))
     }
+
+    /**
+     * The fast hit test (nothing painted that cannot change the answer) agrees with painting everything into the hit Gfx, point by point, on a page
+     * with stacking contexts, a fixed overlay, a hidden mask, transforms, an inner scroller, floats, inline boxes, SVG, images, pointer-events and
+     * filters, at several scroll positions.
+     */
+    @Test fun fastHitTestEqualsFullPaintHitTest() {
+        val svg = "<svg id=sv width=60 height=40 viewBox='0 0 60 40'><path d='M0 0 L60 0 L60 40 Z M10 10 l5 5' fill='red'/><rect x=5 y=5 width=10 height=10 transform='rotate(10 5 5)'/></svg>"
+        val html = """<!doctype html><style>body{margin:0;font:14px sans-serif} .f{float:left;width:90px;height:50px;background:#ccc}
+            .z{position:relative;z-index:2;top:-12px;background:#fa0} .sc{height:80px;overflow:auto;width:300px} .t{transform:translate(20px,5px) rotate(3deg);width:120px;height:30px}
+            .o{opacity:.5;filter:blur(2px)} .pn{pointer-events:none;position:absolute;left:30px;top:200px;width:100px;height:40px}</style>
+            <div id=hd style='height:40px'>head <a id=l1 href=/a>one</a> <span id=sp style='padding:3px;background:#eee'>span <b id=b>bold</b></span></div>
+            <div class=f id=f1></div><div class=f id=f2></div><p id=p1 style='margin:0;height:60px'>text between floats and more text to wrap around the floats for a while</p>
+            <div class='z' id=z1>raised</div><div class=sc id=sc><div style='height:400px'><p id=in1>inner one</p><p style='margin-top:150px' id=in2>inner two</p></div></div>
+            <div class='t' id=tr>transformed</div><div class=o id=op style='height:40px;background:#9cf'>faded</div>$svg
+            <div class=pn id=pn></div><label id=mask style='position:fixed;top:0;left:0;right:0;bottom:0;visibility:hidden'></label>
+            <div id=fx style='position:fixed;right:0;bottom:0;width:120px;height:50px;background:#333'></div>
+            <div style='height:1500px' id=tall></div>"""
+        val t = Pipeline.layoutHtml(html, 800.0)
+        for (sy in doubleArrayOf(0.0, 120.0, 700.0, 1300.0)) {
+            val opts = PaintOptions(0.0, sy, 800.0, 600.0)
+            var checked = 0
+            var y = 1.0; while (y < 600) { var x = 1.0; while (x < 800) {
+                val full = HitTest.at(t, { Painter(t, t.layout.measurer, object : PaintHost {}, opts).also { it.cullMargin = 0.0 } }, x, y, full = true)
+                val fast = HitTest.at(t, { Painter(t, t.layout.measurer, object : PaintHost {}, opts).also { it.cullMargin = 0.0 } }, x, y)
+                assertSame(full, fast, "scrollY=$sy at ($x,$y): full=${(full as? Element)?.id ?: full} fast=${(fast as? Element)?.id ?: fast}")
+                checked++; x += 13.0 }; y += 7.0 }
+            assertTrue(checked > 4000)
+        }
+    }
 }
