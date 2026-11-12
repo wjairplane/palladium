@@ -146,7 +146,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         cssCache.clear(); cssFetches.clear()
         preloadStylesheets(html, baseUrl)
         val t0 = System.nanoTime()
-        doc = Html.parse(html, baseUrl, scripting = javascriptEnabled)
+        doc = timing.allocating(timing.parseBytes) { Html.parse(html, baseUrl, scripting = javascriptEnabled) }
         timing.parseMs = (System.nanoTime() - t0) / 1_000_000
         afterParse()
     }
@@ -232,7 +232,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
             if (!r.ok) { platform.log("css $abs: HTTP ${r.status}"); return null }
             val text = Charsets.decode(r.body, r.contentType.ifEmpty { "text/css" })
-            val sheet = CssParser.parse(text)
+            val sheet = timing.allocating(timing.cssBytes) { CssParser.parse(text) }
             // inline @import
             val rules = ArrayList<Rule>()
             for (rule in sheet.rules) {
@@ -404,7 +404,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     // ------------------------------------------------------------------ layout & paint
     private val styleTexts = ConcurrentHashMap<String, Stylesheet>()
     /** `<style>` text parsed once per page: the page's and its scripts' layouts then hold the same sheet objects and share [styleCache]. */
-    internal fun parsedStyle(text: String): Stylesheet { if (styleTexts.size > 300) styleTexts.clear(); return styleTexts.getOrPut(text) { CssParser.parse(text) } }
+    internal fun parsedStyle(text: String): Stylesheet { if (styleTexts.size > 300) styleTexts.clear(); return styleTexts.getOrPut(text) { timing.allocating(timing.cssBytes) { CssParser.parse(text) } } }
     /** The last style pass, shared by the page's layouts and its scripts' (both under this page's monitor). */
     internal val styleCache = StyleCache()
     /** Every layout of this page (its own and its scripts'), for the diagnostics. */

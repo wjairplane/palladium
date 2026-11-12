@@ -23,6 +23,14 @@ class LoadTiming {
     @Volatile var startNanos = 0L
     /** Until the host first painted a frame with text or an image of this page (first contentful paint), 0 if not yet. */
     @Volatile var firstContentMs = 0L
+    /** Bytes allocated by the HTML parse and by the CSS parses of the load (0 where the runtime can't say per thread). */
+    val parseBytes = java.util.concurrent.atomic.AtomicLong(); val cssBytes = java.util.concurrent.atomic.AtomicLong()
+    /** Run [f], adding what the calling thread allocated meanwhile to [into]. */
+    inline fun <T> allocating(into: java.util.concurrent.atomic.AtomicLong, f: () -> T): T {
+        val a = Profiler.threadAllocatedBytes(); val r = f(); val b = Profiler.threadAllocatedBytes()
+        if (a >= 0 && b >= 0) into.addAndGet(b - a)
+        return r
+    }
 
     fun line(totalMs: Long): String = "load: net $netMs ms, parse $parseMs ms, styles $stylesMs ms, scripts $scriptsMs ms " +
         "($forcedLayouts forced layouts $forcedLayoutMs ms, $scriptFetchWaitMs ms waiting for script downloads), images $imagesMs ms, layout $layoutMs ms" +

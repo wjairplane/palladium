@@ -74,6 +74,8 @@ object LoadProfile {
             val gcs = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()
             app.palladium.engine.page.Profiler.gcStats = { longArrayOf(gcs.sumOf { it.collectionCount }, gcs.sumOf { it.collectionTime }) }
         }
+        app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
+        app.palladium.engine.layout.LayoutStats.traceAll = true
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
@@ -105,6 +107,10 @@ object LoadProfile {
         System.err.println("---- log")
         logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(if (it.contains("profile:")) it else it.take(400)) }
         System.err.println("---- loaded in $loadMs ms; then ${after}s live. invalidations=${invalidations.get()} host layouts=${layouts.get()} (${layoutNs.get() / 1_000_000} ms) paints=${paints.get()} (${paintNs.get() / 1_000_000} ms, max ${maxPaint.get() / 1_000_000} ms) script layouts=${tab.page.scriptLayouts} contentH=${tab.page.contentHeight.toInt()}")
+        val ls = tab.page.layoutStats
+        System.err.println("---- allocation by phase: html parse ${tab.page.timing.parseBytes.get() shr 20} MB, css parse ${tab.page.timing.cssBytes.get() shr 20} MB, style ${ls.styleBytes shr 20} MB, boxes ${ls.boxBytes shr 20} MB, layout ${ls.layoutBytes shr 20} MB (all layouts, on whichever thread ran them)")
+        System.err.println("---- " + ls.summary()); ls.passes.forEach { System.err.println("  $it") }
+        val gcb = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans(); System.err.println("---- GCs ${gcb.sumOf { it.collectionCount }}, ${gcb.sumOf { it.collectionTime }} ms")
         val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
         for ((t, _) in Thread.getAllStackTraces()) if (t.name.startsWith("palladium") || t.name == "ui") { val b = mx.getThreadAllocatedBytes(t.id); if (b > 10_000_000) System.err.println("allocated by ${t.name}: ${b shr 20} MB") }
         System.gc(); Thread.sleep(200); System.gc()

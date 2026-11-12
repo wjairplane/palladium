@@ -217,6 +217,8 @@ class Document : Node() {
         /** Parents whose text children changed (only `:empty` sees that). */
         val textChanged = ArrayList<Node>()
         var all = false
+        /** Why [all] was set, for the diagnostics. */
+        var why = ""
         val size get() = attrs.size + inserted.size + removed.size + textChanged.size
         fun clear() { attrs.clear(); attrNames.clear(); attrOld.clear(); inserted.clear(); removed.clear(); removedAt.clear(); textChanged.clear() }
     }
@@ -225,7 +227,7 @@ class Document : Node() {
     private val styleLock = Any()
     private inline fun styleChange(f: (StyleChanges) -> Unit) = synchronized(styleLock) {
         styleVersion++
-        for (c in styleChanges.values) if (!c.all) { f(c); if (c.size > MAX_STYLE_CHANGES) { c.all = true; c.clear() } }
+        for (c in styleChanges.values) if (!c.all) { f(c); if (c.size > MAX_STYLE_CHANGES) { c.all = true; c.why = "over $MAX_STYLE_CHANGES changes"; c.clear() } }
     }
     /** The [styleVersion] and the changes [taker] hasn't taken yet (all of them, the first time); later changes start a new list. */
     fun takeStyleChanges(taker: Any): Pair<Int, StyleChanges> = synchronized(styleLock) {
@@ -253,7 +255,7 @@ class Document : Node() {
                     child is Text -> c.textChanged.add(n)
                     child != null && child.parent === n -> c.inserted.add(child)
                     child != null && removedAt >= 0 -> { c.removed.add(n); c.removedAt.add(removedAt) }
-                    else -> c.all = true
+                    else -> { c.all = true; c.why = "${n.javaClass.simpleName} changed without a child" }
                 }
             }
             mutationListener?.invoke(n)
