@@ -224,10 +224,11 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     private fun waitSheets(entries: List<Pair<Future<Stylesheet>, String>>, out: ArrayList<Pair<Stylesheet, String>>, deadline: Long) {
         for ((f, media) in entries) try { out.add(f.get(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) to media) }
             catch (e: InterruptedException) { Thread.currentThread().interrupt(); break }
-            catch (e: Exception) { platform.log("css: $e") }
+            catch (e: Exception) { if (!isCancel(e)) platform.log("css: $e") }
     }
 
-    private fun fetchCss(abs: String, depth: Int): Stylesheet? {
+    private fun fetchCss(abs: String, depth: Int): Stylesheet? = fetchingNow { fetchCssNow(abs, depth) }
+    private fun fetchCssNow(abs: String, depth: Int): Stylesheet? {
         return try {
             val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
             if (!r.ok) { platform.log("css $abs: HTTP ${r.status}"); return null }
@@ -242,7 +243,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 } else rules.add(resolveUrls(rule, r.url))
             }
             Stylesheet(rules)
-        } catch (e: Exception) { platform.log("css fetch $abs: $e"); null }
+        } catch (e: Exception) { if (isCancel(e)) { noteCancelled("styles"); null } else { platform.log("css fetch $abs: $e"); null } }
     }
 
     /**
@@ -332,6 +333,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val cur = images[u]
         if (cur is ImageInfo) return cur
         if (cur === MISSING) return null
+        return fetchingNow { loadImageNow(u) }
+    }
+    private fun loadImageNow(u: String): ImageInfo? {
         return try {
             val r = http.fetch(Request(u, headers = mapOf("Accept" to platform.imageAccept), referrer = url))
             val mime = r.mimeType.ifEmpty { guessMime(u) }
@@ -351,7 +355,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             images[u] = info ?: MISSING
             if (info != null && inLoad && shown.get()) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
             info
-        } catch (e: Exception) { platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null }
+        } catch (e: Exception) {
+            if (isCancel(e)) { noteCancelled("images"); if (e is InterruptedException) Thread.currentThread().interrupt(); return null }   // not MISSING: nothing was learned about the image
+            platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null
+        }
     }
     /** What a failed decode had in hand, so a log line tells bad bytes from a decoder problem. */
     private fun decodeDetail(r: Response, mime: String) = "$mime, ${r.body.size} bytes received, Content-Length ${r.header("content-length") ?: "-"}, " +
@@ -501,7 +508,20 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
-    fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
+    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); flushCancelled() }
+
+    // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
+    private val fetching = java.util.concurrent.atomic.AtomicInteger()
+    private val cancelledBy = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    /** True if [e] is what a download throws when its thread was interrupted or its page shut down (the platform's flavours of "interrupted"). */
+    fun isCancel(e: Throwable): Boolean = Thread.currentThread().isInterrupted || pool.isShutdown || generateSequence(e) { it.cause }.any { it is InterruptedException || it is java.io.InterruptedIOException || it is java.nio.channels.ClosedByInterruptException || it is CancellationException }
+    fun noteCancelled(kind: String) { cancelledBy.computeIfAbsent(kind) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet() }
+    /** Run a download on a pool thread, and once the page is shut down and the last one has ended, say how many were cancelled. */
+    internal fun <T> fetchingNow(f: () -> T): T { fetching.incrementAndGet(); try { return f() } finally { if (fetching.decrementAndGet() == 0) flushCancelled() } }
+    internal fun flushCancelled() {
+        if (!pool.isShutdown || fetching.get() != 0) return
+        for (k in cancelledBy.keys.toList()) { val n = cancelledBy.remove(k)?.get() ?: 0; if (n > 0) platform.log("$k: $n cancelled (page closed)") }
+    }
 
     companion object {
         /** A size that differs by float noise (a view measured twice) is not a change: scripts would get a `resize` and the page a second layout. */

@@ -134,7 +134,11 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         if (stale != null && stale.isFresh(System.currentTimeMillis())) return stale.response()
         val mine = java.util.concurrent.CompletableFuture<Response>()
         val other = inflight.putIfAbsent(req.url, mine)
-        if (other != null) return try { other.get() } catch (e: java.util.concurrent.ExecutionException) { throw (e.cause as? java.io.IOException) ?: java.io.IOException(e.cause) }
+        if (other != null) return try { other.get() } catch (e: java.util.concurrent.ExecutionException) {
+            // the request we joined was cancelled (its page closed), not ours: ask again ourselves rather than fail with its interruption
+            if ((e.cause is java.io.InterruptedIOException || e.cause is InterruptedException || e.cause is java.nio.channels.ClosedByInterruptException) && !Thread.currentThread().isInterrupted) return fetch(req)
+            throw (e.cause as? java.io.IOException) ?: java.io.IOException(e.cause)
+        }
         try { return network(req, stale).also { mine.complete(it) } }
         catch (e: Throwable) { mine.completeExceptionally(e); throw e }
         finally { inflight.remove(req.url, mine) }
@@ -179,6 +183,8 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
                 }
                 val stream: InputStream? = try { conn.inputStream } catch (e: java.io.IOException) { conn.errorStream }
                 val bytes = stream?.let { s -> readAll(conn, if (status == 204 || method == "HEAD") s else when (conn.contentEncoding?.lowercase()) { "gzip", "x-gzip" -> GZIPInputStream(s); "deflate" -> InflaterInputStream(s); else -> s }) } ?: ByteArray(0)
+                // a body that ended before its Content-Length is a cut connection, never a response to cache or decode
+                if (method == "GET" && status == 200 && conn.contentEncoding == null && conn.contentLengthLong >= 0 && bytes.size < conn.contentLengthLong) throw java.io.IOException("Truncated body: ${bytes.size} of ${conn.contentLengthLong} bytes")
                 val resp = Response(url, status, headers, bytes)
                 if (method == "GET" && status == 200 && cacheEnabled) cache.put(req.url, resp, System.currentTimeMillis())
                 return resp
