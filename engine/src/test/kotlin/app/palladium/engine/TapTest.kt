@@ -86,6 +86,28 @@ class TapTest {
         assertNotNull(ms, "the tap was lost; logs=${logs.takeLast(5)}")
         assertTrue(ms < 1500, "the link waited $ms ms for a busy script thread")
         assertTrue(logs.any { it.contains("click handled without them") })
+        waitFor(what = "tap line") { logs.any { it.startsWith("tap:") } }
+        assertTrue(logs.any { it.startsWith("tap:") && it.contains("handlers: skipped (script thread busy 300 ms)") && it.contains("default: navigate $base/next.html") }, logs.toString())
+    }
+
+    /** The log says what each tap hit, what the handlers did and what the default action was. */
+    @Test fun everyTapWritesOneLineSayingWhatHappened() {
+        val t = open("document.getElementById('link').addEventListener('click', function () { window.handled = true })")
+        assertTrue(logs.any { it.startsWith("load:") && it.contains(", url $base/start.html") }, "the load line names the page: $logs")
+        t.click(link(t).firstChild, "(10,20)")
+        waitFor(what = "tap line") { logs.any { it.startsWith("tap:") } }
+        val l = logs.first { it.startsWith("tap:") }
+        assertTrue(l.startsWith("tap: (10,20) → <a id=link href=$base/next.html>") || l.startsWith("tap: (10,20) → <a id=link href=/next.html>") || l.contains("href=$base/next.html"), l)
+        assertTrue(l.contains("| handlers: ran ") && l.contains("not prevented") && l.contains("| default: navigate $base/next.html"), l)
+        logs.clear()
+        t.click(t.page.doc.getElementById("box"))
+        waitFor(what = "second tap line") { logs.any { it.startsWith("tap:") } }
+        val b = logs.first { it.startsWith("tap:") }
+        assertTrue(b.contains("→ <div id=box") && b.contains("static") && b.contains("default: nothing (no link or control)"), b)
+        logs.clear()
+        t.click(null, "(1,1)")
+        waitFor(what = "no element line") { logs.any { it.startsWith("tap:") } }
+        assertTrue(logs.first { it.startsWith("tap:") }.startsWith("tap: (1,1) → no element | handlers: none (no element)"), logs.toString())
     }
 
     /** What happened on the phone: the script thread took the tap but the page was held by a 1-2 s layout, and the default action was dropped. */
@@ -106,6 +128,7 @@ class TapTest {
         t.click(link(t)) { q.add(it) }
         assertEquals(true, q.poll(5, TimeUnit.SECONDS))
         assertNull(loads.poll(1500, TimeUnit.MILLISECONDS), "a prevented tap navigated")
+        assertTrue(logs.any { it.startsWith("tap:") && it.contains("preventDefault") && it.contains("default: none (preventDefault)") }, logs.toString())
         waitFor(what = "handler") { t.page.doc.getElementsByTagName("title").firstOrNull()?.textContent == "handled" }
     }
 

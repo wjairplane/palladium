@@ -1,5 +1,10 @@
 package app.palladium.engine.page
 
+/** A URL for the diagnostics log: origin and path only (no query or fragment, which carry search terms and tokens); data: URLs are not spelled out. */
+object LogUrl {
+    fun plain(u: String): String = if (u.startsWith("data:")) "data:" else u.substringBefore('#').substringBefore('?').let { if (it.length > 120) it.take(117) + "..." else it }
+}
+
 /** Where a page's load spent its time, for the `load:` diagnostics line. Written by the loading threads, read after the load. */
 class LoadTiming {
     @Volatile var netMs = 0L
@@ -32,8 +37,9 @@ class LoadTiming {
         return r
     }
 
-    fun line(totalMs: Long): String = "load: net $netMs ms, parse $parseMs ms, styles $stylesMs ms, scripts $scriptsMs ms " +
+    fun line(totalMs: Long, url: String = ""): String = "load: net $netMs ms, parse $parseMs ms, styles $stylesMs ms, scripts $scriptsMs ms " +
         "($forcedLayouts forced layouts $forcedLayoutMs ms, $scriptFetchWaitMs ms waiting for script downloads), images $imagesMs ms, layout $layoutMs ms" +
         (if (firstShownMs > 0) ", first shown at $firstShownMs ms (its layout $earlyLayoutMs ms)" else "") +
-        (if (firstContentMs > 0) ", first content painted at $firstContentMs ms" else "") + ", total $totalMs ms"
+        (if (firstContentMs > 0) ", first content painted at $firstContentMs ms" else "") + ", total $totalMs ms" +
+        (if (url.isNotEmpty()) ", url ${LogUrl.plain(url)}" else "")
 }

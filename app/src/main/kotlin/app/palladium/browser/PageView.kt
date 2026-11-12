@@ -167,8 +167,9 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     // ------------------------------------------------------------------ gestures
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; return true }
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            scrolled = true
             if (scrollInnerContainer(e2.x, e2.y, dx / scale, dy / scale)) { invalidate(); return true }
             scrollXc += dx / scale; scrollYc += dy / scale
             clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate(); return true
@@ -183,15 +184,17 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
             val t = tab ?: return false
             try {
                 val node = hit(e.x, e.y)
-                t.click(node)   // page scripts first, then the default action: later, posted back to this thread (never waits here)
-            } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex) }
+                // page scripts first, then the default action: later, posted back to this thread (never waits here). The tab logs the `tap:` line.
+                t.click(node, tapAt(e) + (if (hitNote.isEmpty()) "" else " [$hitNote]"))
+            } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex); log?.invoke("tap: ${tapAt(e)} failed: $ex") }
             invalidate(); return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            log?.invoke("tap: ${tapAt(e)} → double tap, zoom")
             val target = if (userZoom > 1.05) 1.0 else 2.0
             zoomAround(e.x, e.y, target / userZoom); return true
         }
-        override fun onLongPress(e: MotionEvent) { onLongPressNode?.invoke(hit(e.x, e.y), e.x, e.y) }
+        override fun onLongPress(e: MotionEvent) { log?.invoke("tap: ${tapAt(e)} → long press"); onLongPressNode?.invoke(hit(e.x, e.y), e.x, e.y) }
     })
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -207,10 +210,20 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         clampScroll(); invalidate()
     }
 
+    /** Where the finger is, for the `tap:` log lines: device px, scroll (CSS px) and the page's scale. */
+    private fun tapAt(e: MotionEvent) = "(${e.x.toInt()},${e.y.toInt()}) y=${scrollYc.toInt()} scale=${(scale * 100 / density).toInt()}%"
+    private var downX = 0f; private var downY = 0f; private var downTime = 0L; private var scrolled = false
+    /** Why the last [hit] found nothing, for the `tap:` line ("" if it found something or was never called). */
+    private var hitNote = ""
+
+    /** The node under a point, on the layout the user sees (the one onDraw paints). */
     fun hit(x: Float, y: Float): Node? {
-        val t = tab ?: return null
-        val tr = tree ?: return null
-        return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { null }
+        hitNote = ""
+        val t = tab
+        if (t == null) { hitNote = "no tab"; return null }
+        val tr = tree?.takeIf { it.doc === t.page.doc } ?: t.page.tree
+        if (tr == null) { hitNote = "no layout yet"; return null }
+        return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { hitNote = "hit test failed: $e"; log?.invoke("tap: hit test failed: $e"); null }
     }
 
     /** Scroll an overflow:auto/scroll element under the finger first; returns true if it consumed the delta. */
@@ -236,6 +249,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress) gestures.onTouchEvent(event)
+        // a quick touch that moved a little but became a scroll: the one way a tap is lost to the gesture detector
+        if (event.actionMasked == MotionEvent.ACTION_UP && scrolled && event.eventTime - downTime < 400 && Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) < 48 * density) {
+            log?.invoke("tap: ${tapAt(event)} → read as a scroll (moved ${Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()).toInt()} px in ${event.eventTime - downTime} ms)")
+        }
         return true
     }
 

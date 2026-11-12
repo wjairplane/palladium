@@ -265,14 +265,17 @@ class ScriptRunner(private val page: Page) {
      * the observer checks and timers that follow. Only preventDefault skips the default action: a handler that throws or is
      * stopped by its budget doesn't, and if an engine stall keeps the answer back [CLICK_STALL_MS] the default action goes ahead and
      * the late answer is dropped. A deterministic page waits 5 s for the thread and runs the timers the click starts.
+     * [note] gets a few words on what happened to the handlers (for the `tap:` log line), just before [done].
      */
-    fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) {
+    fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) {
         val r = realm; val h = host
         var n = node; while (n != null && n !is Element) n = n.parent
         val target = n
-        if (r == null || h == null || target == null || stopped) { done(false); return }
+        if (r == null || h == null || target == null || stopped) { note?.invoke(if (target == null) "none (no element)" else "none (scripts stopped)"); done(false); return }
         val claimed = AtomicBoolean(); val answered = AtomicBoolean()
-        fun answer(prevented: Boolean) { if (answered.compareAndSet(false, true)) done(prevented) }
+        val t0 = System.nanoTime()
+        var why = "none"
+        fun answer(prevented: Boolean) { if (answered.compareAndSet(false, true)) { note?.invoke(why); done(prevented) } }
         val live = page.liveScripts
         val budget = if (live) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
         try { executor.execute {
@@ -283,7 +286,7 @@ class ScriptRunner(private val page: Page) {
                     // claimed holding the page: a click that timed out waiting for the thread or for a layout never reaches the page
                     if (!claimed.compareAndSet(false, true)) return@guarded
                     ran = true
-                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
+                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
                     val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent").also { ev = it }
                     h.hub.dispatch(h.wrap(target) as JSObject, e)
                     r.runMicrotasks()
@@ -292,14 +295,15 @@ class ScriptRunner(private val page: Page) {
                 // also when a handler threw or ran out of budget: only preventDefault cancels the default action. A live page answers
                 // before what follows the task; a deterministic one after the timers the click started, so its callers see their effects
                 val prevented = ev?.defaultPrevented == true
+                why = "ran ${(System.nanoTime() - t0) / 1_000_000} ms, " + (if (prevented) "preventDefault" else "not prevented")
                 if (live) answer(prevented)
                 else horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
                 afterTask()
                 answer(prevented)
-            } finally { if (ran) answer(false) }
-        } } catch (e: RejectedExecutionException) { answer(false); return }
+            } finally { if (ran) { if (!answered.get()) why = "ended abnormally after ${(System.nanoTime() - t0) / 1_000_000} ms"; answer(false) } }
+        } } catch (e: RejectedExecutionException) { why = "skipped (scripts stopped)"; answer(false); return }
         val queueMs = if (live) CLICK_QUEUE_MS else 5000L
-        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
+        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); why = "skipped (script thread busy ${queueMs} ms)"; answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
         catch (e: RejectedExecutionException) {}
     }
 

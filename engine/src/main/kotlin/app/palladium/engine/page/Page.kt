@@ -112,7 +112,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Let page scripts handle a click first and wait for them; true if they called preventDefault. Not for a UI thread: see [dispatchClickAsync]. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
-    fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, done) ?: done(false) }
+    fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, note, done) ?: run { note?.invoke("none (no scripts)"); done(false) } }
     private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
     /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
