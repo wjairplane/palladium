@@ -197,12 +197,12 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      */
     fun collectStylesheets() {
         val out = ArrayList<Pair<Stylesheet, String>>()
-        if (javascriptEnabled) out.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
+        if (javascriptEnabled) out.add(parsedStyle(PageLayout.NOSCRIPT) to "")   // <noscript> is inert when scripting is on
         val root = doc.documentElement ?: return
         val entries = ArrayList<Pair<Future<Stylesheet>, String>>()   // (sheet, media)
         for (e in sequenceOf(root) + root.descendants()) {
             if (e.isHtml("style")) {
-                entries.add(CompletableFuture.completedFuture(CssParser.parse(e.textContent)) to (e.getAttribute("media") ?: ""))
+                entries.add(CompletableFuture.completedFuture(parsedStyle(e.textContent)) to (e.getAttribute("media") ?: ""))
             } else if (e.isHtml("link")) {
                 val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
                 if ("stylesheet" !in rel || "alternate" in rel) continue
@@ -402,12 +402,20 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
 
     // ------------------------------------------------------------------ layout & paint
+    private val styleTexts = ConcurrentHashMap<String, Stylesheet>()
+    /** `<style>` text parsed once per page: the page's and its scripts' layouts then hold the same sheet objects and share [styleCache]. */
+    internal fun parsedStyle(text: String): Stylesheet { if (styleTexts.size > 300) styleTexts.clear(); return styleTexts.getOrPut(text) { CssParser.parse(text) } }
+    /** The last style pass, shared by the page's layouts and its scripts' (both under this page's monitor). */
+    internal val styleCache = StyleCache()
+    /** Every layout of this page (its own and its scripts'), for the diagnostics. */
+    val layoutStats = LayoutStats()
+
     @Synchronized fun layout(): RenderTree {
         val v = doc.renderVersion
         val env = env()
         val sv = sheetsVersion
         layoutMisses.clear(); layoutThread = Thread.currentThread()
-        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false) } finally { layoutThread = null }
+        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats) } finally { layoutThread = null }
         tree = t; treeSheetsVersion = sv
         layoutDocVersion = v
         dirty = false

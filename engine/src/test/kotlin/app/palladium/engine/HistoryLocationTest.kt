@@ -49,7 +49,7 @@ class HistoryLocationTest {
         t.load(base + path); waitFor { !t.loading }
         return t
     }
-    private fun waitFor(ms: Long = 5000, cond: () -> Boolean) { val end = System.currentTimeMillis() + ms; while (!cond() && System.currentTimeMillis() < end) Thread.sleep(10); assertTrue(cond(), "timed out; logs:\n" + logs.joinToString("\n")) }
+    private fun waitFor(ms: Long = 5000, cond: () -> Boolean) { val end = System.currentTimeMillis() + ms; while (!cond() && System.currentTimeMillis() < end) Thread.sleep(10); assertTrue(cond(), "timed out; logs:\n" + synchronized(logs) { logs.joinToString("\n") }) }
     private fun title(t: Tab) = t.page.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: ""
 
     @Test fun pushReplaceAndBackWithPopstate() {

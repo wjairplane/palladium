@@ -59,6 +59,12 @@ object LayoutBench {
         val k = (rounds - rounds / 2) * 1_000_000.0
         System.err.println("elements=$n sheets=${page.sheets.size} rules=${page.sheets.sumOf { it.first.rules.size }}")
         System.err.println("full layout %.1f ms = style %.1f + boxes %.1f + layout %.1f (mean of last ${rounds - rounds / 2})".format(tAll / k, tStyle / k, tBox / k, tLayout / k))
+        // the page's own layouts: with nothing style-relevant changed they reuse the last style pass (an image arrived, a text changed)
+        repeat(3) { page.layout() }
+        var a = System.nanoTime(); repeat(5) { page.layout() }
+        System.err.println("page.layout() with styles reused %.1f ms".format((System.nanoTime() - a) / 5e6))
+        a = System.nanoTime(); repeat(5) { i -> doc.body!!.setAttribute("data-bench", "$i"); doc.attributeChanged(doc.body!!, "class"); page.layout() }
+        System.err.println("page.layout() after a style-relevant change %.1f ms; ${page.layoutStats.summary()}".format((System.nanoTime() - a) / 5e6))
         on.set(false)
         if (self.isNotEmpty()) {
             System.err.println("---- self"); self.entries.sortedByDescending { it.value }.take(45).forEach { System.err.println("%6d %s".format(it.value, it.key)) }
