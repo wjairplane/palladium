@@ -329,7 +329,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val b = f.box; val s = b.style
         val x = f.x + (if (f.first) b.ml else 0.0)
         val w = f.w - (if (f.first) b.ml else 0.0) - (if (f.last) b.mr else 0.0)
-        g.hitArea(x, f.y, w, f.h, b.element)
+        if (s.visibility == "visible") g.hitArea(x, f.y, w, f.h, b.element)   // hidden boxes take no taps (Wikipedia's invisible full-screen menu mask)
         if (s.visibility != "visible") return
         val radii = radiiFor(s, w, f.h)
         for (sh in s.boxShadow) if (!sh.inset) g.drawShadow(PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), sh.color, sh.blur)
@@ -355,7 +355,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintText(g: Gfx, f: TextFragment) {
         val s = f.style
-        g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
+        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
         if (s.visibility != "visible") return
         val font = fontOf(s)
         val baseline = f.y + f.ascent
@@ -442,7 +442,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintDecorations(g: Gfx, b: Box, isRoot: Boolean) {
         val s = b.style
-        g.hitArea(0.0, 0.0, b.w, b.h, b.element ?: (b.parent?.element))
+        if (s.visibility == "visible") g.hitArea(0.0, 0.0, b.w, b.h, b.element ?: (b.parent?.element))
         if (b is InlineBox || b is TextBox) return
         if (s.visibility != "visible") return
         val w = b.w; val h = b.h
