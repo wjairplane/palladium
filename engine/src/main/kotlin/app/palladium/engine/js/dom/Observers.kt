@@ -142,8 +142,8 @@ class Observers(private val r: Realm, private val host: DomBindings.Host, privat
             val root = opts?.get("root", opts)?.let { (it as? NodeObj)?.node as? Element }
             // rootMargin: 1-4 values in px or %, in CSS order top right bottom left
             val rmText = opts?.get("rootMargin", opts)?.let { if (it === Undefined) "0px" else JS.toStringSafe(it) } ?: "0px"
-            val parts = rmText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            if (parts.isEmpty() || parts.size > 4 || parts.any { !Regex("^-?[0-9.]+(px|%)$").matches(it) }) throw makeException(syntaxErrorProto, "Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.")
+            val parts = app.palladium.engine.css.Scan.words(rmText)
+            if (parts.isEmpty() || parts.size > 4 || parts.any { !RM_PART.matches(it) }) throw makeException(syntaxErrorProto, "Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.")
             val four = when (parts.size) { 1 -> listOf(parts[0], parts[0], parts[0], parts[0]); 2 -> listOf(parts[0], parts[1], parts[0], parts[1]); 3 -> listOf(parts[0], parts[1], parts[2], parts[1]); else -> parts }
             val th = opts?.get("threshold", opts)
             val ths = when { th === Undefined || th == null -> listOf(0.0); th is JSArray -> (0 until th.length.toInt()).map { JS.toNumber(th.getIndex(it)) }; else -> listOf(JS.toNumber(th)) }
@@ -180,3 +180,5 @@ class Observers(private val r: Realm, private val host: DomBindings.Host, privat
         method(roProto, "disconnect", 0) { t, _, _ -> ro(t).let { it.targets.clear(); ros.remove(it) }; Undefined }
     }
 }
+
+private val RM_PART = Regex("^-?[0-9.]+(px|%)$")

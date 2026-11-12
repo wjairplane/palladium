@@ -518,7 +518,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
             ReplacedKind.SELECT -> {
                 val e = r.element!!; val f = fontOf(s)
                 val opts = e.descendants().filter { it.isHtml("option") }.toList()
-                val tw = opts.maxOfOrNull { measurer.width(it.textContent.trim().replace(Regex("\\s+"), " "), f) } ?: 0.0
+                val tw = opts.maxOfOrNull { measurer.width(Scan.collapseWs(it.textContent.trim()), f) } ?: 0.0
                 val size = e.getAttribute("size")?.toIntOrNull() ?: 1
                 iw = tw + 28
                 ih = if (size > 1 || e.hasAttribute("multiple")) max(size, 4) * (s.lineHeightPx + 2) + 2 else s.lineHeightPx + 6

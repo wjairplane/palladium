@@ -10,7 +10,7 @@ internal fun kebab(k: String): String = when {
     k == "cssFloat" -> "float"
     k.startsWith("webkit") || k.startsWith("Webkit") -> "-webkit-" + kebab(k.substring(6).replaceFirstChar { it.lowercase() })
     k.startsWith("Moz") || k.startsWith("moz") -> "-moz-" + kebab(k.substring(3).replaceFirstChar { it.lowercase() })
-    else -> k.replace(Regex("[A-Z]")) { "-" + it.value.lowercase() }
+    else -> app.palladium.engine.css.Scan.kebab(k)
 }
 
 /** element.style: a live view over the inline `style` attribute. */
@@ -40,7 +40,7 @@ private class DatasetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
     override fun set(key: Any, value: Any?, receiver: Any?): Boolean { if (key is String) { el.setAttribute(attr(key), JS.toStringSafe(value)); return true }; return super.set(key, value, receiver) }
     override fun delete(key: Any): Boolean { if (key is String) { el.removeAttribute(attr(key)); return true }; return super.delete(key) }
     override fun hasProperty(key: Any): Boolean = (key is String && el.hasAttribute(attr(key))) || super.hasProperty(key)
-    override fun ownKeys(): List<Any> = el.attrs.keys.filter { it.startsWith("data-") }.map { k -> k.substring(5).replace(Regex("-([a-z])")) { it.groupValues[1].uppercase() } }
+    override fun ownKeys(): List<Any> = el.attrs.keys.filter { it.startsWith("data-") }.map { k -> k.substring(5).replace(DATA_DASH) { it.groupValues[1].uppercase() } }
 }
 
 /** A `<style>`/`<link>` element's CSSStyleSheet, minimally: rules are kept as text in the `<style>` element itself, which layout reads. */
@@ -167,3 +167,5 @@ object ElementApis {
         }
     }
 }
+
+private val DATA_DASH = Regex("-([a-z])")

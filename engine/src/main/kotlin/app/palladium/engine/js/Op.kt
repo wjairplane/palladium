@@ -62,7 +62,7 @@ class FunctionCode(
             if (callSites[i] == pcAfter) {
                 val a = callSites[i + 1]; val b = callSites[i + 2]
                 if (a < 0 || b > src.length || a >= b) return null
-                val t = src.substring(a, b).replace(Regex("\\s+"), " ")
+                val t = app.palladium.engine.css.Scan.collapseWs(src.substring(a, b))
                 return if (t.length > 60) t.take(57) + "..." else t
             }
             i += 3

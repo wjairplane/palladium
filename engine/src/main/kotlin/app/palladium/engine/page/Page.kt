@@ -185,7 +185,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** [onBeforeScripts] was called for this load (from the loading thread, the script thread or the render-blocking timer). */
     private val shown = java.util.concurrent.atomic.AtomicBoolean()
     private fun showNow() { if (shown.compareAndSet(false, true)) { title = titleText(); onBeforeScripts?.invoke() } }
-    private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+    private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.let { Scan.collapseWs(it) } ?: ""
 
     private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
 
@@ -204,7 +204,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             if (e.isHtml("style")) {
                 entries.add(CompletableFuture.completedFuture(parsedStyle(e.textContent)) to (e.getAttribute("media") ?: ""))
             } else if (e.isHtml("link")) {
-                val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
+                val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
                 if ("stylesheet" !in rel || "alternate" in rel) continue
                 if (e.hasAttribute("disabled")) continue
                 val href = e.getAttribute("href") ?: continue
@@ -252,11 +252,11 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      */
     private fun preloadStylesheets(html: String, baseUrl: String) {
         val head = html.substring(0, minOf(html.length, 300_000))
-        if (Regex("<base\\s", RegexOption.IGNORE_CASE).containsMatchIn(head)) return
+        if (BASE_TAG.containsMatchIn(head)) return
         for (m in LINK_TAG.findAll(head)) {
             val tag = m.value
-            val rel = ATTR_REL.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.lowercase()?.split(Regex("\\s+")) ?: continue
-            if ("stylesheet" !in rel || "alternate" in rel || Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE).containsMatchIn(tag)) continue
+            val rel = ATTR_REL.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.lowercase()?.let { Scan.splitWs(it) } ?: continue
+            if ("stylesheet" !in rel || "alternate" in rel || DISABLED_ATTR.containsMatchIn(tag)) continue
             val href = ATTR_HREF.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.replace("&amp;", "&")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             val abs = UrlUtil.resolve(baseUrl, href)
             try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } } catch (e: RejectedExecutionException) { return }
@@ -272,7 +272,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         is FontFaceRule -> FontFaceRule(r.decls.map { d -> Declaration(d.prop, absolutizeUrls(d.value, base), d.important) })
         else -> r
     }
-    private fun absolutizeUrls(v: String, base: String): String = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)").replace(v) { m ->
+    private fun absolutizeUrls(v: String, base: String): String = CSS_URL.replace(v) { m ->
         val u = m.groupValues[2]
         if (u.startsWith("data:") || u.startsWith("#")) m.value else "url(\"" + UrlUtil.resolve(base, u) + "\")"
     }
@@ -317,7 +317,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         var src = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("data:image/gif;base64,R0lGOD") && !it.startsWith("data:image/svg+xml;base64,PHN2Zy") && it != "#" }
         if (src == null) src = e.getAttribute("data-src") ?: e.getAttribute("data-lazy-src") ?: e.getAttribute("data-original")
         if (srcset != null) {
-            val cands = srcset.split(Regex(",\\s+")).mapNotNull { c -> val p = c.trim().split(Regex("\\s+")); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
+            val cands = srcset.split(SRCSET_SEP).mapNotNull { c -> val p = Scan.words(c); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
             val dpr = 2.0
             val target = deviceWidth * dpr
             val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleOrNull() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleOrNull() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
@@ -340,9 +340,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val svg = svgDoc.documentElement?.descendants()?.firstOrNull { it.localName == "svg" }
                 if (svg != null) {
                     svgDocs[u] = svg
-                    val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-                    val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 300.0
-                    val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 150.0
+                    val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleOrNull() }
+                    val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 300.0
+                    val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 150.0
                     val info = ImageInfo(w, h, svg); images[u] = info; return info
                 }
             }
@@ -497,6 +497,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
 
     companion object {
+        private val SRCSET_SEP = Regex(",\\s+")
+        private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
+        private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)
+        private val CSS_URL = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)")
         private val LINK_TAG = Regex("<link\\s[^>]*>", RegexOption.IGNORE_CASE)
         private val ATTR_REL = Regex("\\srel\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", RegexOption.IGNORE_CASE)
         private val ATTR_HREF = Regex("\\shref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", RegexOption.IGNORE_CASE)

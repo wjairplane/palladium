@@ -112,7 +112,7 @@ object GridParser {
         val tracks = ArrayList<Track>(); val names = ArrayList<List<String>>()
         var pending = ArrayList<String>()
         for (t in toks) {
-            if (t.startsWith("[") && t.endsWith("]")) { pending.addAll(t.substring(1, t.length - 1).trim().split(Regex("\\s+"))); continue }
+            if (t.startsWith("[") && t.endsWith("]")) { pending.addAll(Scan.splitWs(t.substring(1, t.length - 1).trim())); continue }
             names.add(pending); pending = ArrayList()
             tracks.add(track(t, u) ?: return null)
         }

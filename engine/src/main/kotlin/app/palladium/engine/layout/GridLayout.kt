@@ -148,7 +148,7 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
 
     // ---- resolve line positions
     fun lineIndex(names: List<List<String>>, tok: String, ordinalIn: Int, from: Int, backward: Boolean = false): Int? {
-        val (nm, k) = tok.trim().split(Regex("\\s+")).let { p -> if (p.size == 2 && p[0].toIntOrNull() != null) p[1] to p[0].toInt() else if (p.size == 2 && p[1].toIntOrNull() != null) p[0] to p[1].toInt() else p[0] to 1 }
+        val (nm, k) = Scan.splitWs(tok.trim()).let { p -> if (p.size == 2 && p[0].toIntOrNull() != null) p[1] to p[0].toInt() else if (p.size == 2 && p[1].toIntOrNull() != null) p[0] to p[1].toInt() else p[0] to 1 }
         var count = 0
         val range = if (backward) (from downTo 0) else (from until names.size)
         for (i in range) if (nm in names[i]) { count++; if (count == k) return i }

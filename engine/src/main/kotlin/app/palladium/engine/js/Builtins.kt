@@ -331,10 +331,15 @@ object Builtins {
     }
     fun parseFloat(s0: String): Double {
         val s = s0.trimStart { it.isWhitespace() || it == ' ' || it == '﻿' || Character.isSpaceChar(it) }
-        val m = Regex("^[+-]?(Infinity|(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?)").find(s) ?: return Double.NaN
-        val t = m.value
-        if (t.endsWith("Infinity")) return if (t.startsWith("-")) Double.NEGATIVE_INFINITY else Double.POSITIVE_INFINITY
-        return t.toDouble()
+        val n = s.length; var i = 0
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++
+        if (s.startsWith("Infinity", i)) return if (s[0] == '-') Double.NEGATIVE_INFINITY else Double.POSITIVE_INFINITY
+        val d0 = i; while (i < n && s[i] in '0'..'9') i++
+        if (i > d0) { if (i < n && s[i] == '.') { i++; while (i < n && s[i] in '0'..'9') i++ } }
+        else if (i + 1 < n && s[i] == '.' && s[i + 1] in '0'..'9') { i++; while (i < n && s[i] in '0'..'9') i++ }
+        else return Double.NaN
+        if (i < n && (s[i] == 'e' || s[i] == 'E')) { var j = i + 1; if (j < n && (s[j] == '+' || s[j] == '-')) j++; val e0 = j; while (j < n && s[j] in '0'..'9') j++; if (j > e0) i = j }
+        return s.substring(0, i).toDouble()
     }
 
     private fun installBoolean(r: Realm) = with(r) {

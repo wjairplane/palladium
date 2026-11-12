@@ -84,7 +84,7 @@ object Color {
 
     private fun comps(args: String): List<String> {
         val a = args.replace("/", " / ").replace(",", " ")
-        return a.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return Scan.words(a)
     }
     private fun num(t: String, pctScale: Double): Double? {
         val x = t.lowercase()
