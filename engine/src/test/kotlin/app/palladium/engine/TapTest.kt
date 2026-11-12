@@ -90,6 +90,15 @@ class TapTest {
         assertTrue(logs.any { it.startsWith("tap:") && it.contains("handlers: skipped (script thread busy 300 ms)") && it.contains("default: navigate $base/next.html") }, logs.toString())
     }
 
+    @Test fun theTapLineShowsAFragmentOnlyHref() {
+        val t = open("")
+        t.page.doc.getElementById("link")!!.setAttribute("href", "#cite_note-1")
+        logs.clear()
+        t.click(link(t).firstChild, "(1,2)")
+        waitFor(what = "tap line") { logs.any { it.startsWith("tap:") } }
+        assertTrue(logs.first { it.startsWith("tap:") }.contains("<a id=link href=#cite_note-1>"), logs.toString())
+    }
+
     /** The log says what each tap hit, what the handlers did and what the default action was. */
     @Test fun everyTapWritesOneLineSayingWhatHappened() {
         val t = open("document.getElementById('link').addEventListener('click', function () { window.handled = true })")

@@ -408,8 +408,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private fun breakContinue(label: String?, isBreak: Boolean) {
-        val target = c.loops.lastOrNull { l -> if (label != null) label in l.labels else (if (isBreak) l.isLoop || l.labels.isEmpty() && false || l.isLoop else l.isLoop) }
-            ?: c.loops.lastOrNull { label == null && isBreak && it.labels.isEmpty() && !it.isLoop }
+        // an unlabeled break leaves the innermost loop or switch (a switch has no labels; a labeled block is not a target); continue the innermost loop
+        val target = (if (label != null) c.loops.lastOrNull { label in it.labels } else if (isBreak) c.loops.lastOrNull { it.isLoop || it.labels.isEmpty() } else c.loops.lastOrNull { it.isLoop })
             ?: throw IllegalStateException("Illegal ${if (isBreak) "break" else "continue"}")
         val wantHd = if (isBreak) target.breakHandlerDepth else target.handlerDepth
         val wantSt = if (isBreak) target.breakStackDepth else target.stackDepth

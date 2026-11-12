@@ -118,4 +118,15 @@ class DomJsTest {
         """, "https://ex.test/a/b")
         assertEquals(listOf("true true null true", "https://ex.test/x?y=1#z ../x?y=1#z https://ex.test/i.png undefined", "https://other.test/ true"), o)
     }
+
+    @Test fun namespacedElementsFormControlsAndObjectToString() {
+        val o = run("<input id=i type=checkbox><input id=t value=a><div id=d></div>", """
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), h = document.createElementNS('http://www.w3.org/1999/xhtml', 'DIV');
+            console.log(svg.namespaceURI, svg.tagName, h.tagName, Object.prototype.toString.call(document.getElementById('d')), Object.prototype.toString.call(svg));
+            var c = document.getElementById('i'), t = document.getElementById('t');
+            console.log(c.checked); c.checked = true; console.log(c.checked, c.matches(':checked'));
+            console.log(t.value); t.value = 'b'; console.log(t.value, t.getAttribute('value'));
+        """)
+        assertEquals(listOf("http://www.w3.org/2000/svg svg DIV [object HTMLElement] [object SVGElement]", "false", "true true", "a", "b a"), o)
+    }
 }

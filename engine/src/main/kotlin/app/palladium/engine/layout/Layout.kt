@@ -442,9 +442,11 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     }
 
     private fun layoutAbsolute(cb: BlockBox) {
-        if (cb.abspos.isEmpty()) return
-        val list = cb.abspos.toList(); cb.abspos.clear()
-        for (a in list) layoutAbsBox(cb, a)
+        // laying one out can add more to this list (a fixed box inside an absolute one has the root as its containing block): go on until none is left
+        while (cb.abspos.isNotEmpty()) {
+            val list = cb.abspos.toList(); cb.abspos.clear()
+            for (a in list) layoutAbsBox(cb, a)
+        }
     }
 
     fun layoutAbsBox(cb: BlockBox, a: Box) {

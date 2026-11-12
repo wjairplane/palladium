@@ -40,4 +40,17 @@ class JsTest {
         val r = Realm()
         assertTrue(r.evalScript("1 + 2") == 3.0)
     }
+
+    /** `break` in a switch leaves the switch, also inside a loop (it used to leave the loop: Mustache's nestTokens stopped after its first section). */
+    @Test fun breakInSwitchInsideLoopLeavesOnlyTheSwitch() {
+        val out = runScript("""
+            var o = []; for (var i = 0; i < 4; i++) { switch (i) { case 0: case 1: o.push('a'); break; case 2: o.push('b'); break; default: o.push('d'); } o.push(i); }
+            var w = []; var n = 0; while (n < 3) { n++; switch (n) { case 1: w.push('one'); break; default: w.push('x'); } }
+            var l = []; outer: for (var j = 0; j < 3; j++) { for (var k = 0; k < 3; k++) { switch (k) { case 1: continue outer; case 0: l.push(j + ':' + k); break; } } }
+            var b = []; for (var m = 0; m < 3; m++) { blk: { if (m == 1) break blk; b.push(m); } b.push('e'); }
+            var u = []; for (var q = 0; q < 5; q++) { switch (q) { case 3: break; default: u.push(q); } if (q == 3) break; }
+            console.log(o.join() + '|' + w.join() + '|' + l.join() + '|' + b.join() + '|' + u.join());
+        """.trimIndent())
+        assertTrue(out.contains("a,0,a,1,b,2,d,3|one,x,x|0:0,1:0,2:0|0,e,e,2,e|0,1,2"), out.toString())
+    }
 }
