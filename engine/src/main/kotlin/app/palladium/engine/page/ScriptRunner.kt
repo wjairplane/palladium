@@ -47,6 +47,8 @@ class ScriptRunner(private val page: Page) {
     /** A script-inserted external script: fetched on the page's pool, run on the script thread. */
     private class Dyn(val el: Element, val url: String, val inOrder: Boolean) { @Volatile var result: Fetched? = null; var future: Future<Fetched>? = null }
     private class Fetched(val code: String?, val error: String?)
+    /** [Fetched.error] of a download cut short by closing the page: not a failure to report. */
+    private val CANCELLED = "cancelled"
 
     private val SCRIPT_BUDGET_MS get() = page.scriptBudgetMs
     private val CALLBACK_BUDGET_MS get() = maxOf(page.scriptBudgetMs / 2, 1L)
@@ -348,7 +350,8 @@ class ScriptRunner(private val page: Page) {
     }
 
     /** Error lines are capped per page so a failing loop cannot flood the log; the rest are counted (summary and stop lines). */
-    private fun logError(line: String) { nErrors++; if (nErrors <= MAX_ERROR_LINES) page.platform.log(line) else nNotShown++ }
+    private fun logError(line: String) { if (stopped) return; nErrors++;   // a page that was closed or stopped reports no more (its cancelled fetch() and XHR reject with an interruption)
+         if (nErrors <= MAX_ERROR_LINES) page.platform.log(line) else nNotShown++ }
 
     /** Out of memory: the page's scripts are dropped from the app's heap rather than risking the whole app. */
     private fun outOfMemory(what: String) {
@@ -426,7 +429,7 @@ class ScriptRunner(private val page: Page) {
                 val res = awaitFetch(fetches[s] ?: startFetch(url), url, if (page.liveScripts) 0L else loadDeadline)
                 if (res?.code != null) { runClassic(s, res.code, url); guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(s, "load") } }
                 else {
-                    if (res != null) { nFetchFailed++; page.platform.log("js: fetch failed $url: ${res.error}") }
+                    if (res != null && res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed $url: ${res.error}") }
                     guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(s, "error") }
                 }
             } else runClassic(s, s.textContent, "inline#${++inline}")
@@ -481,10 +484,11 @@ class ScriptRunner(private val page: Page) {
     }
 
     // ------------------------------------------------------------------ fetching scripts
-    private fun fetchScript(abs: String): Fetched = try {
+    private fun fetchScript(abs: String): Fetched = page.fetchingNow { fetchScriptNow(abs) }
+    private fun fetchScriptNow(abs: String): Fetched = try {
         val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url))
         if (resp.ok) Fetched(Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" }), null) else Fetched(null, "HTTP ${resp.status}")
-    } catch (e: Exception) { Fetched(null, e.toString()) }
+    } catch (e: Exception) { if (page.isCancel(e)) { page.noteCancelled("scripts"); Fetched(null, CANCELLED) } else Fetched(null, e.toString()) }
 
     /** Fetch [abs] on the page's pool; [then] runs on the pool thread when it is done (not after [shutdown]). Null if the page is shutting down. */
     private fun startFetch(abs: String, then: (Fetched) -> Unit = {}): Future<Fetched>? {
@@ -597,7 +601,7 @@ class ScriptRunner(private val page: Page) {
 
     private fun runDynamic(d: Dyn, res: Fetched) {
         val code = res.code
-        if (code == null) { nFetchFailed++; page.platform.log("js: fetch failed ${d.url}: ${res.error}") }
+        if (code == null) { if (res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed ${d.url}: ${res.error}") } }
         else if (dynBytes + code.length > page.maxInsertedScriptBytes) capReached()
         else {
             dynBytes += code.length
