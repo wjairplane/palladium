@@ -20,8 +20,9 @@ object Pipeline {
 
     fun layout(doc: Document, vw: Double, vh: Double, measurer: TextMeasurer, res: Resources = NoResources, env: Env = Env(vw, vh), extraSheets: List<Pair<Stylesheet, String>> = emptyList(), useEmbedded: Boolean = true,
                styleCache: StyleCache? = null, stats: LayoutStats? = null): RenderTree {
-        val t0 = System.nanoTime()
+        val t0 = System.nanoTime(); val a0 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
         var styledElements = -1   // -1: styles kept whole
+        var why = "kept"
         val cache = if (useEmbedded) null else styleCache
         // only a cache's owner takes the document's changes (another layout of it would leave the cache without them)
         val (v, changes) = if (cache != null) doc.takeStyleChanges(cache) else doc.styleVersion to Document.StyleChanges().also { it.all = true }
@@ -29,14 +30,16 @@ object Pipeline {
         var se: StyleEngine? = null; var styles: MutableMap<Element, ComputedStyle>? = null
         try {
             if (cached != null && cached.version == v) { se = cached.engine; styles = cached.styles }
-            else if (cached != null && !changes.all) cached.engine.restyle(doc, cached.styles, changes)?.let { se = cached.engine; styles = it; styledElements = cached.engine.restyled }
+            else if (cached != null && !changes.all) { why = "restyle ${changes.size} changes"; cached.engine.restyle(doc, cached.styles, changes)?.let { se = cached.engine; styles = it; styledElements = cached.engine.restyled } }
             else if (cached == null && !changes.all) cache?.earlier(doc, env, extraSheets)?.let { (prev, added) ->
+                why = "sheets added (${added.size}), ${changes.size} changes"
                 // sheets were added to the ones the last pass used (a script's <style> or <link>): restyle what their rules can reach
                 val e = newEngine(doc, env, extraSheets)
                 val keys = e.adopting(prev.engine, added)
                 e.restyle(doc, prev.styles, changes, keys)?.let { se = e; styles = it; styledElements = e.restyled }
             }
             if (styles == null) {
+                why = "full: " + (if (cache == null) "no cache" else if (cached == null && changes.all) "first pass or sheets/env changed (${changes.why.ifEmpty { "taker's first" }})" else if (cached == null) "sheets or environment changed" else if (changes.all) "too many or unknown changes (${changes.why})" else "restyle gave up (:has walk)") + (if (why != "kept") "; was $why" else "")
                 val e = newEngine(doc, env, extraSheets, useEmbedded); se = e
                 styles = e.computeTree(doc)
                 styledElements = styles.size
@@ -44,13 +47,13 @@ object Pipeline {
             if (styledElements >= 0) { propagateOverflow(doc, styles!!); cache?.put(doc, v, env, extraSheets, se!!, styles) }
         } catch (e: Throwable) { cache?.clear(); throw e }
         se!!; styles!!
-        val t1 = System.nanoTime()
+        val t1 = System.nanoTime(); val a1 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
         val builder = BoxBuilder(doc, styles, se, res)
         val root = builder.build()
-        val t2 = System.nanoTime()
+        val t2 = System.nanoTime(); val a2 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
         val le = LayoutEngine(measurer, res, vw, vh)
         if (root != null) le.layout(root)
-        stats?.add(styledElements, t1 - t0, t2 - t1, System.nanoTime() - t2, le)
+        stats?.add(styledElements, t1 - t0, t2 - t1, System.nanoTime() - t2, le, why, if (a0 < 0) null else longArrayOf(a1 - a0, a2 - a1, app.palladium.engine.page.Profiler.threadAllocatedBytes() - a2), styles.size)
         return RenderTree(doc, styles, root, se, le, builder.boxOf)
     }
 
@@ -126,12 +129,20 @@ class LayoutStats {
     @JvmField var layouts = 0; @JvmField var styled = 0; @JvmField var elementsStyled = 0L
     @JvmField var styleNanos = 0L; @JvmField var boxNanos = 0L; @JvmField var layoutNanos = 0L; @JvmField var maxNanos = 0L
     @JvmField var blocks = 0L; @JvmField var lines = 0L
+    /** Bytes the layouts' threads allocated in style, box building and layout (0 where the runtime can't say). */
+    @JvmField var styleBytes = 0L; @JvmField var boxBytes = 0L; @JvmField var layoutBytes = 0L
+    /** One line per pass for the first [MAX_PASSES] ones, if [trace] (the desktop harness): why the pass was as wide as it was. */
+    @JvmField var trace = traceAll
+    val passes = ArrayList<String>()
     /** [elements]: how many were matched against selectors, -1 when the styles were kept whole. */
-    fun add(elements: Int, style: Long, box: Long, layout: Long, le: LayoutEngine) {
+    fun add(elements: Int, style: Long, box: Long, layout: Long, le: LayoutEngine?, why: String = "", bytes: LongArray? = null, total: Int = 0) {
+        if (bytes != null) { styleBytes += bytes[0]; boxBytes += bytes[1]; layoutBytes += bytes[2] }
+        if (trace && passes.size < MAX_PASSES) passes.add("pass ${layouts + 1}: $why; styled $elements of $total elements ${style / 1_000_000} ms${bytes?.let { " ${it[0] shr 10} KB" } ?: ""}, boxes ${box / 1_000_000} ms${bytes?.let { " ${it[1] shr 10} KB" } ?: ""}, layout ${layout / 1_000_000} ms${bytes?.let { " ${it[2] shr 10} KB" } ?: ""} (${le?.nBlocks ?: 0} block layouts)")
         layouts++; if (elements >= 0) { styled++; elementsStyled += elements }
         styleNanos += style; boxNanos += box; layoutNanos += layout; maxNanos = maxOf(maxNanos, style + box + layout)
-        blocks += le.nBlocks; lines += le.nLines
+        if (le != null) { blocks += le.nBlocks; lines += le.nLines }
     }
+    companion object { private const val MAX_PASSES = 60; /** Set by the desktop harness before a page is made. */ @JvmField @Volatile var traceAll = false }
     fun summary() = "$layouts layouts (${(styleNanos + boxNanos + layoutNanos) / 1_000_000} ms, longest ${maxNanos / 1_000_000} ms): " +
         "$styled style passes over $elementsStyled elements ${styleNanos / 1_000_000} ms, boxes ${boxNanos / 1_000_000} ms, layout ${layoutNanos / 1_000_000} ms ($blocks block layouts, $lines lines)"
 }
