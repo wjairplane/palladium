@@ -33,6 +33,14 @@ class DomJsTest {
         assertEquals(listOf("DIV x y 2 2", "hi hithere x y null", "true true null"), o)
     }
 
+    @Test fun langDirAndTitleReflect() {
+        val o = run("<html lang=en-x-mtfrom-de dir=RTL><body><p id=p title=tip>x</p></body></html>", """
+            var h = document.documentElement, p = document.getElementById('p');
+            console.log(h.lang.indexOf('-x-mtfrom-') > 0, h.dir, p.lang === '', p.title, p.dir === '');
+            p.lang = 'fr'; console.log(p.getAttribute('lang'), document.body.title === '');
+        """)
+        assertEquals(listOf("true rtl true tip true", "fr true"), o)
+    }
     @Test fun mutateTree() {
         val doc = Html.parse("<body><ul id=l><li>1</li></ul></body>")
         val out = ArrayList<String>()

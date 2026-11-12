@@ -76,6 +76,8 @@ class ScriptRunner(private val page: Page) {
     private var scriptThread: Thread? = null
     private var lastInvalidate = Long.MIN_VALUE / 2
     private var pump: ScheduledFuture<*>? = null
+    /** How long creating the page's realm took: a measure of the device's speed (see [speed]). */
+    @Volatile private var setupMs = 0L
     private var loadDeadline = 0L  // nanoTime by which the page's initial scripts must all be done; 0 = none
 
     // Script-inserted scripts (script thread only, except [inflight]).
@@ -94,6 +96,8 @@ class ScriptRunner(private val page: Page) {
     private var nFound = 0; private var nRun = 0; private var nFetchFailed = 0; private var nSkippedType = 0
     private var nDynamic = 0; private var nDynamicRun = 0; private var nErrors = 0; private var nNotShown = 0; private var nBudget = 0
     private var deadlineHit = false
+    /** A live page's load stopped waiting for its scripts, which went on. */
+    @Volatile private var loadOutlasted = false
 
     @Volatile private var live = false
     @Volatile private var visible = true
@@ -158,9 +162,12 @@ class ScriptRunner(private val page: Page) {
         val (deferred, normal) = scripts.partition { it.hasAttribute("defer") && !it.hasAttribute("async") && !it.getAttribute("src").isNullOrBlank() }
         val end = t0 + timeoutMs * 1_000_000
         loadDeadline = end
-        submit(timeoutMs + 1000) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
+        // a live page is already on screen: past the deadline its scripts go on as the page's own work (each task still under its
+        // budget), only the load stops waiting for them; a bare page (tests, the desktop tool) stops them, deterministically
+        val live = page.liveScripts
+        submit(timeoutMs + 1000, stopOnTimeout = !live) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
         // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
-        if (!stopped) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000) {}
+        if (!stopped && !loadOutlasted) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000, stopOnTimeout = !live) {}
         val tm = page.timing
         tm.scriptsMs = (System.nanoTime() - t0) / 1_000_000; tm.forcedLayouts = layoutBridge.layouts; tm.forcedLayoutMs = layoutBridge.layoutNanos / 1_000_000
         tm.scriptFetchWaitMs = fetchWaitNanos / 1_000_000
@@ -176,19 +183,27 @@ class ScriptRunner(private val page: Page) {
         if (nSkippedType > 0) parts.add("$nSkippedType skipped (type)")
         parts.add("$nErrors error${if (nErrors == 1) "" else "s"}" + if (nNotShown > 0) " ($nNotShown not shown)" else "")
         if (nBudget > 0) parts.add("$nBudget stopped by the time budget")
-        if (deadlineHit) parts.add("load deadline hit")
+        if (deadlineHit) parts.add(if (loadOutlasted) "load deadline passed, scripts go on" else "load deadline hit")
         if (realm != null && !stopped) { parts.add("${pending.size} timers pending"); parts.add(if (page.liveScripts) "live" else "deterministic") }
         else if (stopped && realm != null) parts.add("stopped")
-        parts.add("${(System.nanoTime() - t0) / 1_000_000} ms")
+        parts.add("${(System.nanoTime() - t0) / 1_000_000} ms" + if (setupMs > 0) " (realm setup $setupMs ms)" else "")
         return parts.joinToString(", ")
     }
 
-    /** Run [task] on the script thread and wait; a script still running after [timeoutMs], or a cancelled load, stops the page's scripts. */
-    private fun <T> submit(timeoutMs: Long, task: () -> T): T? {
+    /**
+     * Run [task] on the script thread and wait; a cancelled load stops the page's scripts, and so does a script still running after
+     * [timeoutMs] if [stopOnTimeout] (else the wait ends and the task goes on: [loadOutlasted]).
+     */
+    private fun <T> submit(timeoutMs: Long, stopOnTimeout: Boolean = true, task: () -> T): T? {
         val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (!stopped) page.platform.log("js: $e"); throw e } } }
             catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
-        catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); deadlineHit = true; abort("the load took too long"); null }
+        catch (e: TimeoutException) {
+            deadlineHit = true
+            if (stopOnTimeout) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); abort("the load took too long") }
+            else { loadOutlasted = true; page.platform.log("js: still running after ${timeoutMs}ms: the load ends, the page's scripts go on") }
+            null
+        }
         catch (e: InterruptedException) { abort("load cancelled"); Thread.currentThread().interrupt(); null }   // navigation
         catch (e: Exception) { null }
     }
@@ -294,8 +309,10 @@ class ScriptRunner(private val page: Page) {
             scriptThread = Thread.currentThread(); inGuarded++
             val prev = Realm.enter(r)
             val prevTask = task; task = what
-            val remaining = if (loadDeadline != 0L) maxOf((loadDeadline - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
-            r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = loadDeadline
+            // a bare page's scripts all end by the load deadline; a live page's tasks only by their own budgets
+            val clip = if (page.liveScripts) 0L else loadDeadline
+            val remaining = if (clip != 0L) maxOf((clip - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
+            r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = clip
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
             catch (e: ScriptTerminated) { if (!stopped) { nBudget++; page.platform.log("js: $what: ${e.message}") } }
@@ -361,6 +378,7 @@ class ScriptRunner(private val page: Page) {
     private fun runAll(scripts: List<Element>) {
         // external parser scripts are fetched in parallel on the page's pool, then run in order
         prefetch()
+        val setup0 = System.nanoTime()
         val r = Realm()
         r.errorReporter = { reportUncaught(it) }
         r.internalErrorReporter = { engineFault(it) }
@@ -375,6 +393,7 @@ class ScriptRunner(private val page: Page) {
         if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
         else NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
+        setupMs = (System.nanoTime() - setup0) / 1_000_000
         page.onRealmCreated?.invoke(r)
         page.doc.insertionHook = hook
         val queue = ArrayList(scripts); parserQueue = queue
@@ -385,11 +404,11 @@ class ScriptRunner(private val page: Page) {
             val s = queue[parserIndex]
             if (stopped) return
             if (!renderBlockingDone && !renderBlocking(s)) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
-            if (loadDeadline != 0L && System.nanoTime() > loadDeadline) { deadlineHit = true; page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
+            if (!page.liveScripts && loadDeadline != 0L && System.nanoTime() > loadDeadline) { deadlineHit = true; page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
             val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
             if (src != null) {
                 val url = UrlUtil.resolve(page.doc.url, src.trim())
-                val res = awaitFetch(fetches[s] ?: startFetch(url), url, loadDeadline)
+                val res = awaitFetch(fetches[s] ?: startFetch(url), url, if (page.liveScripts) 0L else loadDeadline)
                 if (res?.code != null) { runClassic(s, res.code, url); guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(s, "load") } }
                 else {
                     if (res != null) { nFetchFailed++; page.platform.log("js: fetch failed $url: ${res.error}") }
