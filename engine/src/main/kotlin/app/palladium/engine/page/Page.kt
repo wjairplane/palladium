@@ -46,9 +46,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var layoutWidth = 980.0; var layoutHeight = 1600.0
     /** The screen in CSS px; a change (rotation, desktop mode) reaches scripts as `resize` and media query `change` events. */
     var deviceWidth = 400.0
-        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
     var deviceHeight = 800.0
-        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
     var initialScale = 1.0
     var darkMode = false
         set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
@@ -87,7 +87,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
     /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
-    var scriptBudgetMs = 5000L
+    var scriptBudgetMs = defaultScriptBudgetMs
     /** Longest the page's initial scripts may take all together; whatever still runs then is stopped. */
     var scriptTimeoutMs = 15000L
     /** Real-time timers: set by a browser tab, which calls [startTimers] once the page is on screen. A bare Page keeps the deterministic virtual clock. */
@@ -416,7 +416,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     @Volatile var loadProfile: Profiler.Session? = null
     /** A layout outside a load (forced by a script, or the host's) profiled on its own: reported when slower than [PROFILE_LAYOUT_MS]. */
     internal fun <T> profiledLayout(what: String, f: () -> T): T {
-        val s = if (profiling && loadProfile == null && layoutReports < 3) Profiler.begin(what) else null
+        val s = if (profiling && loadProfile == null && layoutReports < 1) Profiler.begin(what) else null
         try { return f() } finally {
             if (s != null) Profiler.end(s, PROFILE_LAYOUT_MS, listOf("style and layout so far: " + layoutStats.summary())).let { if (it.isNotEmpty()) { layoutReports++; it.forEach(platform::log) } }
         }
@@ -449,7 +449,14 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
     }
 
-    fun ensureLayout(): RenderTree = if (dirty || tree == null) layout() else tree!!
+    /**
+     * The tree, laid out again if something may have changed it. A page marked dirty by its host (a viewport callback after the app came
+     * back to the screen, with the same size) whose last tree is still what a layout would give keeps it: no second full layout.
+     */
+    fun ensureLayout(): RenderTree {
+        if (tree != null && dirty && treeStillCurrent()) dirty = false
+        return if (dirty || tree == null) layout() else tree!!
+    }
 
     /** Images the last [layout] asked for that weren't loaded, with the size it gave them (empty: none, such as a list marker's). */
     private val layoutMisses = ConcurrentHashMap<String, DoubleArray>()
@@ -497,6 +504,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
 
     companion object {
+        /** A size that differs by float noise (a view measured twice) is not a change: scripts would get a `resize` and the page a second layout. */
+        private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
+        /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */
+        @JvmField @Volatile var defaultScriptBudgetMs = 5000L
         private val SRCSET_SEP = Regex(",\\s+")
         private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
         private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)

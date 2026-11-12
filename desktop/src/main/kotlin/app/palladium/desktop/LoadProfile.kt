@@ -73,9 +73,11 @@ object LoadProfile {
             app.palladium.engine.page.Profiler.describeRuntime = { "desktop JVM ${System.getProperty("java.version")}" }
             val gcs = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()
             app.palladium.engine.page.Profiler.gcStats = { longArrayOf(gcs.sumOf { it.collectionCount }, gcs.sumOf { it.collectionTime }) }
+            app.palladium.engine.page.Profiler.allocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).totalThreadAllocatedBytes }
         }
         app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
         app.palladium.engine.layout.LayoutStats.traceAll = true
+        System.getenv("PROFILE_BUDGET_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.defaultScriptBudgetMs = it }   // a long budget: does a script the time budget stops finish?
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
@@ -98,6 +100,18 @@ object LoadProfile {
                 Thread.sleep(5)
             }
         }.also { it.isDaemon = true; it.start() }
+        // PROFILE_JSSTACK=1: where the page's own script is, sampled every 40 ms from outside (racy but good enough): the innermost 4 JS frames
+        val jsHist = ConcurrentHashMap<String, Int>()
+        if (System.getenv("PROFILE_JSSTACK") == "1") Thread {
+            fun field(o: Any?, n: String): Any? { if (o == null) return null; var c: Class<*>? = o.javaClass; while (c != null) { try { return c.getDeclaredField(n).also { it.isAccessible = true }.get(o) } catch (e: NoSuchFieldException) { c = c.superclass } }; return null }
+            while (sampling.get()) {
+                try {
+                    val sr = field(tab.page, "scripts"); val realm = field(sr, "realm"); val vm = field(realm, "vm") as? app.palladium.engine.js.VM
+                    vm?.jsStack(4)?.let { l -> jsHist.merge(l.joinToString(" < ") { x -> (if (x.fn.isEmpty()) "?" else x.fn) + ":" + x.line + ":" + x.col }, 1, Int::plus) }
+                } catch (e: Throwable) {}
+                Thread.sleep(40)
+            }
+        }.also { it.isDaemon = true; it.start() }
         t0 = System.currentTimeMillis()
         tab.load(if (java.io.File(src).exists()) java.io.File(src).toURI().toString() else src)
         done.await(180, TimeUnit.SECONDS)
@@ -115,6 +129,7 @@ object LoadProfile {
         for ((t, _) in Thread.getAllStackTraces()) if (t.name.startsWith("palladium") || t.name == "ui") { val b = mx.getThreadAllocatedBytes(t.id); if (b > 10_000_000) System.err.println("allocated by ${t.name}: ${b shr 20} MB") }
         System.gc(); Thread.sleep(200); System.gc()
         val rt = Runtime.getRuntime(); System.err.println("heap in use after GC: ${(rt.totalMemory() - rt.freeMemory()) shr 20} MB")
+        if (jsHist.isNotEmpty()) { System.err.println("---- page script stacks (innermost first, function:line:col)"); jsHist.entries.sortedByDescending { it.value }.take(15).forEach { System.err.println("%6d %s".format(it.value, it.key)) } }
         System.err.println("---- samples per thread (5 ms each)")
         samples.entries.sortedByDescending { it.value }.forEach { System.err.println("%6d %s".format(it.value, it.key)) }
         System.err.println("---- self (top engine frame)")

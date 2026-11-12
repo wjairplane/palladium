@@ -124,12 +124,22 @@ class MainThreadWatchdog(private val log: (String) -> Unit) {
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     @Volatile private var lastPong = android.os.SystemClock.uptimeMillis()
     @Volatile private var pinged = false
+    @Volatile private var paused = false
     private var reports = 0
+    /** The activity left the screen: its time away is not a stall (the process may be frozen, the UI thread idle). */
+    fun pause() { paused = true }
+    /** Back on the screen: the clock starts again from now. */
+    fun resume() { lastPong = android.os.SystemClock.uptimeMillis(); pinged = false; paused = false }
     fun start() {
         Thread({
             var reportedAt = 0L
             while (reports < MAX_REPORTS) {
+                val slept0 = android.os.SystemClock.uptimeMillis()
                 try { Thread.sleep(500) } catch (e: InterruptedException) { return@Thread }
+                val now = android.os.SystemClock.uptimeMillis()
+                // this thread slept far past its 500 ms: the whole process was frozen or throttled, not just the UI thread
+                if (now - slept0 > STALL_MS / 2 * 3) { lastPong = now; pinged = false; reportedAt = 0; continue }
+                if (paused) { reportedAt = 0; continue }
                 if (!pinged) { pinged = true; main.post { pinged = false; lastPong = android.os.SystemClock.uptimeMillis() } }
                 val stalled = android.os.SystemClock.uptimeMillis() - lastPong
                 if (stalled < STALL_MS) { reportedAt = 0; continue }
