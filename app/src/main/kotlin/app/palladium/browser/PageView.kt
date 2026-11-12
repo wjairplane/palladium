@@ -83,7 +83,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         layoutPending = true
         layoutExec.submit {
             val start = SystemClock.uptimeMillis()
-            try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e) }
+            try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e); logFailure("layout failed", e) }
             val end = SystemClock.uptimeMillis()
             nextLayoutAt = end + minOf(end - start, 1000L)
             layoutPending = false
@@ -113,11 +113,21 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         onScrollChanged?.invoke(scrollYc); invalidate()
     }
 
+    /** A new document starts at its own scale: the zoom of the page before it does not carry over (it did, across link taps). */
+    private fun resetZoomForNewDoc() {
+        val d = tab?.page?.doc ?: return
+        if (zoomDoc === d) return
+        zoomDoc = d
+        if (userZoom != 1.0) { userZoom = 1.0; scrollXc = 0.0 }
+    }
+    private var zoomDoc: Any? = null
+
     private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false, hideFocusedControl)
 
     override fun onDraw(canvas: Canvas) {
         val t = tab ?: return
         val page = t.page
+        resetZoomForNewDoc()
         if (page.dirty || tree == null || tree?.doc !== page.doc) requestLayoutAsync()
         val tr = tree?.takeIf { it.doc === page.doc } ?: page.tree ?: return
         canvas.save()
@@ -125,7 +135,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         canvas.scale(s, s)
         val p0 = SystemClock.uptimeMillis()
         val g = ContentCountingGfx(AndroidGfx(canvas, measurer))
-        try { page.paintTree(tr, g, opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e) }
+        try { page.paintTree(tr, g, opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e); logFailure("paint failed", e) }
         val paintMs = SystemClock.uptimeMillis() - p0
         // first contentful paint: the first frame of this page that drew text or an image, timed from the start of its load
         if (g.content > 0 && contentDoc !== tr.doc && tr.doc === page.doc) {
@@ -155,7 +165,18 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private var lastPaintedDoc: Any? = null
     private var contentDoc: Any? = null
     private var slowFrames = 0
-    private companion object { const val SLOW_FRAME_MS = 100L }
+    private companion object {
+        const val SLOW_FRAME_MS = 100L
+        /** Stacks already logged this run: a failure that repeats on every frame or tap is logged once. */
+        val seenStacks: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
+    }
+
+    /** Log a caught exception with its top 6 frames, once per distinct stack per run (the log line otherwise has no stack). Any thread. */
+    private fun logFailure(what: String, ex: Throwable) {
+        val frames = ex.stackTrace.take(6).joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
+        if (!seenStacks.add(ex.javaClass.name + " " + frames)) return
+        log?.invoke("$what: $ex at $frames")
+    }
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
@@ -183,10 +204,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
             val t = tab ?: return false
             try {
-                val node = hit(e.x, e.y)
+                val node = hit(e.x, e.y, "single tap")
                 // page scripts first, then the default action: later, posted back to this thread (never waits here). The tab logs the `tap:` line.
                 t.click(node, tapAt(e) + (if (hitNote.isEmpty()) "" else " [$hitNote]"))
-            } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex); log?.invoke("tap: ${tapAt(e)} failed: $ex") }
+            } catch (ex: Throwable) { android.util.Log.e("Palladium", "tap", ex); logFailure("tap: ${tapAt(e)} failed", ex) }
             invalidate(); return true
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -194,11 +215,13 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
             val target = if (userZoom > 1.05) 1.0 else 2.0
             zoomAround(e.x, e.y, target / userZoom); return true
         }
-        override fun onLongPress(e: MotionEvent) { log?.invoke("tap: ${tapAt(e)} → long press"); onLongPressNode?.invoke(hit(e.x, e.y), e.x, e.y) }
+        override fun onLongPress(e: MotionEvent) { log?.invoke("tap: ${tapAt(e)} → long press"); onLongPressNode?.invoke(hit(e.x, e.y, "long press"), e.x, e.y) }
     })
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean { zoomAround(d.focusX, d.focusY, d.scaleFactor.toDouble()); return true }
+        /** A pinch that ends within 7% of the page's own size lands on it exactly (101% made the page a little wider than the screen and its text soft). */
+        override fun onScaleEnd(d: ScaleGestureDetector) { if (userZoom != 1.0 && userZoom in 0.93..1.07) zoomAround(d.focusX, d.focusY, 1.0 / userZoom) }
     })
 
     fun zoomAround(fx: Float, fy: Float, factor: Double) {
@@ -211,25 +234,31 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     }
 
     /** Where the finger is, for the `tap:` log lines: device px, scroll (CSS px) and the page's scale. */
-    private fun tapAt(e: MotionEvent) = "(${e.x.toInt()},${e.y.toInt()}) y=${scrollYc.toInt()} scale=${(scale * 100 / density).toInt()}%"
+    private fun tapAt(e: MotionEvent): String {
+        val pg = tab?.page
+        // the scale is the page's own (its viewport meta against the screen's width) times the user's zoom: both shown, so a 101% says which one it is
+        val parts = if (pg == null) "" else " (page ${"%.3f".format(pg.initialScale)}: layout ${pg.layoutWidth.toInt()} of ${pg.deviceWidth.toInt()} px, zoom ${"%.3f".format(userZoom)})"
+        return "(${e.x.toInt()},${e.y.toInt()}) y=${scrollYc.toInt()} scale=${(scale * 100 / density).toInt()}%$parts"
+    }
     private var downX = 0f; private var downY = 0f; private var downTime = 0L; private var scrolled = false
     /** Why the last [hit] found nothing, for the `tap:` line ("" if it found something or was never called). */
     private var hitNote = ""
 
     /** The node under a point, on the layout the user sees (the one onDraw paints). */
-    fun hit(x: Float, y: Float): Node? {
+    fun hit(x: Float, y: Float, by: String = "tap"): Node? {
         hitNote = ""
+        resetZoomForNewDoc()
         val t = tab
         if (t == null) { hitNote = "no tab"; return null }
         val tr = tree?.takeIf { it.doc === t.page.doc } ?: t.page.tree
         if (tr == null) { hitNote = "no layout yet"; return null }
-        return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { hitNote = "hit test failed: $e"; log?.invoke("tap: hit test failed: $e"); null }
+        return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { hitNote = "hit test failed: $e"; logFailure("tap: hit test failed ($by)", e); null }
     }
 
     /** Scroll an overflow:auto/scroll element under the finger first; returns true if it consumed the delta. */
     private fun scrollInnerContainer(x: Float, y: Float, dx: Double, dy: Double): Boolean {
         val tr = tree ?: return false
-        var n: Node? = hit(x, y)
+        var n: Node? = hit(x, y, "inner scroll")
         while (n != null) {
             if (n is Element) {
                 val box = tr.boxes[n] as? BlockBox
