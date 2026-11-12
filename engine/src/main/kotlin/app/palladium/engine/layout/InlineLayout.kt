@@ -587,7 +587,7 @@ internal fun bidiOrder(toks: List<Tok>): List<Tok> {
     for (t in toks) {
         if (t.kind == T_OPEN || t.kind == T_CLOSE) { runs.add(mutableListOf(t)); curLtr = null; continue }
         val ltr = if (t.kind == T_SPACE) (curLtr ?: false) else isLtr(t)
-        if (curLtr == ltr && runs.isNotEmpty() && runs.last().first().kind !in setOf(T_OPEN, T_CLOSE)) runs.last().add(t) else { runs.add(mutableListOf(t)); curLtr = ltr }
+        if (curLtr == ltr && runs.isNotEmpty() && runs.last().first().kind !in SET_INLINELAYOUT_1) runs.last().add(t) else { runs.add(mutableListOf(t)); curLtr = ltr }
     }
     val out = ArrayList<Tok>()
     // reverse runs; keep LTR runs internal order, reverse RTL runs' tokens
@@ -599,3 +599,6 @@ internal fun bidiOrder(toks: List<Tok>): List<Tok> {
     // swap open/close semantic for rtl: leave as-is
     return out
 }
+
+// sets the hot paths test against, built once
+private val SET_INLINELAYOUT_1 = setOf(T_OPEN, T_CLOSE)

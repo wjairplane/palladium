@@ -116,6 +116,18 @@ class Selector(val compounds: List<Compound>) {
             return true
         }
 
+        /** Whether the space-separated [v] has the word [t] (what `v.split(' ', '\t', '\n').contains(t)` said, without the list). */
+        private fun hasToken(v: String, t: String): Boolean {
+            for (c in t) if (c == ' ' || c == '\t' || c == '\n') return false
+            var from = 0
+            while (true) {
+                val i = v.indexOf(t, from); if (i < 0) return false
+                val e = i + t.length
+                if ((i == 0 || v[i - 1].let { it == ' ' || it == '\t' || it == '\n' }) && (e == v.length || v[e].let { it == ' ' || it == '\t' || it == '\n' })) return true
+                from = i + 1
+            }
+        }
+
         private fun matchAttr(p: Simple.Attr, e: Element): Boolean {
             val v0 = e.getAttribute(p.name) ?: return false
             val op = p.op ?: return true
@@ -123,7 +135,7 @@ class Selector(val compounds: List<Compound>) {
             if (p.ci) { v = v.lowercase(); t = t.lowercase() }
             return when (op) {
                 "=" -> v == t
-                "~=" -> t.isNotEmpty() && v.split(' ', '\t', '\n').contains(t)
+                "~=" -> t.isNotEmpty() && hasToken(v, t)
                 "|=" -> v == t || v.startsWith("$t-")
                 "^=" -> t.isNotEmpty() && v.startsWith(t)
                 "$=" -> t.isNotEmpty() && v.endsWith(t)

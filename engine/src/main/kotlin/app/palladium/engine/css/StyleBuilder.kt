@@ -107,12 +107,12 @@ object StyleBuilder {
         cs.hyphens = str("hyphens", parent?.hyphens ?: "manual")
         cs.textWrap = str("text-wrap", parent?.textWrap ?: "wrap")
         cs.textOverflow = str("text-overflow", "clip")
-        cs.textDecorationLine = (m["text-decoration-line"] ?: "none").split(' ').filter { it in setOf("underline", "overline", "line-through") }.toSet()
+        cs.textDecorationLine = (m["text-decoration-line"] ?: "none").split(' ').filter { it in SET_STYLEBUILDER_1 }.toSet()
         cs.textDecorationStyle = str("text-decoration-style", "solid")
         cs.textDecorationColor = color("text-decoration-color", Color.CURRENT)
         m["vertical-align"]?.lowercase()?.let { va ->
             cs.verticalAlignKw = va
-            if (va !in setOf("baseline", "sub", "super", "top", "text-top", "middle", "bottom", "text-bottom")) {
+            if (va !in SET_STYLEBUILDER_2) {
                 LenParser.parse(va, u)?.let { cs.verticalAlign = it; cs.verticalAlignKw = "length" }
             }
         }
@@ -328,7 +328,7 @@ object Gradients {
         val fn = t.substring(0, p).trim().lowercase().removePrefix("-webkit-")
         val repeating = fn.startsWith("repeating-")
         val kind = fn.removePrefix("repeating-")
-        if (kind !in setOf("linear-gradient", "radial-gradient", "conic-gradient")) return null
+        if (kind !in SET_STYLEBUILDER_3) return null
         val parts = TopLevel.splitComma(t.substring(p + 1, t.length - 1)).toMutableList()
         if (parts.isEmpty()) return null
         var angle = 180.0; var corner: String? = null; var shape = "ellipse"; var sizeKw = "farthest-corner"
@@ -388,3 +388,8 @@ object Gradients {
 }
 
 private val AREA_ROW = Regex("\"([^\"]*)\"|'([^']*)'")
+
+// sets the hot paths test against, built once
+private val SET_STYLEBUILDER_1 = setOf("underline", "overline", "line-through")
+private val SET_STYLEBUILDER_2 = setOf("baseline", "sub", "super", "top", "text-top", "middle", "bottom", "text-bottom")
+private val SET_STYLEBUILDER_3 = setOf("linear-gradient", "radial-gradient", "conic-gradient")
