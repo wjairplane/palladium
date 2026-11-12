@@ -341,8 +341,7 @@ object RegExpBuiltins {
 
     }
 
-    private val Realm.regexpStringIterProto: JSObject get() = regexpIterProtos.getOrPut(this) { JSObject(iteratorProto) }
-    private val regexpIterProtos = java.util.WeakHashMap<Realm, JSObject>()
+    private val Realm.regexpStringIterProto: JSObject get() = slots.getOrPut("regexpStringIterProto") { JSObject(iteratorProto) } as JSObject
 
     fun advance(s: String, i: Long, unicode: Boolean): Long {
         if (!unicode || i + 1 >= s.length) return i + 1

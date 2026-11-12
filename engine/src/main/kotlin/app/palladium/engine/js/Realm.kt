@@ -21,6 +21,8 @@ class Realm {
     }
 
     val vm = VM(this)
+    /** Per-realm lazily made intrinsics of builtin objects (never keep these in static maps keyed by the realm: see StringBuiltins). */
+    internal val slots = HashMap<String, Any>()
 
     // ---- intrinsics
     val objectProto = JSObject(null)
