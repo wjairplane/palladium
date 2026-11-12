@@ -147,7 +147,7 @@ object Shorthands {
         }
         var grow = "1"; var shrink = "1"; var basis = "0%"; var nums = 0
         for (p in parts) {
-            if (p.toDoubleOrNull() != null) { if (nums == 0) grow = p else shrink = p; nums++ }
+            if (p.toDoubleFast() != null) { if (nums == 0) grow = p else shrink = p; nums++ }
             else basis = p
         }
         if (nums == 0 && parts.isNotEmpty()) { grow = "1"; shrink = "1" }
@@ -245,7 +245,7 @@ object Shorthands {
             for (t in TopLevel.splitSpace(layer)) when {
                 t.endsWith("s") && startsNum(t) -> { if (times == 0) dur = t else del = t; times++ }
                 t.startsWith("cubic-bezier") || t.startsWith("steps") || t in setOf("ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end") -> fn = t
-                t == "infinite" || t.toDoubleOrNull() != null -> iter = t
+                t == "infinite" || t.toDoubleFast() != null -> iter = t
                 t in ANIM_DIR -> dir = t
                 t in ANIM_FILL && t != "none" -> fill = t
                 t == "running" || t == "paused" -> play = t

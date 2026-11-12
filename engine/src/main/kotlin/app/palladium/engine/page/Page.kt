@@ -323,7 +323,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             val cands = srcset.split(SRCSET_SEP).mapNotNull { c -> val p = Scan.words(c); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
             val dpr = 2.0
             val target = deviceWidth * dpr
-            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleOrNull() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleOrNull() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
+            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleFast() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleFast() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
                 ?: cands.firstOrNull { it.second == "2x" } ?: cands.firstOrNull()
             if (pick != null && (src == null || e.getAttribute("src").isNullOrBlank() || pick.second.endsWith("w"))) src = pick.first
         }
@@ -346,9 +346,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val svg = svgDoc.documentElement?.descendants()?.firstOrNull { it.localName == "svg" }
                 if (svg != null) {
                     svgDocs[u] = svg
-                    val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleOrNull() }
-                    val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 300.0
-                    val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 150.0
+                    val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
+                    val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(2) ?: 300.0
+                    val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(3) ?: 150.0
                     val info = ImageInfo(w, h, svg); images[u] = info; return info
                 }
             }
@@ -403,7 +403,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (meta != null) {
             for (part in meta.split(',', ';')) {
                 val k = part.substringBefore('=').trim(); val v = part.substringAfter('=', "").trim()
-                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleOrNull(); "initial-scale" -> scale = v.toDoubleOrNull() }
+                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleFast(); "initial-scale" -> scale = v.toDoubleFast() }
             }
             if (w == null && scale != null) w = deviceWidth / scale!!
         }
@@ -551,7 +551,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, platform.measurer, paintHost, opts).paint(g) }
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y)
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full)
 
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()

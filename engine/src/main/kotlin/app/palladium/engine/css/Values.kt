@@ -89,7 +89,7 @@ object Color {
     private fun num(t: String, pctScale: Double): Double? {
         val x = t.lowercase()
         if (x == "none") return 0.0
-        return if (x.endsWith("%")) x.dropLast(1).toDoubleOrNull()?.let { it / 100.0 * pctScale } else x.toDoubleOrNull()
+        return if (x.endsWith("%")) x.dropLast(1).toDoubleFast()?.let { it / 100.0 * pctScale } else x.toDoubleFast()
     }
     private fun alphaOf(parts: List<String>): Double {
         val si = parts.indexOf("/")
@@ -99,12 +99,12 @@ object Color {
     private fun hueOf(t: String): Double? {
         val x = t.lowercase()
         return when {
-            x.endsWith("deg") -> x.dropLast(3).toDoubleOrNull()
-            x.endsWith("grad") -> x.dropLast(4).toDoubleOrNull()?.times(0.9)
-            x.endsWith("rad") -> x.dropLast(3).toDoubleOrNull()?.times(180 / PI)
-            x.endsWith("turn") -> x.dropLast(4).toDoubleOrNull()?.times(360)
+            x.endsWith("deg") -> x.dropLast(3).toDoubleFast()
+            x.endsWith("grad") -> x.dropLast(4).toDoubleFast()?.times(0.9)
+            x.endsWith("rad") -> x.dropLast(3).toDoubleFast()?.times(180 / PI)
+            x.endsWith("turn") -> x.dropLast(4).toDoubleFast()?.times(360)
             x == "none" -> 0.0
-            else -> x.toDoubleOrNull()
+            else -> x.toDoubleFast()
         }
     }
 
@@ -163,7 +163,7 @@ object Color {
         if (parts.size < 3) return null
         fun item(s: String): Pair<Int, Double?>? {
             val t = TopLevel.splitSpace(s.trim())
-            val pct = t.firstOrNull { it.endsWith("%") }?.dropLast(1)?.toDoubleOrNull()?.div(100)
+            val pct = t.firstOrNull { it.endsWith("%") }?.dropLast(1)?.toDoubleFast()?.div(100)
             val col = parse(t.filter { !it.endsWith("%") }.joinToString(" ")) ?: return null
             return col to pct
         }
@@ -347,7 +347,7 @@ object LenParser {
                 return V(len, null)
             }
             val tok = s.substring(st, i)
-            tok.toDoubleOrNull()?.let { return V(null, it) }
+            tok.toDoubleFast()?.let { return V(null, it) }
             if (tok == "pi") return V(null, PI)
             if (tok == "e") return V(null, E)
             val d = dim(tok, u) ?: return null

@@ -207,20 +207,20 @@ class BoxBuilder(
                 if (!hasDims && rb.alt != null) { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
             }
         }
-        if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleOrNull() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleOrNull() ?: 150.0) }
+        if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleFast() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleFast() ?: 150.0) }
         if (kind == ReplacedKind.IFRAME) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
-        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleOrNull() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleOrNull() ?: 150.0 }
+        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleFast() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleFast() ?: 150.0 }
         if (kind == ReplacedKind.SVG) {
-            val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleOrNull() }
-            val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() }
-            val h = c.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() }
+            val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
+            val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
+            val h = c.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
             rb.intrinsicW = w ?: vb?.getOrNull(2)?.takeIf { h == null || true && vb.size == 4 && cs.width is Len.Auto }?.let { if (w == null && h != null && vb[3] != 0.0) h * vb[2] / vb[3] else it } ?: 300.0
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
         }
         if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
             // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives
-            val aw = c.getAttribute("width")?.trim()?.toDoubleOrNull(); val ah = c.getAttribute("height")?.trim()?.toDoubleOrNull()
+            val aw = c.getAttribute("width")?.trim()?.toDoubleFast(); val ah = c.getAttribute("height")?.trim()?.toDoubleFast()
             if (aw != null && ah != null && aw > 0 && ah > 0 && c.getAttribute("src") != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
             c.getAttribute("src")?.let { res.imageSizeGuessed(UrlUtil.resolve(doc.url, it.trim()), rb.intrinsicW!!, rb.intrinsicH!!) }
         }

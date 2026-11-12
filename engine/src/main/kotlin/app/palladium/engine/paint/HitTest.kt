@@ -53,10 +53,11 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
 
 object HitTest {
     /** Returns the topmost DOM node at document-viewport point (x,y) (viewport coords, scroll applied by painter options). */
-    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double): Node? {
+    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false): Node? {
         val g = HitGfx(x, y)
         g.pointerNone = { e -> tree.styles[e]?.pointerEvents == "none" }
-        painterFactory().paint(g)
+        // [full]: really paint into the hit Gfx (the slow way, for comparing against the fast path in tests and the HitCompare harness)
+        painterFactory().also { if (!full) { it.hitOnly = true; it.hitX = x; it.hitY = y } }.paint(g)
         return g.hit as? Node
     }
 }

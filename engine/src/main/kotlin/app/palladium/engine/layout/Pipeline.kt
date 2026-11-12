@@ -4,7 +4,10 @@ import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
 import app.palladium.engine.html.Html
 
-class RenderTree(val doc: Document, val styles: Map<Element, ComputedStyle>, val root: BlockBox?, val engine: StyleEngine, val layout: LayoutEngine, val boxes: Map<Element, Box>)
+class RenderTree(val doc: Document, val styles: Map<Element, ComputedStyle>, val root: BlockBox?, val engine: StyleEngine, val layout: LayoutEngine, val boxes: Map<Element, Box>) {
+    /** What painting works out from the (immutable) boxes once per tree, such as a stacking context's sorted layers; the painter owns the entries. */
+    val paintCache = java.util.concurrent.ConcurrentHashMap<Any, Any>()
+}
 
 object Pipeline {
     /** Collect author stylesheets embedded in the document (<style> and inline); linked sheets must be supplied by [extra]. */

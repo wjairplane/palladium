@@ -122,7 +122,7 @@ object GridParser {
 
     fun track(t0: String, u: UnitCtx): Track? {
         val t = t0.trim().lowercase()
-        if (t.endsWith("fr")) return t.dropLast(2).toDoubleOrNull()?.let { Track.Fr(it) }
+        if (t.endsWith("fr")) return t.dropLast(2).toDoubleFast()?.let { Track.Fr(it) }
         if (t == "auto" || t == "min-content" || t == "max-content") return Track.Kw(t)
         if (t.startsWith("minmax(")) {
             val a = TopLevel.splitComma(t.substring(7, t.length - 1)); if (a.size != 2) return null
@@ -150,7 +150,7 @@ object Easing {
         "step-start" -> TimingFn("steps", steps = 1, jumpStart = true)
         "step-end" -> TimingFn("steps", steps = 1)
         else -> when {
-            t.startsWith("cubic-bezier(") -> t.substring(13, t.length - 1).split(',').map { it.trim().toDoubleOrNull() ?: 0.0 }.let { if (it.size == 4) TimingFn("bezier", it[0], it[1], it[2], it[3]) else parse("ease") }
+            t.startsWith("cubic-bezier(") -> t.substring(13, t.length - 1).split(',').map { it.trim().toDoubleFast() ?: 0.0 }.let { if (it.size == 4) TimingFn("bezier", it[0], it[1], it[2], it[3]) else parse("ease") }
             t.startsWith("steps(") -> t.substring(6, t.length - 1).split(',').map { it.trim() }.let { TimingFn("steps", steps = it[0].toIntOrNull() ?: 1, jumpStart = it.getOrNull(1) in setOf("start", "jump-start", "jump-both")) }
             else -> parse("ease")
         }

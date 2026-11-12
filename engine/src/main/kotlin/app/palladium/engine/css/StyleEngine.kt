@@ -136,13 +136,13 @@ object MediaEval {
         "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; "device-width" -> env.deviceW; "device-height" -> env.deviceH
         "device-aspect-ratio" -> env.deviceW / env.deviceH; "color" -> 8.0; "monochrome", "color-index" -> 0.0; else -> env.resolution
     }
-    private fun parseFor(f: String, s: String, env: Env) = when (f) { "resolution" -> resNum(s); "color", "monochrome", "color-index" -> s.trim().toDoubleOrNull() ?: 0.0; else -> parseNum(s, env) }
+    private fun parseFor(f: String, s: String, env: Env) = when (f) { "resolution" -> resNum(s); "color", "monochrome", "color-index" -> s.trim().toDoubleFast() ?: 0.0; else -> parseNum(s, env) }
     private fun ratio(s: String): Double { val p = s.split('/'); return p[0].trim().toDouble() / (p.getOrNull(1)?.trim()?.toDouble() ?: 1.0) }
-    private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleOrNull() ?: 1.0 } }
+    private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleFast() ?: 1.0 } }
     private fun parseNum(s: String, env: Env): Double {
         val t = s.trim()
         if (t.contains('/')) return ratio(t)
-        return LenParser.parse(t, UnitCtx(16.0, 16.0, env.vw, env.vh), true)?.resolve(0.0) ?: t.toDoubleOrNull() ?: 0.0
+        return LenParser.parse(t, UnitCtx(16.0, 16.0, env.vw, env.vh), true)?.resolve(0.0) ?: t.toDoubleFast() ?: 0.0
     }
 }
 

@@ -188,10 +188,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     // ------------------------------------------------------------------ gestures
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; return true }
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; scrollTargets = null; return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             scrolled = true
-            if (scrollInnerContainer(e2.x, e2.y, dx / scale, dy / scale)) { invalidate(); return true }
+            if (scrollInnerContainer(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale)) { invalidate(); return true }
             scrollXc += dx / scale; scrollYc += dy / scale
             clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate(); return true
         }
@@ -255,21 +255,28 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         return try { t.page.hitTestTree(tr, x / scale, y / scale, opts()) } catch (e: Throwable) { hitNote = "hit test failed: $e"; logFailure("tap: hit test failed ($by)", e); null }
     }
 
+    /** The overflow:auto/scroll elements under the finger when the gesture's first scroll event came, innermost first; null until then. One hit test per gesture, not one per event. */
+    private var scrollTargets: List<Element>? = null
+
+    private fun isScroller(tr: RenderTree, n: Element): Boolean {
+        val st = (tr.boxes[n] as? BlockBox)?.style ?: return false
+        return (st.overflowY == "auto" || st.overflowY == "scroll" || st.overflowX == "auto" || st.overflowX == "scroll") && n !== tr.doc.documentElement && n !== tr.doc.body
+    }
+
     /** Scroll an overflow:auto/scroll element under the finger first; returns true if it consumed the delta. */
     private fun scrollInnerContainer(x: Float, y: Float, dx: Double, dy: Double): Boolean {
         val tr = tree ?: return false
-        var n: Node? = hit(x, y, "inner scroll")
-        while (n != null) {
-            if (n is Element) {
-                val box = tr.boxes[n] as? BlockBox
-                val st = box?.style
-                if (box != null && st != null && (st.overflowY == "auto" || st.overflowY == "scroll" || st.overflowX == "auto" || st.overflowX == "scroll") && n !== tr.doc.documentElement && n !== tr.doc.body) {
-                    val maxY = max(0.0, box.scrollH - (box.h - box.bt - box.bb)); val maxX = max(0.0, box.scrollW - (box.w - box.bl - box.br))
-                    val ny = (n.scrollTop + dy).coerceIn(0.0, maxY); val nx = (n.scrollLeft + dx).coerceIn(0.0, maxX)
-                    if (ny != n.scrollTop || nx != n.scrollLeft) { n.scrollTop = ny; n.scrollLeft = nx; tab?.page?.boxScrolled(n); return true }
-                }
-            }
-            n = n.parent
+        val targets = scrollTargets ?: run {
+            val found = ArrayList<Element>()
+            var n: Node? = hit(x, y, "inner scroll")
+            while (n != null) { if (n is Element && isScroller(tr, n)) found.add(n); n = n.parent }
+            found.also { scrollTargets = it }
+        }
+        for (n in targets) {
+            val box = tr.boxes[n] as? BlockBox ?: continue
+            val maxY = max(0.0, box.scrollH - (box.h - box.bt - box.bb)); val maxX = max(0.0, box.scrollW - (box.w - box.bl - box.br))
+            val ny = (n.scrollTop + dy).coerceIn(0.0, maxY); val nx = (n.scrollLeft + dx).coerceIn(0.0, maxX)
+            if (ny != n.scrollTop || nx != n.scrollLeft) { n.scrollTop = ny; n.scrollLeft = nx; tab?.page?.boxScrolled(n); return true }
         }
         return false
     }
