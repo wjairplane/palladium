@@ -42,7 +42,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private val density = resources.displayMetrics.density.toDouble()
     private val scroller = OverScroller(context)
     private val main = Handler(Looper.getMainLooper())
-    private val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1 } }
+    private val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1; app.palladium.engine.page.Profiler.watch(it) } }
     @Volatile private var tree: RenderTree? = null
     /** A layout is queued or running on [layoutExec]: never more than one. */
     @Volatile private var layoutPending = false

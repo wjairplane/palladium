@@ -9,6 +9,7 @@ import android.util.Log
 import app.palladium.engine.layout.FontSpec
 import app.palladium.engine.layout.ImageInfo
 import app.palladium.engine.layout.MeasureCache
+import app.palladium.engine.layout.MeasureStats
 import app.palladium.engine.layout.TextMeasurer
 import app.palladium.engine.page.Platform
 import java.util.concurrent.ConcurrentHashMap
@@ -40,6 +41,7 @@ class AndroidMeasurer : TextMeasurer {
         Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { typeface = typeface(f); textSize = f.size.toFloat() }
     }
 
+    override val stats: MeasureStats get() = cache.stats
     override fun width(text: String, font: FontSpec): Double = cache.width(text, font)
     override fun ascent(font: FontSpec) = cache.metrics(font)[0]
     override fun descent(font: FontSpec) = cache.metrics(font)[1]
