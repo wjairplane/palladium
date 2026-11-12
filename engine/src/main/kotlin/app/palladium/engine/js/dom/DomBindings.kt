@@ -1,5 +1,6 @@
 package app.palladium.engine.js.dom
 
+import app.palladium.engine.browser.Forms
 import app.palladium.engine.css.CssParser
 import app.palladium.engine.dom.Comment
 import app.palladium.engine.dom.Document
@@ -77,6 +78,8 @@ object DomBindings {
         val hub = EventHub(r, ::wrap)
         hub.install()
         hub.installTargetMethods(nodeProto)
+        // Object.prototype.toString says what a node is, as on the web: Vue's reactive() leaves "HTMLElement" alone but wraps a plain "Object" in a Proxy (which getComputedStyle then refuses)
+        getter(nodeProto, symToStringTag) { t, _, _ -> when (val n = (t as? NodeObj)?.node) { is Element -> if (n.namespace == Element.HTML_NS) "HTMLElement" else if (n.namespace == Element.SVG_NS) "SVGElement" else "Element"; is Text -> "Text"; is Comment -> "Comment"; is Document -> "HTMLDocument"; is DocumentFragment -> "DocumentFragment"; else -> Undefined } }
         val host = Host(hub, ::wrap, layout)
         ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub, host)
 
@@ -165,6 +168,14 @@ object DomBindings {
 
         // ---- Element
         getter(elementProto, "tagName") { t, _, _ -> el(t).tagName }
+        getter(elementProto, "namespaceURI") { t, _, _ -> el(t).namespace }
+        // a control's live state (what the user typed or ticked), as `checked` and `value` read and write it; elsewhere a plain property as on the web
+        accessor(elementProto, "checked", { t, _, _ -> el(t).let { e -> if (e.isHtml("input")) Forms.isChecked(e) else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("input")) e.checked = JS.toBoolean(a.arg(0)) else (t as JSObject).defineData("checked", a.arg(0), PWEC) }; Undefined
+        }
+        accessor(elementProto, "value", { t, _, _ -> el(t).let { e -> if (e.isHtml("input", "textarea")) Forms.value(e) else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("input", "textarea")) e.formValue = str(a.arg(0)) else (t as JSObject).defineData("value", a.arg(0), PWEC) }; Undefined
+        }
         getter(elementProto, "localName") { t, _, _ -> el(t).localName }
         accessor(elementProto, "id", { t, _, _ -> el(t).id }) { t, a, _ -> el(t).id = str(a.arg(0)); Undefined }
         accessor(elementProto, "className", { t, _, _ -> el(t).className }) { t, a, _ -> el(t).setAttribute("class", str(a.arg(0))); Undefined }
@@ -334,6 +345,11 @@ object DomBindings {
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
         method(docProto, "createElement", 1) { t, a, _ -> wrap((self(t) as Document).createElement(str(a.arg(0)))) }
+        // an element in a namespace (Vue and Codex build SVG icons with it); HTML names fold to lower case, others keep theirs
+        method(docProto, "createElementNS", 2) { t, a, _ ->
+            val d = self(t) as Document; val ns = a.arg(0).let { if (JS.isNullish(it)) Element.HTML_NS else str(it) }; val q = str(a.arg(1)).substringAfter(':')
+            wrap(if (ns == Element.HTML_NS) d.createElement(q) else Element(q, ns).also { it.document = d })
+        }
         method(docProto, "createTextNode", 1) { t, a, _ -> wrap((self(t) as Document).createTextNode(str(a.arg(0)))) }
         method(docProto, "querySelector", 1) { t, a, _ -> wrap(select(self(t), str(a.arg(0))).firstOrNull()) }
         method(docProto, "querySelectorAll", 1) { t, a, _ -> list(select(self(t), str(a.arg(0)))) }

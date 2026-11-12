@@ -83,13 +83,13 @@ class IncrementalRestyleTest {
         .on { color: red } .on .kid { color: blue } .a + .b { color: green } .a ~ .c { font-size: 30px }
         li:first-child { color: #010101 } li:last-child { color: #020202 } li:only-child { color: #030303 } li:nth-child(2n) { margin-top: 3px }
         li:nth-last-child(2) { padding-top: 4px } p:empty { height: 9px } .box:has(.flag) { color: #040404 } .box:has(.flag) .kid { color: #050505 }
-        .box:has(.flag) + .after { color: #060606 } [data-x='1'] span { color: #070707 } input:checked + label { color: #080808 }
+        .box:has(.flag) + .after { color: #060606 } [data-x='1'] span { color: #070707 } input:checked + label { color: #080808 } input:checked ~ .far { color: #090909 }
         .hot { color: #0a0a0a; font-size: 11px } #ided span { color: #0b0b0b } li:first-child a { color: #0c0c0c } h2 + p { color: #0d0d0d }
     """
     @Test fun incrementalStylesEqualAFullPass() {
         val doc = app.palladium.engine.html.Html.parse("""<div id=top><ul id=ul><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li></ul>
             <div id=box class=box><span class=kid>k</span><i id=deep><b id=f>f</b></i></div><div id=after class=after>x</div>
-            <p id=p></p><div id=s1>a</div><div id=s2>b</div><div id=s3>c</div><input id=cb type=checkbox><label>l</label><div id=dx><span>s</span></div>
+            <p id=p></p><div id=s1>a</div><div id=s2>b</div><div id=s3>c</div><input id=cb type=checkbox><label>l</label><i>gap</i><div id=far class=far>far</div><div id=dx><span>s</span></div>
             <div id=idbox><span>z</span></div><ol id=ol><li id=o1><a>a</a></li><li id=o2><a>b</a></li></ol><section id=sec><h2>h</h2><p id=sp>p</p></section></div>""")
         val sheets = listOf(app.palladium.engine.css.CssParser.parse(css) to "")
         val cache = StyleCache(); val stats = LayoutStats()

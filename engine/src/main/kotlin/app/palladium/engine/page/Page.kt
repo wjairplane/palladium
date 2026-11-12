@@ -154,7 +154,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts?.shutdown(); scripts = null; shown.set(false)
+        scripts?.shutdown(); scripts = null; shown.set(false); sheetsReady = false
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
@@ -174,6 +174,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         } else platform.log("scripts: off")   // so a log without script lines still says why
         title = titleText()
         collectStylesheets()
+        sheetsSeenVersion = doc.version; sheetsReady = true
         val t0 = System.nanoTime()
         // a page whose images are still on their way is shown now; they appear as they arrive and the load ends with a layout
         if (startImages(apply = !javascriptEnabled).any { !it.isDone }) showNow()   // no scripts to see srcset choices: the layout uses them
@@ -431,7 +432,38 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     @Volatile private var layoutReports = 0
 
     @Synchronized fun layout(): RenderTree = profiledLayout("layout") { layoutNow() }
+    /** The load's stylesheets are collected: from here on, [refreshSheets] follows what scripts add. */
+    @Volatile private var sheetsReady = false
+    private var sheetsSeenVersion = -1
+
+    /**
+     * Stylesheets that scripts add after the load (`<style>` text, as the script loader of mobile Wikipedia's search does, and `<link>`s):
+     * the layout sees them as the scripts' own forced layouts do. A linked sheet not fetched yet is asked for and the page laid out again
+     * when it arrives. Under the monitor, before a layout.
+     */
+    private fun refreshSheets() {
+        if (!sheetsReady || inLoad || sheetsSeenVersion == doc.version) return
+        sheetsSeenVersion = doc.version
+        val out = ArrayList<Pair<Stylesheet, String>>()
+        if (javascriptEnabled) out.add(parsedStyle(PageLayout.NOSCRIPT) to "")
+        val root = doc.documentElement ?: return
+        for (e in sequenceOf(root) + root.descendants()) {
+            if (e.isHtml("style")) out.add(parsedStyle(e.textContent) to (e.getAttribute("media") ?: ""))
+            else if (e.isHtml("link")) {
+                val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
+                if ("stylesheet" !in rel || "alternate" in rel || e.hasAttribute("disabled")) continue
+                val abs = UrlUtil.resolve(doc.url, (e.getAttribute("href") ?: continue).trim())
+                val have = cssCache[abs]
+                if (have != null) { out.add(have to (e.getAttribute("media") ?: "")); continue }
+                try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
+            }
+        }
+        if (out.size == sheets.size && out.indices.all { out[it].first === sheets[it].first && out[it].second == sheets[it].second }) return
+        sheets.clear(); sheets.addAll(out); sheetsVersion++
+    }
+
     private fun layoutNow(): RenderTree {
+        refreshSheets()
         val v = doc.renderVersion
         val env = env()
         val sv = sheetsVersion

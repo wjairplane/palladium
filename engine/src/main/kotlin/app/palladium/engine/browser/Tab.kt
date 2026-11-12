@@ -328,7 +328,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val sb = StringBuilder("<").append(el.localName)
         el.getAttribute("id")?.takeIf { it.isNotEmpty() }?.let { sb.append(" id=").append(it.take(30)) }
         el.getAttribute("class")?.takeIf { it.isNotEmpty() }?.let { sb.append(" class=").append(it.take(40).replace(' ', '.')) }
-        if (a is Element) { if (a !== el) sb.append("> in <a"); sb.append(" href=").append(LogUrl.plain(a.getAttribute("href") ?: "")) }
+        if (a is Element) { if (a !== el) sb.append("> in <a"); sb.append(" href=").append((a.getAttribute("href") ?: "").let { h -> if (h.startsWith("#")) h.take(60) else LogUrl.plain(h) }) }   // a fragment-only link shows its fragment (plain() cuts it off)
         sb.append('>')
         if (a == null) {
             val t = page.tree
@@ -396,13 +396,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         defaultNote = "input ${Forms.inputType(e)}"
         if (e.hasAttribute("disabled")) { defaultNote = "none (input disabled)"; return true }
         when (Forms.inputType(e)) {
-            "checkbox" -> { e.checked = !Forms.isChecked(e); invalidate() }
+            "checkbox" -> { e.checked = !Forms.isChecked(e); relayout() }   // :checked rules restyle
             "radio" -> {
                 val name = e.getAttribute("name")
                 val form = Forms.formOf(e)
                 val group = (form?.let { Forms.controls(it) } ?: page.doc.documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
                 for (r in group) r.checked = false
-                e.checked = true; invalidate()
+                e.checked = true; relayout()
             }
             "submit", "image" -> Forms.formOf(e)?.let { submit(it, e) }
             "reset" -> Forms.formOf(e)?.let { Forms.reset(it); invalidate() }

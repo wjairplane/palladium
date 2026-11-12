@@ -141,7 +141,7 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     /** Pending form/input state owned by the engine. */
     var formValue: String? = null
-        set(v) { if (field != v) { field = v; document?.formStateChanged(this) } }
+        set(v) { if (field != v) { val was = field.isNullOrEmpty(); field = v; document?.formStateChanged(this, was != v.isNullOrEmpty()) } }   // typing only matters to the layout when the field becomes empty or not (:placeholder-shown)
     var checked: Boolean? = null
         set(v) { if (field != v) { field = v; document?.formStateChanged(this) } }
     var selectedIndex: Int? = null
@@ -207,7 +207,7 @@ class Document : Node() {
     /** Bumped only by changes that can change computed styles (not text, unless a sheet uses `:empty`): styles are reused against this one. */
     @Volatile var styleVersion = 0; private set
     /** A control's checked state or value changed (`:checked`, `:placeholder-shown`). */
-    fun formStateChanged(e: Element) = styleChange { it.attrs.add(e); it.attrNames.add(""); it.attrOld.add(null) }
+    fun formStateChanged(e: Element, looks: Boolean = true) { if (looks) renderVersion++; styleChange { it.attrs.add(e); it.attrNames.add(""); it.attrOld.add(null) } }   // a layout cached against renderVersion must see it (a checkbox that opens Wikipedia's menu mask)
 
     /**
      * The style-relevant changes since a style pass last took them with [takeStyleChanges]: elements whose attributes (or form state)

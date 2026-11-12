@@ -44,4 +44,16 @@ class ResumeTest {
         p.deviceWidth = 500.0; p.dirty = true                         // a real change lays out again
         assertNotSame(t, p.ensureLayout())
     }
+
+    /** A checkbox toggled by a tap restyles the page (`:checked ~ x` opens Wikipedia's menu mask), and a style a script adds after the load applies. */
+    @Test fun checkedStateAndLateStylesReachTheLayout() {
+        val p = Page(platform, HttpClient()).also { it.javascriptEnabled = false; it.loadHtml("<!doctype html><style>.m{visibility:hidden} #c:checked ~ .m{visibility:visible}</style><input id=c type=checkbox><div class=m id=m>x</div><p id=p>t</p>", "https://example.com/") }
+        val d = p.doc
+        fun vis(id: String) = p.ensureLayout().styles[d.getElementById(id)!!]!!.visibility
+        assertEquals("hidden", vis("m"))
+        d.getElementById("c")!!.checked = true; p.dirty = true
+        assertEquals("visible", vis("m"))
+        val st = d.createElement("style"); st.appendChild(d.createTextNode("#p{position:fixed}")); d.head!!.appendChild(st); p.dirty = true
+        assertEquals("fixed", p.ensureLayout().styles[d.getElementById("p")!!]!!.position)
+    }
 }
