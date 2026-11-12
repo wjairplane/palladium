@@ -102,11 +102,14 @@ input:focus, textarea:focus, select:focus, button:focus { outline-offset: 0 }
 
 /** Maps legacy presentational HTML attributes to CSS declarations (author-level, zero specificity). */
 object PresentationalHints {
+    private val HINT_ATTRS = setOf("align", "background", "bgcolor", "border", "cellpadding", "cellspacing", "clear", "color", "cols", "dir", "face", "frame", "height", "hidden", "hspace", "leftmargin", "nowrap", "rows", "size", "text", "topmargin", "type", "valign", "vspace", "width")
     fun declarations(e: Element): List<Declaration> {
         if (e.attrs.isEmpty()) return emptyList()
+        // most elements carry only class, id, href and the like: nothing to map (cells look at their table's attributes instead)
+        if (!e.isHtml("td", "th")) { var any = false; for (k in e.attrs.keys) if (k in HINT_ATTRS) { any = true; break }; if (!any) return emptyList() }
         val out = ArrayList<Declaration>()
         fun d(p: String, v: String) { out.add(Declaration(p, v, false)) }
-        fun dim(v: String): String? { val t = v.trim(); return if (t.endsWith("%")) t.toDoubleOrNull()?.let { "${t}" } ?: (t.dropLast(1).toDoubleOrNull()?.let { t }) else t.toDoubleOrNull()?.let { "${t}px" } ?: Regex("^\\d+").find(t)?.value?.let { "${it}px" } }
+        fun dim(v: String): String? { val t = v.trim(); return if (t.endsWith("%")) t.toDoubleOrNull()?.let { "${t}" } ?: (t.dropLast(1).toDoubleOrNull()?.let { t }) else t.toDoubleOrNull()?.let { "${t}px" } ?: t.takeWhile { it in '0'..'9' }.takeIf { it.isNotEmpty() }?.let { "${it}px" } }
         e.getAttribute("width")?.let { w -> if (e.isHtml("img", "table", "td", "th", "col", "colgroup", "canvas", "video", "iframe", "embed", "object", "svg", "input", "hr")) dim(w)?.let { d("width", it) } }
         e.getAttribute("height")?.let { h -> if (e.isHtml("img", "table", "td", "th", "tr", "canvas", "video", "iframe", "embed", "object", "svg", "input")) dim(h)?.let { d("height", it) } }
         e.getAttribute("bgcolor")?.let { c -> legacyColor(c)?.let { d("background-color", it) } }

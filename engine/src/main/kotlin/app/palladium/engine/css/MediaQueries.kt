@@ -27,6 +27,7 @@ object MediaQueries {
     private val LEN = Regex("^[+-]?(\\d+\\.?\\d*|\\.\\d+)(px|em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|q|in|pt|pc)?$")
     private val RES = Regex("^(\\d+\\.?\\d*|\\.\\d+)(dppx|x|dpi|dpcm)$")
     private val RATIO = Regex("^(\\d+\\.?\\d*|\\.\\d+)(\\s*/\\s*(\\d+\\.?\\d*|\\.\\d+))?$")
+    private val MATH_FN = Regex("^(calc|min|max|clamp)\\(.*\\)$")
     private val OPS = Regex("\\s*(<=|>=|<|>|=)\\s*")
 
     /** Canonical text of a whole query list; each invalid query becomes "not all". */
@@ -37,12 +38,13 @@ object MediaQueries {
 
     /** Canonical text of one query, or null if it is invalid. */
     fun item(q0: String): String? {
-        var s = q0.trim().lowercase().replace(Regex("\\s+"), " ")
+        var s = Scan.collapseWs(q0.trim().lowercase())
         if (s.isEmpty()) return null
         if (s.startsWith("(") || s.startsWith("not (")) return cond(s, true)
         var prefix = ""
         if (s.startsWith("not ")) { prefix = "not "; s = s.substring(4) } else if (s.startsWith("only ")) { prefix = "only "; s = s.substring(5) }
-        val type = Regex("^[a-z][a-z0-9_-]*").find(s)?.value ?: return null
+        var te = 0; if (s.isNotEmpty() && s[0] in 'a'..'z') { te = 1; while (te < s.length && (s[te] in 'a'..'z' || s[te] in '0'..'9' || s[te] == '_' || s[te] == '-')) te++ }
+        val type = if (te > 0) s.substring(0, te) else return null
         if (type in setOf("and", "or", "not", "only")) return null
         s = s.substring(type.length)
         if (s.isNotEmpty() && !s.startsWith(" ")) return null
@@ -68,11 +70,10 @@ object MediaQueries {
             i = j + 1
             if (i >= s.length) break
             if (neg || s[i] != ' ') return null
-            val m = Regex("^ (and|or) ").find(s.substring(i)) ?: return null
-            val o = m.groupValues[1]
+            val o = if (s.startsWith(" and ", i)) "and" else if (s.startsWith(" or ", i)) "or" else return null
             if (op != null && op != o) return null
             if (o == "or" && !level4) return null
-            op = o; i += m.value.length
+            op = o; i += o.length + 2
         }
         return parts.joinToString(" ${op ?: ""} ").replace("  ", " ")
     }
@@ -108,9 +109,9 @@ object MediaQueries {
     }
 
     private fun value(kind: Kind, v: String): String? = when (kind) {
-        Kind.LENGTH -> if (LEN.matches(v) || Regex("^(calc|min|max|clamp)\\(.*\\)$").matches(v)) v else null
+        Kind.LENGTH -> if (LEN.matches(v) || MATH_FN.matches(v)) v else null
         Kind.RATIO -> RATIO.find(v)?.let { m -> m.groupValues[1] + (if (m.groupValues[3].isNotEmpty()) " / " + m.groupValues[3] else "") }
-        Kind.INT -> if (Regex("^\\d+$").matches(v)) v else null
+        Kind.INT -> if (v.isNotEmpty() && v.all { it in '0'..'9' }) v else null
         Kind.RESOLUTION -> if (RES.matches(v) || v == "infinite" || NUM.matches(v)) v else null
         Kind.NUMBER -> if (NUM.matches(v)) v else null
     }

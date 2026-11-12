@@ -66,7 +66,7 @@ object RegexTranslator {
                 }
                 '{' -> {
                     // quantifier only if {n}, {n,}, {n,m}
-                    val m = Regex("^\\{(\\d+)(,(\\d*))?\\}").find(src.substring(i))
+                    val m = QUANT.find(src.substring(i))
                     if (m != null && out.isNotEmpty()) { out.append(m.value); i += m.value.length; continue }
                     out.append("\\{"); i++; continue
                 }
@@ -395,3 +395,5 @@ object RegExpBuiltins {
         return arr
     }
 }
+
+private val QUANT = Regex("^\\{(\\d+)(,(\\d*))?\\}")

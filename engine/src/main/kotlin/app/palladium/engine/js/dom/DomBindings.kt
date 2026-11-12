@@ -272,7 +272,7 @@ object DomBindings {
         getter(docProto, "head") { t, _, _ -> wrap((self(t) as Document).head) }
         getter(docProto, "URL") { t, _, _ -> (self(t) as Document).url }
         fun titleEl(d: Document) = d.getElementsByTagName("title").firstOrNull()
-        accessor(docProto, "title", { t, _, _ -> (self(t) as Document).let { d -> titleEl(d)?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: "" } }) { t, a, _ ->
+        accessor(docProto, "title", { t, _, _ -> (self(t) as Document).let { d -> titleEl(d)?.textContent?.trim()?.let { app.palladium.engine.css.Scan.collapseWs(it) } ?: "" } }) { t, a, _ ->
             val d = self(t) as Document
             val te = titleEl(d) ?: d.head?.let { h -> d.createElement("title").also { h.appendChild(it) } }
             te?.let { e -> e.children.toList().forEach { e.removeChild(it) }; e.appendChild(d.createTextNode(str(a.arg(0)))) }

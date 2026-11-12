@@ -211,9 +211,9 @@ class BoxBuilder(
         if (kind == ReplacedKind.IFRAME) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
         if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleOrNull() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleOrNull() ?: 150.0 }
         if (kind == ReplacedKind.SVG) {
-            val vb = c.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-            val w = c.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() }
-            val h = c.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() }
+            val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleOrNull() }
+            val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() }
+            val h = c.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() }
             rb.intrinsicW = w ?: vb?.getOrNull(2)?.takeIf { h == null || true && vb.size == 4 && cs.width is Len.Auto }?.let { if (w == null && h != null && vb[3] != 0.0) h * vb[2] / vb[3] else it } ?: 300.0
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }

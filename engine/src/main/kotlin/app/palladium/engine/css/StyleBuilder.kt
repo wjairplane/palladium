@@ -153,7 +153,7 @@ object StyleBuilder {
         cs.gridTemplateColumns = m["grid-template-columns"]?.let { GridParser.parse(it, u) }
         cs.gridTemplateRows = m["grid-template-rows"]?.let { GridParser.parse(it, u) }
         cs.gridTemplateAreas = m["grid-template-areas"]?.let { a ->
-            if (a == "none") null else Regex("\"([^\"]*)\"|'([^']*)'").findAll(a).map { mm -> (mm.groupValues[1] + mm.groupValues[2]).trim().split(Regex("\\s+")) }.toList()
+            if (a == "none") null else AREA_ROW.findAll(a).map { mm -> Scan.splitWs((mm.groupValues[1] + mm.groupValues[2]).trim()) }.toList()
         }
         m["grid-auto-columns"]?.let { cs.gridAutoColumns = TopLevel.splitSpace(it).mapNotNull { t -> GridParser.track(t, u) }.ifEmpty { listOf(Track.Kw("auto")) } }
         m["grid-auto-rows"]?.let { cs.gridAutoRows = TopLevel.splitSpace(it).mapNotNull { t -> GridParser.track(t, u) }.ifEmpty { listOf(Track.Kw("auto")) } }
@@ -287,10 +287,9 @@ object StyleBuilder {
     private fun transform(v: String?, u: UnitCtx): List<TransformFn> {
         if (v == null || v == "none") return emptyList()
         val out = ArrayList<TransformFn>()
-        val re = Regex("([a-zA-Z0-9]+)\\(([^)]*(?:\\([^)]*\\)[^)]*)*)\\)")
-        for (m in re.findAll(v)) {
-            val name = m.groupValues[1].lowercase()
-            val args = TopLevel.splitComma(m.groupValues[2]).map { it.trim() }
+        for (m in Scan.calls(v)) {
+            val name = m.name.lowercase()
+            val args = TopLevel.splitComma(m.args).map { it.trim() }
             val lens = ArrayList<Len>(); val angs = ArrayList<Double>()
             for (a in args) {
                 val an = angle(a)
@@ -338,7 +337,7 @@ object Gradients {
         when (kind) {
             "linear-gradient" -> {
                 if (first.startsWith("to ")) { corner = first.removePrefix("to ").trim(); parts.removeAt(0) }
-                else if (Regex("^-?[0-9.]+(deg|grad|rad|turn)$").matches(first) || first == "0") { angle = angleOf(first); parts.removeAt(0) }
+                else if (Scan.isAngle(first) || first == "0") { angle = angleOf(first); parts.removeAt(0) }
             }
             "radial-gradient" -> {
                 val isCfg = !Color.parse(first.substringBefore(' ')).let { it != null } && (first.contains("circle") || first.contains("ellipse") || first.contains("closest") || first.contains("farthest") || first.contains(" at ") || first.startsWith("at ") || first[0].isDigit())
@@ -374,7 +373,7 @@ object Gradients {
         if (stops.size < 2 && stops.isEmpty()) return null
         return Gradient(kind, repeating, angle, corner, shape, sizeKw, cx, cy, stops, rx, ry)
     }
-    private fun angOrNull(x: String): Len? = if (Regex("^-?[0-9.]+(deg|grad|rad|turn)$").matches(x)) Len.Abs(0.0, angleOf(x) / 360 * 100) else null
+    private fun angOrNull(x: String): Len? = if (Scan.isAngle(x)) Len.Abs(0.0, angleOf(x) / 360 * 100) else null
     private fun angleOf(t: String): Double {
         val l = t.lowercase()
         return when {
@@ -387,3 +386,5 @@ object Gradients {
     }
     private fun pk(t: String, u: UnitCtx): Len = when (t) { "left", "top" -> Len.Abs(0.0, 0.0); "center" -> Len.Abs(0.0, 50.0); "right", "bottom" -> Len.Abs(0.0, 100.0); else -> LenParser.parse(t, u) ?: Len.Abs(0.0, 50.0) }
 }
+
+private val AREA_ROW = Regex("\"([^\"]*)\"|'([^']*)'")

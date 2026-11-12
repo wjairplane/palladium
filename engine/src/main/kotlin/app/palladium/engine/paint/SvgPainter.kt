@@ -22,7 +22,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         root = svg
         g.save()
         g.translate(x, y)
-        val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
+        val vb = svg.getAttribute("viewbox")?.trim()?.splitWsComma()?.mapNotNull { it.toDoubleOrNull() }
         if (vb != null && vb.size == 4 && vb[2] > 0 && vb[3] > 0) {
             vbW = vb[2]; vbH = vb[3]
             val par = (svg.getAttribute("preserveaspectratio") ?: "xMidYMid meet").trim()
@@ -73,7 +73,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         v("stroke-linecap")?.let { st.cap = it.trim() }
         v("stroke-linejoin")?.let { st.join = it.trim() }
         v("stroke-miterlimit")?.let { st.miter = it.toDoubleOrNull() ?: 4.0 }
-        v("stroke-dasharray")?.let { d -> st.dash = if (d.trim() == "none") null else d.split(Regex("[\\s,]+")).mapNotNull { it.trim().removeSuffix("px").toDoubleOrNull() }.let { l -> if (l.isEmpty() || l.all { it == 0.0 }) null else if (l.size % 2 == 1) (l + l).toDoubleArray() else l.toDoubleArray() } }
+        v("stroke-dasharray")?.let { d -> st.dash = if (d.trim() == "none") null else d.splitWsComma().mapNotNull { it.trim().removeSuffix("px").toDoubleOrNull() }.let { l -> if (l.isEmpty() || l.all { it == 0.0 }) null else if (l.size % 2 == 1) (l + l).toDoubleArray() else l.toDoubleArray() } }
         v("stroke-dashoffset")?.let { st.dashOffset = it.removeSuffix("px").toDoubleOrNull() ?: 0.0 }
         v("font-size")?.let { st.fontSize = len(it, st.fontSize) }
         v("font-family")?.let { st.fontFamily = StyleBuilder.families(it) }
@@ -128,7 +128,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
             "ellipse" -> { val rx = ax(e, "rx"); val ry = ax(e, "ry", vbH); if (rx > 0 && ry > 0) { val cx = ax(e, "cx"); val cy = ax(e, "cy", vbH); shape(g, PathData().ellipse(cx, cy, rx, ry), st, cx - rx, cy - ry, 2 * rx, 2 * ry) } }
             "line" -> { val p = PathData().moveTo(ax(e, "x1"), ax(e, "y1", vbH)).lineTo(ax(e, "x2"), ax(e, "y2", vbH)); st.fill = "none"; shape(g, p, st, 0.0, 0.0, vbW, vbH) }
             "polyline", "polygon" -> {
-                val nums = (attr(e, "points") ?: "").split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
+                val nums = (attr(e, "points") ?: "").splitWsComma().mapNotNull { it.toDoubleOrNull() }
                 if (nums.size >= 4) {
                     val p = PathData().moveTo(nums[0], nums[1])
                     var i = 2; while (i + 1 < nums.size) { p.lineTo(nums[i], nums[i + 1]); i += 2 }
@@ -143,7 +143,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 if (target != null) {
                     g.translate(ax(e, "x"), ax(e, "y", vbH))
                     if (target.localName == "symbol") {
-                        val vb = target.getAttribute("viewbox")?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
+                        val vb = target.getAttribute("viewbox")?.splitWsComma()?.mapNotNull { it.toDoubleOrNull() }
                         val w = attr(e, "width")?.let { len(it, vbW) } ?: vb?.getOrNull(2) ?: vbW; val h = attr(e, "height")?.let { len(it, vbH) } ?: vb?.getOrNull(3) ?: vbH
                         if (vb != null && vb.size == 4 && vb[2] > 0 && vb[3] > 0) { val k = min(w / vb[2], h / vb[3]); g.concat(k, 0.0, 0.0, k, (w - vb[2] * k) / 2 - vb[0] * k, (h - vb[3] * k) / 2 - vb[1] * k) }
                         val st2 = st.copy(); applyStyle(target, st2); children(g, target, st2)
@@ -241,7 +241,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 "circle" -> { val r = len(attr(c, "r"), diag()); PathData().ellipse(ax(c, "cx"), ax(c, "cy", vbH), r, r) }
                 "ellipse" -> PathData().ellipse(ax(c, "cx"), ax(c, "cy", vbH), ax(c, "rx"), ax(c, "ry", vbH))
                 "path" -> attr(c, "d")?.let { parsePath(it) }
-                "polygon" -> { val n = (attr(c, "points") ?: "").split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }; if (n.size >= 4) { val pp = PathData().moveTo(n[0], n[1]); var i = 2; while (i + 1 < n.size) { pp.lineTo(n[i], n[i + 1]); i += 2 }; pp.close() } else null }
+                "polygon" -> { val n = (attr(c, "points") ?: "").splitWsComma().mapNotNull { it.toDoubleOrNull() }; if (n.size >= 4) { val pp = PathData().moveTo(n[0], n[1]); var i = 2; while (i + 1 < n.size) { pp.lineTo(n[i], n[i + 1]); i += 2 }; pp.close() } else null }
                 else -> null
             }
             if (p != null) out.ops.addAll(p.ops)
@@ -250,13 +250,13 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     }
 
     private fun text(g: Gfx, e: Element, st: St) {
-        var x = attr(e, "x")?.split(Regex("[\\s,]+"))?.firstOrNull()?.let { len(it, vbW) } ?: 0.0
-        var y = attr(e, "y")?.split(Regex("[\\s,]+"))?.firstOrNull()?.let { len(it, vbH) } ?: 0.0
+        var x = attr(e, "x")?.splitWsComma()?.firstOrNull()?.let { len(it, vbW) } ?: 0.0
+        var y = attr(e, "y")?.splitWsComma()?.firstOrNull()?.let { len(it, vbH) } ?: 0.0
         x += attr(e, "dx")?.let { len(it, vbW) } ?: 0.0; y += attr(e, "dy")?.let { len(it, vbH) } ?: 0.0
         fun run(node: Node, s: St) {
             when (node) {
                 is Text -> {
-                    val t = node.data.replace(Regex("\\s+"), " ").let { if (node.previousSibling == null) it.trimStart() else it }.let { if (node.nextSibling == null) it.trimEnd() else it }
+                    val t = node.data.collapseWs().let { if (node.previousSibling == null) it.trimStart() else it }.let { if (node.nextSibling == null) it.trimEnd() else it }
                     if (t.isEmpty()) return
                     val font = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, false)
                     val w = measurer.width(t, font)
@@ -268,8 +268,8 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 is Element -> {
                     if (node.localName != "tspan" && node.localName != "textPath" && node.localName != "a") return
                     val s2 = s.copy(); applyStyle(node, s2)
-                    attr(node, "x")?.let { x = len(it.split(Regex("[\\s,]+")).first(), vbW) }
-                    attr(node, "y")?.let { y = len(it.split(Regex("[\\s,]+")).first(), vbH) }
+                    attr(node, "x")?.let { x = len(it.splitWsComma().first(), vbW) }
+                    attr(node, "y")?.let { y = len(it.splitWsComma().first(), vbH) }
                     attr(node, "dx")?.let { x += len(it, vbW) }; attr(node, "dy")?.let { y += len(it, vbH) }
                     for (c in node.children) run(c, s2)
                 }
@@ -280,8 +280,8 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     }
 
     private fun applyTransform(g: Gfx, t: String) {
-        for (m in Regex("([a-zA-Z]+)\\s*\\(([^)]*)\\)").findAll(t)) {
-            val a = m.groupValues[2].trim().split(Regex("[\\s,]+")).mapNotNull { it.toDoubleOrNull() }
+        for (m in SVG_FN.findAll(t)) {
+            val a = m.groupValues[2].trim().splitWsComma().mapNotNull { it.toDoubleOrNull() }
             when (m.groupValues[1]) {
                 "translate" -> g.translate(a.getOrElse(0) { 0.0 }, a.getOrElse(1) { 0.0 })
                 "scale" -> { val sx = a.getOrElse(0) { 1.0 }; g.concat(sx, 0.0, 0.0, a.getOrElse(1) { sx }, 0.0, 0.0) }
@@ -368,3 +368,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         }
     }
 }
+
+private fun String.splitWsComma() = app.palladium.engine.css.Scan.splitWsComma(this)
+private fun String.collapseWs() = app.palladium.engine.css.Scan.collapseWs(this)
+private val SVG_FN = Regex("([a-zA-Z]+)\\s*\\(([^)]*)\\)")

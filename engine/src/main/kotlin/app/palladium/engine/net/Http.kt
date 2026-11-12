@@ -73,7 +73,7 @@ class CookieJar {
     }
 
     private fun parseDate(s: String): Long? = try {
-        java.time.ZonedDateTime.parse(s.replace('-', ' ').replace(Regex("\\s+"), " ").let { it }, java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)).toInstant().toEpochMilli()
+        java.time.ZonedDateTime.parse(s.replace('-', ' ').replace(WS_RUN, " ").let { it }, java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)).toInstant().toEpochMilli()
     } catch (e: Exception) { try { java.time.ZonedDateTime.parse(s, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() } catch (e2: Exception) { null } }
 }
 
@@ -87,7 +87,7 @@ object Charsets {
         if (name.isEmpty() && (contentType.contains("html") || contentType.isEmpty())) {
             // sniff <meta charset>
             val head = String(body, 0, minOf(body.size, 4096), kotlin.text.Charsets.ISO_8859_1).lowercase()
-            val m = Regex("<meta[^>]+charset\\s*=\\s*[\"']?([a-z0-9_\\-]+)").find(head)
+            val m = META_CHARSET.find(head)
             if (m != null) name = m.groupValues[1]
         }
         if (name.isEmpty()) name = if (looksUtf8(body)) "utf-8" else "windows-1252"
@@ -220,7 +220,7 @@ object DataUrl {
         val data = if (comma < 0) "" else url.substring(comma + 1)
         val b64 = meta.endsWith(";base64")
         val mime = meta.removeSuffix(";base64").ifEmpty { "text/plain;charset=US-ASCII" }
-        val bytes = if (b64) java.util.Base64.getMimeDecoder().decode(percentDecode(data).toString(kotlin.text.Charsets.ISO_8859_1).replace(Regex("\\s"), "")) else percentDecode(data)
+        val bytes = if (b64) java.util.Base64.getMimeDecoder().decode(percentDecode(data).toString(kotlin.text.Charsets.ISO_8859_1).replace(WS_ONE, "")) else percentDecode(data)
         return Response(url, 200, mapOf("content-type" to listOf(mime)), bytes)
     }
     fun percentDecode(s: String): ByteArray {
@@ -237,3 +237,7 @@ object DataUrl {
         return out.toByteArray()
     }
 }
+
+private val WS_RUN = Regex("\\s+")
+private val WS_ONE = Regex("\\s")
+private val META_CHARSET = Regex("<meta[^>]+charset\\s*=\\s*[\"']?([a-z0-9_\\-]+)")

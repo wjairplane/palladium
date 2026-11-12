@@ -203,9 +203,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     }
 
     private fun svgSize(svg: Element): Pair<Double, Double> {
-        val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-        val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 24.0
-        val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 24.0
+        val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleOrNull() }
+        val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 24.0
+        val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 24.0
         return w to h
     }
 
@@ -627,7 +627,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             "linear-gradient" -> {
                 var angle = gr.angleDeg
                 gr.toCorner?.let { c ->
-                    val parts = c.split(Regex("\\s+")).toSet()
+                    val parts = Scan.words(c).toSet()
                     angle = when {
                         parts == setOf("top") -> 0.0; parts == setOf("right") -> 90.0; parts == setOf("bottom") -> 180.0; parts == setOf("left") -> 270.0
                         else -> {
@@ -727,7 +727,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         g.concat(m[0], m[1], m[2], m[3], m[4], m[5])
     }
 
-    private fun filterFns(f: String): List<Pair<String, String>> = if (f == "none") emptyList() else Regex("([a-z-]+)\\(([^)]*)\\)").findAll(f).map { it.groupValues[1] to it.groupValues[2].trim() }.toList()
+    private fun filterFns(f: String): List<Pair<String, String>> = if (f == "none") emptyList() else Scan.calls(f, dash = true).map { it.name to it.args.trim() }.toList()
     private fun amount(v: String, def: Double): Double = if (v.isEmpty()) def else if (v.endsWith("%")) (v.dropLast(1).toDoubleOrNull() ?: def * 100) / 100 else v.toDoubleOrNull() ?: def
     private fun filterOpacity(f: String): Double = filterFns(f).filter { it.first == "opacity" }.fold(1.0) { acc, p -> acc * amount(p.second, 1.0).coerceIn(0.0, 1.0) }
     private fun filterBlur(f: String): Double = filterFns(f).firstOrNull { it.first == "blur" }?.second?.removeSuffix("px")?.toDoubleOrNull() ?: 0.0
@@ -951,7 +951,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             g.restore(); return
         }
         val idx = e.selectedIndex ?: opts2.indexOfFirst { it.hasAttribute("selected") }.let { if (it < 0) 0 else it }
-        val label = opts2.getOrNull(idx)?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+        val label = opts2.getOrNull(idx)?.textContent?.trim()?.let { Scan.collapseWs(it) } ?: ""
         g.save(); g.clipRect(cx, cy, cw - 16, ch)
         g.drawText(label, cx + 4, cy + (ch - (measurer.ascent(font) + measurer.descent(font))) / 2 + measurer.ascent(font), font, s.color)
         g.restore()

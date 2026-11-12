@@ -129,8 +129,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun resolveInput(input: String): String {
         val t = input.trim()
         if (t.isEmpty()) return "about:blank"
-        if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(t) && !t.contains(' ') && (t.startsWith("http:") || t.startsWith("https:") || t.startsWith("about:") || t.startsWith("data:") || t.startsWith("file:") || t.contains("://"))) return t
-        val looksLikeHost = !t.contains(' ') && (Regex("^[^\\s/]+\\.[a-zA-Z]{2,}(:\\d+)?(/.*)?$").matches(t) || t.startsWith("localhost") || Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+").containsMatchIn(t))
+        if (SCHEME.containsMatchIn(t) && !t.contains(' ') && (t.startsWith("http:") || t.startsWith("https:") || t.startsWith("about:") || t.startsWith("data:") || t.startsWith("file:") || t.contains("://"))) return t
+        val looksLikeHost = !t.contains(' ') && (HOSTISH.matches(t) || t.startsWith("localhost") || IPV4.containsMatchIn(t))
         if (looksLikeHost) return "https://$t"
         return searchTemplate.replace("%s", URLEncoder.encode(t, "UTF-8"))
     }
@@ -404,3 +404,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun close() { generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
     private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
 }
+
+private val SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
+private val HOSTISH = Regex("^[^\\s/]+\\.[a-zA-Z]{2,}(:\\d+)?(/.*)?$")
+private val IPV4 = Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+")

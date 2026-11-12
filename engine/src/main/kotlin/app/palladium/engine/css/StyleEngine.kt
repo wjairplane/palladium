@@ -3,6 +3,8 @@ package app.palladium.engine.css
 import app.palladium.engine.dom.*
 
 object MediaEval {
+    private val MEDIA_TYPE = Regex("^([a-z-]+)\\s*")
+    private val MEDIA_RANGE = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution|device-width|device-height|device-aspect-ratio|color|monochrome|color-index)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$")
     fun matches(query: String, env: Env): Boolean {
         val q = query.trim().lowercase()
         if (q.isEmpty() || q == "all") return true
@@ -18,7 +20,7 @@ object MediaEval {
         var type = true
         val conds = ArrayList<String>()
         var rest = q
-        val m = Regex("^([a-z-]+)\\s*").find(rest)
+        val m = MEDIA_TYPE.find(rest)
         if (m != null && m.groupValues[1] !in setOf("and", "or", "not")) {
             type = when (m.groupValues[1]) { "screen", "all" -> true; "print", "speech", "tty", "tv", "projection", "handheld", "braille", "embossed", "aural" -> false; else -> false }
             rest = rest.substring(m.range.last + 1).trim()
@@ -63,7 +65,7 @@ object MediaEval {
         c = c.substring(1, c.lastIndexOf(')')).trim()
         if (c.startsWith("(") || c.startsWith("not ")) return evalItems(splitLogic(c), env)
         // range syntax: width >= 600px, 400px <= width <= 800px
-        val range = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution|device-width|device-height|device-aspect-ratio|color|monochrome|color-index)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$").find(c)
+        val range = if (c.indexOf('<') < 0 && c.indexOf('>') < 0 && c.indexOf('=') < 0) null else MEDIA_RANGE.find(c)
         if (range != null && (range.groupValues[1].isNotEmpty() || range.groupValues[5].isNotEmpty())) {
             val feat = range.groupValues[3]
             val cur = featureValue(feat, env)
@@ -162,14 +164,14 @@ class StyleEngine(var env: Env) {
 
     /** origin: 0 = UA, 1 = author. */
     fun add(sheet: Stylesheet, origin: Int, media: String = "") {
-        if (media.isNotBlank() && !MediaEval.matches(media, env)) return
+        if (media.isNotBlank() && !media(media)) return
         addRules(sheet.rules, origin)
     }
 
     private fun addRules(rules: List<Rule>, origin: Int) {
         for (r in rules) when (r) {
             is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++))
-            is MediaRule -> if (MediaEval.matches(r.query, env)) addRules(r.rules, origin)
+            is MediaRule -> if (media(r.query)) addRules(r.rules, origin)
             is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin)
             is LayerRule -> addRules(r.rules, origin)
             is FontFaceRule -> fontFaces.add(r)
@@ -178,13 +180,19 @@ class StyleEngine(var env: Env) {
         }
     }
 
+    /** Media queries answered once each per engine (its environment doesn't change): a page has hundreds of `@media` rules and few distinct queries. */
+    private val mediaMemo = HashMap<String, Boolean>()
+    private fun media(q: String) = mediaMemo.getOrPut(q) { MediaEval.matches(q, env) }
+
     fun pendingImports(): List<ImportRule> = imports.toList().also { imports.clear() }
 
-    private fun supports(c: String): Boolean {
+    /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
+    private fun supports(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
+    private fun supportsNow(c: String): Boolean {
         val t = c.trim().lowercase()
         if (t.startsWith("not ")) return !supports(t.substring(4))
         if (t.startsWith("selector(")) return true
-        val parts = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)").findAll(t).toList()
+        val parts = SUPPORTS_DECL.findAll(t).toList()
         if (parts.isEmpty()) return false
         val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
         return if (t.contains(" or ")) ok.any { it } else ok.all { it }
@@ -529,12 +537,12 @@ class StyleEngine(var env: Env) {
         val ix = Index()
         fun rules(l: List<Rule>) { for (r in l) when (r) {
             is StyleRule -> for (x in r.selectors) if (x.pseudoElement == null) put(ix, Indexed(x, r, 1, 0))
-            is MediaRule -> if (MediaEval.matches(r.query, env)) rules(r.rules)
+            is MediaRule -> if (media(r.query)) rules(r.rules)
             is SupportsRule -> if (supports(r.cond)) rules(r.rules)
             is LayerRule -> rules(r.rules)
             else -> {}
         } }
-        for ((sh, media) in added) if (media.isBlank() || MediaEval.matches(media, env)) rules(sh.rules)
+        for ((sh, media) in added) if (media.isBlank() || media(media)) rules(sh.rules)
         val plain = MatchContext(ctx.hover, ctx.active, ctx.focus)
         return { e ->
             fun any(l: List<Indexed>?) = l != null && l.any { it.sel.matches(e, plain) }
@@ -559,6 +567,8 @@ class StyleEngine(var env: Env) {
     }
 
     companion object {
+        private val SUPPORTS_MEMO = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        private val SUPPORTS_DECL = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)")
         private const val MAX_HAS_WALK = 20000
         private const val MAX_SHARED = 50000
         private val ALL = setOf("*")

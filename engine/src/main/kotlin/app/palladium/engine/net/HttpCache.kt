@@ -143,7 +143,7 @@ class HttpCache(var memBytes: Long = 24L shl 20) {
             val cc = header(h, "cache-control")?.lowercase() ?: ""
             if ("no-cache" in cc) return 0
             val age = (header(h, "age")?.trim()?.toLongOrNull() ?: 0) * 1000
-            Regex("(?:^|[,\\s])max-age\\s*=\\s*\"?(\\d+)").find(cc)?.let { return maxOf(0, it.groupValues[1].toLong().coerceAtMost(Int.MAX_VALUE.toLong()) * 1000 - age) }
+            MAX_AGE.find(cc)?.let { return maxOf(0, it.groupValues[1].toLong().coerceAtMost(Int.MAX_VALUE.toLong()) * 1000 - age) }
             val date = header(h, "date")?.let { parseDate(it) } ?: now
             header(h, "expires")?.let { ex -> return maxOf(0, (parseDate(ex) ?: 0) - date) }
             header(h, "last-modified")?.let { parseDate(it) }?.let { lm -> return ((date - lm) / 10).coerceIn(0, 7L * 24 * 3600 * 1000) }
@@ -153,3 +153,5 @@ class HttpCache(var memBytes: Long = 24L shl 20) {
         fun parseDate(s: String): Long? = try { java.time.ZonedDateTime.parse(s.trim(), java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() } catch (e: Exception) { null }
     }
 }
+
+private val MAX_AGE = Regex("(?:^|[,\\s])max-age\\s*=\\s*\"?(\\d+)")

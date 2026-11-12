@@ -156,8 +156,8 @@ object CssParser {
                 var value = until(';', '}').trim()
                 if (!eof() && s[i] == ';') i++
                 var important = false
-                val m = Regex("!\\s*important\\s*$", RegexOption.IGNORE_CASE).find(value)
-                if (m != null) { important = true; value = value.substring(0, m.range.first).trim() }
+                val bang = Scan.importantAt(value)
+                if (bang >= 0) { important = true; value = value.substring(0, bang).trim() }
                 val prop = head.trim()
                 if (prop.isEmpty()) continue
                 out.add(Declaration(if (prop.startsWith("--")) prop else prop.lowercase(), value, important))

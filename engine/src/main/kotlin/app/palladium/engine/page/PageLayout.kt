@@ -95,7 +95,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         for (e in sequenceOf(root) + root.descendants()) {
             if (e.isHtml("style")) out.add(parse(e.textContent) to (e.getAttribute("media") ?: ""))
             else if (e.isHtml("link")) {
-                val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
+                val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
                 if ("stylesheet" !in rel || "alternate" in rel || e.hasAttribute("disabled")) continue
                 val href = e.getAttribute("href") ?: continue
                 page.cssCache[UrlUtil.resolve(page.doc.url, href.trim())]?.let { out.add(it to (e.getAttribute("media") ?: "")) }
