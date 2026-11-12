@@ -123,7 +123,6 @@ object DateBuiltins {
 
     fun install(r: Realm) = with(r) {
         val P = JSObject(objectProto)
-        dateProto = P
         val D = ctor("Date", 7, P) { _, a, nt ->
             if (nt == null) return@ctor dateString(currentTimeMillis()) + " " + timeString(currentTimeMillis())
             val t: Double = when (a.size) {
@@ -205,7 +204,6 @@ object DateBuiltins {
         }
         P.props[symToPrimitive]!!.flags = PC
     }
-    lateinit var dateProto: JSObject
 }
 
 private val PAREN_NOTE = Regex("\\(.*?\\)")

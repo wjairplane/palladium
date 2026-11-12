@@ -128,8 +128,8 @@ object StringBuiltins {
             method(P, n, if (attr.isEmpty()) 0 else 1) { t, a, _ -> val s = str(t, n); if (attr.isEmpty()) "<$tag>$s</$tag>" else "<$tag $attr=\"${JS.toString(a.arg(0)).replace("\"", "&quot;")}\">$s</$tag>" }
     }
 
-    private val protos = java.util.WeakHashMap<Realm, JSObject>()
-    private val Realm.stringIterProto: JSObject get() = protos.getOrPut(this) { JSObject(iteratorProto) }
+    // per-realm state lives in the realm: a static WeakHashMap<Realm, JSObject> never let go of the realm (its value reaches the realm through its native functions), so every page's whole object graph stayed alive
+    private val Realm.stringIterProto: JSObject get() = slots.getOrPut("stringIterProto") { JSObject(iteratorProto) } as JSObject
 
     /** GetSubstitution for replacement patterns. */
     fun substitution(matched: String, str: String, pos: Int, caps: List<Any?>, groups: JSObject?, rep: String): String {
