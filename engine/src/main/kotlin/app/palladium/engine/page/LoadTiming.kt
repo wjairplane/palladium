@@ -40,6 +40,6 @@ class LoadTiming {
     fun line(totalMs: Long, url: String = ""): String = "load: net $netMs ms, parse $parseMs ms, styles $stylesMs ms, scripts $scriptsMs ms " +
         "($forcedLayouts forced layouts $forcedLayoutMs ms, $scriptFetchWaitMs ms waiting for script downloads), images $imagesMs ms, layout $layoutMs ms" +
         (if (firstShownMs > 0) ", first shown at $firstShownMs ms (its layout $earlyLayoutMs ms)" else "") +
-        (if (firstContentMs > 0) ", first content painted at $firstContentMs ms" else "") + ", total $totalMs ms" +
+        (if (firstContentMs > 0) ", first content painted at $firstContentMs ms" else "") + ", total $totalMs ms, ${Memory.heap()}" +
         (if (url.isNotEmpty()) ", url ${LogUrl.plain(url)}" else "")
 }

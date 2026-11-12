@@ -46,6 +46,7 @@ class AndroidMeasurer : TextMeasurer {
     override fun ascent(font: FontSpec) = cache.metrics(font)[0]
     override fun descent(font: FontSpec) = cache.metrics(font)[1]
     override fun xHeight(font: FontSpec): Double = font.size * 0.52
+    override fun trim() { cache.clear() }
 }
 
 class AndroidPlatform : Platform {

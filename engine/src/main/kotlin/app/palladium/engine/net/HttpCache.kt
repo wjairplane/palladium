@@ -56,6 +56,9 @@ class HttpCache(var memBytes: Long = 24L shl 20) {
         return e
     }
 
+    /** Forgets the entries held in memory (the disk copies stay). */
+    fun dropMemory() { synchronized(this) { mem.clear(); memSize = 0 } }
+
     fun clear() {
         synchronized(this) { mem.clear(); memSize = 0 }
         val d = dir ?: return
