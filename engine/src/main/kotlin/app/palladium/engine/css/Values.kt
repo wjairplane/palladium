@@ -35,9 +35,15 @@ sealed class Len {
     }
 
     companion object {
-        val ZERO = Abs(0.0)
+        /**
+         * Not a field of Len's own static initializer: creating an Abs there made Len's initialization wait for Abs's while a thread
+         * initializing Abs waits for its superclass Len, a class-initialization deadlock when the layout and script threads first
+         * touch lengths at the same moment (it froze a cold desktop load for good). [Zero] is initialized on first use, after Len.
+         */
+        val ZERO: Abs get() = Zero.v
         fun px(v: Double) = Abs(v)
     }
+    private object Zero { val v = Abs(0.0) }
 }
 
 object Color {
