@@ -119,6 +119,12 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     val childElements: List<Element> get() = children.filterIsInstance<Element>()
 
+    // fixed-arity forms first: a vararg call allocates its array, and layout asks this several times per element
+    fun isHtml(a: String) = namespace == HTML_NS && localName == a
+    fun isHtml(a: String, b: String) = namespace == HTML_NS && (localName == a || localName == b)
+    fun isHtml(a: String, b: String, c: String) = namespace == HTML_NS && (localName == a || localName == b || localName == c)
+    fun isHtml(a: String, b: String, c: String, d: String) = namespace == HTML_NS && (localName == a || localName == b || localName == c || localName == d)
+    fun isHtml(a: String, b: String, c: String, d: String, e: String) = namespace == HTML_NS && (localName == a || localName == b || localName == c || localName == d || localName == e)
     fun isHtml(vararg names: String) = namespace == HTML_NS && localName in names
 
     override fun cloneNode(deep: Boolean): Node {

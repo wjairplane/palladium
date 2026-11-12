@@ -58,7 +58,7 @@ class Selector(val compounds: List<Compound>) {
 
     fun matches(e: Element, ctx: MatchContext = MatchContext.NONE): Boolean {
         val f = ctx.ancestors
-        if (f != null && f.top === e) for (k in ancestorKeys) if (!f.mayContain(k)) return false
+        if (f != null && f.top === e) for (k in ancestorKeys.indices) if (!f.mayContain(ancestorKeys[k])) return false
         return matchFrom(compounds.size - 1, e, ctx)
     }
 
@@ -99,7 +99,8 @@ class Selector(val compounds: List<Compound>) {
         }
 
         fun matchCompound(parts: List<Simple>, e: Element, ctx: MatchContext): Boolean {
-            for (p in parts) {
+            for (pi in parts.indices) {   // indices, not an iterator: this runs for every selector tried on every element
+                val p = parts[pi]
                 val ok = when (p) {
                     // HTML names are lower case already: the case-insensitive compare only for one of the same length
                     is Simple.Type -> if (e.namespace == Element.HTML_NS) e.localName == p.lower || e.localName.length == p.name.length && e.localName.equals(p.name, ignoreCase = true) else e.localName == p.name
@@ -143,9 +144,9 @@ class Selector(val compounds: List<Compound>) {
             "nth-last-child" -> nth(p, position(e, false, true))
             "nth-of-type" -> nth(p, position(e, true, false))
             "nth-last-of-type" -> nth(p, position(e, true, true))
-            "empty" -> e.children.none { it is Element || (it is app.palladium.engine.dom.Text && it.data.isNotEmpty()) }
-            "not" -> p.inner?.none { it.matches(e, ctx) } ?: true
-            "is", "where", "matches", "-webkit-any", "-moz-any" -> p.inner?.any { it.matches(e, ctx) } ?: false
+            "empty" -> { var empty = true; val ch = e.children; for (k in ch.indices) { val c = ch[k]; if (c is Element || (c is app.palladium.engine.dom.Text && c.data.isNotEmpty())) { empty = false; break } }; empty }
+            "not" -> p.inner?.let { l -> var none = true; for (k in l.indices) if (l[k].matches(e, ctx)) { none = false; break }; none } ?: true
+            "is", "where", "matches", "-webkit-any", "-moz-any" -> p.inner?.let { l -> var any = false; for (k in l.indices) if (l[k].matches(e, ctx)) { any = true; break }; any } ?: false
             "has" -> p.inner?.any { s -> val c = ctx.withoutAncestors(); c.has?.let { m -> m.descendantMatches(s, e, c) } ?: e.descendants().any { s.matches(it, c) } } ?: false
             "link", "any-link" -> e.isHtml("a", "area") && e.hasAttribute("href")
             "checked" -> e.isHtml("input") && (e.checked ?: e.hasAttribute("checked")) || e.isHtml("option") && e.hasAttribute("selected")
