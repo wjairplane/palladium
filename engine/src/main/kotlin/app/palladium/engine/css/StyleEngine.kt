@@ -197,25 +197,72 @@ class StyleEngine(var env: Env) {
     /** `:has()` in the compound an element is matched as (its style then depends on its descendants), or in one for its ancestors or siblings. */
     var hasInSubject = false; private set
     var hasInAncestor = false; private set
-    private fun noteSelector(x: Selector, subject: Boolean = true) {
+    /** Some `:has()` argument has more than one compound. */
+    private var hasComplexArgument = false
+    /**
+     * Invalidation sets, as browsers keep them, for [restyle]. For each token ("c:" class, "i:" id, "a:" attribute name, including the
+     * attributes pseudo-classes such as `:disabled` or `:link` read) that some selector tests on an ancestor of the element it styles:
+     * the keys of those selectors' subjects ("c:", "i:", "t:" type, "*" anything). Changing such a token on an element restyles its
+     * descendants with one of those keys (all of them for "*"); any other attribute change restyles only the element itself, its
+     * descendants following only if its style changed. [siblingTokens]: tokens tested on an earlier sibling (`.a + .b`).
+     */
+    private val tokenSubjects = HashMap<String, HashSet<String>>()
+    private val siblingTokens = HashSet<String>()
+    /** Subjects of selectors that look at siblings for an ancestor's sake (`li:first-child a`, `.a + .b .c`): restyled under a sibling whose position changed. */
+    private val siblingSubjects = HashSet<String>()
+    private fun noteSelector(x: Selector, subject: Boolean = true, sibling: Boolean = false, key: String = subjectKey(x)) {
         for ((i, c) in x.compounds.withIndex()) {
-            val isSubject = subject && i == x.compounds.size - 1
-            if (c.comb == Comb.NEXT || c.comb == Comb.SUBSEQUENT) siblingSensitive = true
-            for (p in c.parts) if (p is Simple.Pseudo) {
+            val last = i == x.compounds.size - 1
+            val isSubject = subject && last
+            val leftOfSibling = !last && x.compounds[i + 1].comb.let { it == Comb.NEXT || it == Comb.SUBSEQUENT }
+            val sib = sibling || leftOfSibling
+            if (c.comb == Comb.NEXT || c.comb == Comb.SUBSEQUENT) { siblingSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+            fun token(t: String) { if (!isSubject) tokenSubjects.getOrPut(t) { HashSet() }.add(key); if (sib) siblingTokens.add(t) }
+            for (p in c.parts) {
+                when (p) { is Simple.Class -> token("c:" + p.cls); is Simple.Id -> token("i:" + p.id); is Simple.Attr -> token("a:" + p.name.lowercase()); else -> {} }
+                if (p !is Simple.Pseudo) continue
                 when (p.name) {
-                    "first-child", "nth-child", "first-of-type", "nth-of-type" -> siblingSensitive = true
-                    "last-child", "only-child", "last-of-type", "only-of-type" -> lastSensitive = true
-                    "nth-last-child", "nth-last-of-type" -> nthLastSensitive = true
-                    "has" -> if (isSubject) hasInSubject = true else hasInAncestor = true
+                    "first-child", "nth-child", "first-of-type", "nth-of-type" -> { siblingSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "last-child", "only-child", "last-of-type", "only-of-type" -> { lastSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "nth-last-child", "nth-last-of-type" -> { nthLastSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "has" -> { if (isSubject) hasInSubject = true else hasInAncestor = true; if (p.inner?.any { it.compounds.size > 1 } != false) hasComplexArgument = true }
+                    in ATTR_PSEUDOS -> for (a in ATTR_PSEUDOS[p.name]!!) token("a:$a")
                 }
-                if (p.name != "has") p.inner?.forEach { noteSelector(it, isSubject) }
+                if (p.name != "has") p.inner?.forEach { noteSelector(it, isSubject, sib, key) }
             }
         }
+    }
+    private fun subjectKey(x: Selector): String {
+        val parts = x.compounds.last().parts
+        parts.firstNotNullOfOrNull { it as? Simple.Id }?.let { return "i:" + it.id }
+        parts.firstNotNullOfOrNull { it as? Simple.Class }?.let { return "c:" + it.cls }
+        parts.firstNotNullOfOrNull { it as? Simple.Type }?.let { return "t:" + it.lower }
+        return "*"
+    }
+    /** Whether [e] has one of [keys] (see [tokenSubjects]). */
+    private fun hasKey(e: Element, keys: Set<String>): Boolean {
+        if ("t:" + e.localName in keys || e.namespace != Element.HTML_NS && "t:" + e.localName.lowercase() in keys) return true
+        if (e.id.isNotEmpty() && "i:" + e.id in keys) return true
+        for (c in e.classList) if ("c:$c" in keys) return true
+        return false
+    }
+    /** The subject keys whose style the attribute change [k] of [changes] can alter below the element (null: none), and whether it can alter later siblings. */
+    private fun attrReach(changes: Document.StyleChanges, k: Int): Pair<Set<String>?, Boolean> {
+        val e = changes.attrs[k]; val name = changes.attrNames[k]; val old = changes.attrOld[k]
+        if (name.isEmpty()) return ALL to true   // a control's state: `:checked` and the like, wherever they are
+        val toks = ArrayList<String>(4); toks.add("a:$name")
+        if (name == "class") { val now = e.classList; val before = old?.let { splitClasses(it) } ?: emptyList(); for (c in now) if (c !in before) toks.add("c:$c"); for (c in before) if (c !in now) toks.add("c:$c") }
+        if (name == "id") { if (old != null) toks.add("i:$old"); toks.add("i:" + e.id) }
+        var keys: HashSet<String>? = null
+        for (t in toks) tokenSubjects[t]?.let { (keys ?: HashSet<String>().also { keys = it }).addAll(it) }
+        return keys to toks.any { it in siblingTokens }
     }
 
     private fun index(ix: Indexed) {
         noteSelector(ix.sel)
-        val t = if (ix.sel.pseudoElement != null) pseudos else main
+        put(if (ix.sel.pseudoElement != null) pseudos else main, ix)
+    }
+    private fun put(t: Index, ix: Indexed) {
         t.size++
         val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
         val last = ix.sel.compounds.last().parts
@@ -389,7 +436,7 @@ class StyleEngine(var env: Env) {
      * `:has()`: the last pass's answers are kept and those a change may alter asked again (an ancestor whose answer changed is
      * restyled with its subtree). Null when that would walk too much: the caller restyles everything. [restyled] counts matched elements.
      */
-    fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges): MutableMap<Element, ComputedStyle>? {
+    fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges, newRules: ((Element) -> Boolean)? = null): MutableMap<Element, ComputedStyle>? {
         val subtree = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         val self = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         fun allChildren(p: Node) { for (c in p.children) if (c is Element) subtree.add(c) }
@@ -397,29 +444,44 @@ class StyleEngine(var env: Env) {
         fun prevElement(p: Node, i: Int): Element? { for (k in minOf(i, p.children.size) - 1 downTo 0) { val x = p.children[k]; if (x is Element) return x }; return null }
         fun nextElement(p: Node, i: Int): Element? { for (k in i until p.children.size) { val x = p.children[k]; if (x is Element) return x }; return null }
         /** Children of [p] before index [before] and from index [from] on are its old neighbours of a child added or removed there. */
+        /** Restyle [x]'s descendants that have one of [keys] (all of them for "*"). */
+        fun below(x: Element, keys: Set<String>) {
+            if ("*" in keys) { subtree.add(x); return }
+            for (d in x.descendants()) if (hasKey(d, keys)) self.add(d)
+        }
+        // neighbours whose own match may change, and below them what looks at siblings for an ancestor's sake
+        fun mark(x: Element) { self.add(x); if (siblingSubjects.isNotEmpty()) below(x, siblingSubjects) }
         fun around(p: Node, before: Int, from: Int) {
             if (p is Element) self.add(p)
-            if (nthLastSensitive) { allChildren(p); return }
-            if (siblingSensitive) for (k in from until p.children.size) { val x = p.children[k]; if (x is Element) subtree.add(x) }
-            if (lastSensitive) { prevElement(p, before)?.let { subtree.add(it) }; nextElement(p, from)?.let { subtree.add(it) } }   // :last-child, :only-child
+            if (nthLastSensitive) { for (c in p.children) if (c is Element) mark(c); return }
+            if (siblingSensitive) for (k in from until p.children.size) { val x = p.children[k]; if (x is Element) mark(x) }
+            if (lastSensitive) { prevElement(p, before)?.let { mark(it) }; nextElement(p, from)?.let { mark(it) } }   // :last-child, :only-child
         }
-        for (e in changes.attrs) { subtree.add(e); if (siblingSensitive) following(e) }
+        for ((k, e) in changes.attrs.withIndex()) {
+            val (keys, sib) = attrReach(changes, k)
+            self.add(e); if (keys != null) below(e, keys)
+            if (sib && siblingSensitive) following(e)
+        }
         for (c in changes.inserted) {
             val p = c.parent ?: continue
             if (c !is Element) { allChildren(p); continue }   // a fragment or the like: everything there
             subtree.add(c)
-            val i = p.children.indexOf(c)
+            val i = c.indexIn(p)
             around(p, i, i + 1)
         }
         for ((k, p) in changes.removed.withIndex()) { val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
         for (p in changes.textChanged) if (p is Element) self.add(p)
+        // sheets added since [old] (see [adopting]): the elements their rules match
+        if (newRules != null) doc.documentElement?.let { r -> self.add(r); for (d in r.descendants()) if (newRules(d)) self.add(d) }
         val memo = hasMemo ?: HasMemo()
         val base = ctx
         if (hasInSubject || hasInAncestor) {
             // `:has()` answers of the last pass are kept; those a change may alter are taken out: every element in a changed element's
             // subtree, and its ancestors, which are asked again: an ancestor whose answer changed is restyled with its subtree
             var walked = 0
-            for (e in changes.attrs) for (d in sequenceOf(e) + e.descendants()) { memo.forget(d); if (++walked > MAX_HAS_WALK) return null }
+            // with combinators in an argument (`:has(.a .b)`), whether a descendant matches can depend on a changed element above it
+            if (hasComplexArgument) for (e in changes.attrs) for (d in sequenceOf(e) + e.descendants()) { memo.forget(d); if (++walked > MAX_HAS_WALK) return null }
+            else for (e in changes.attrs) memo.forget(e)
             val ancestors = java.util.LinkedHashSet<Element>()
             fun up(n: Node?) { var a = n; while (a is Element) { ancestors.add(a); a = a.parent } }
             for (e in changes.attrs) up(e.parent); for (c in changes.inserted) up(c.parent); for (p in changes.removed) up(p); for (p in changes.textChanged) up(p)
@@ -442,7 +504,7 @@ class StyleEngine(var env: Env) {
                 pseudoMemo.remove(e)
                 val n = computeStyle(e, parent, null) ?: return
                 restyled++
-                if (o != null && parentKept && n.raw == o.raw && n.customProps == o.customProps) { cs = o; kept = true } else { cs = n; kept = false }
+                if (o != null && parentKept && (n === o || n.raw == o.raw) && n.customProps == o.customProps) { cs = o; kept = true } else { cs = n; kept = false }
             }
             map[e] = cs
             if (cs.display == "none") return
@@ -455,6 +517,30 @@ class StyleEngine(var env: Env) {
     }
     /** The last pass's `:has()` answers, for [restyle]. */
     private var hasMemo: HasMemo? = null
+
+    /**
+     * For a pass after stylesheets were added to the list: this engine has all of them; [prev] styled the document with the others.
+     * Takes over its `:has()` answers (they depend on the DOM, not on the sheets) and returns a test for [restyle]'s newRules: whether
+     * a rule of the [added] sheets matches an element (only those are matched again; pseudo-element rules are left out, since this
+     * engine computes every pseudo-element style anew).
+     */
+    fun adopting(prev: StyleEngine, added: List<Pair<Stylesheet, String>>): (Element) -> Boolean {
+        hasMemo = prev.hasMemo
+        val ix = Index()
+        fun rules(l: List<Rule>) { for (r in l) when (r) {
+            is StyleRule -> for (x in r.selectors) if (x.pseudoElement == null) put(ix, Indexed(x, r, 1, 0))
+            is MediaRule -> if (MediaEval.matches(r.query, env)) rules(r.rules)
+            is SupportsRule -> if (supports(r.cond)) rules(r.rules)
+            is LayerRule -> rules(r.rules)
+            else -> {}
+        } }
+        for ((sh, media) in added) if (media.isBlank() || MediaEval.matches(media, env)) rules(sh.rules)
+        val plain = MatchContext(ctx.hover, ctx.active, ctx.focus)
+        return { e ->
+            fun any(l: List<Indexed>?) = l != null && l.any { it.sel.matches(e, plain) }
+            (e.id.isNotEmpty() && any(ix.byId[e.id])) || e.classList.any { any(ix.byClass[it]) } || any(ix.byTag[e.localName]) || any(ix.universal)
+        }
+    }
     /** Elements [restyle] matched selectors for (the rest kept their styles). */
     var restyled = 0; private set
 
@@ -475,6 +561,11 @@ class StyleEngine(var env: Env) {
     companion object {
         private const val MAX_HAS_WALK = 20000
         private const val MAX_SHARED = 50000
+        private val ALL = setOf("*")
+        /** Pseudo-classes and the attributes they read (a control's live state is a change of its own: see [attrReach]). */
+        private val ATTR_PSEUDOS = mapOf("checked" to listOf("checked", "selected"), "default" to listOf("checked", "selected"), "disabled" to listOf("disabled"), "enabled" to listOf("disabled"),
+            "link" to listOf("href"), "any-link" to listOf("href"), "required" to listOf("required"), "optional" to listOf("required"), "read-only" to listOf("readonly", "disabled"),
+            "read-write" to listOf("readonly", "disabled"), "placeholder-shown" to listOf("placeholder", "value"))
         /** A shared "no style" answer (a pseudo-element without content). */
         private val NO_STYLE = ComputedStyle()
         private val INHERIT_RAW = listOf("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "clip-rule", "text-anchor", "dominant-baseline", "paint-order", "shape-rendering", "font-kerning", "text-rendering")

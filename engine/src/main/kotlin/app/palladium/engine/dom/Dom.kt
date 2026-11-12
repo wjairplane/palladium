@@ -149,7 +149,7 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 /** Class names and attribute names used in a page's selectors, and whether any declaration uses `attr()`. */
 class StyleFeatures(val classes: Set<String>, val attributes: Set<String>, val attrFunction: Boolean, val usesEmpty: Boolean = true)
 
-private fun splitClasses(s: String): List<String> {
+internal fun splitClasses(s: String): List<String> {
     var out: ArrayList<String>? = null; var i = 0; val n = s.length
     while (i < n) {
         while (i < n && s[i].isClassSpace()) i++
@@ -201,7 +201,7 @@ class Document : Node() {
     /** Bumped only by changes that can change computed styles (not text, unless a sheet uses `:empty`): styles are reused against this one. */
     @Volatile var styleVersion = 0; private set
     /** A control's checked state or value changed (`:checked`, `:placeholder-shown`). */
-    fun formStateChanged(e: Element) = styleChange { it.attrs.add(e) }
+    fun formStateChanged(e: Element) = styleChange { it.attrs.add(e); it.attrNames.add(""); it.attrOld.add(null) }
 
     /**
      * The style-relevant changes since a style pass last took them with [takeStyleChanges]: elements whose attributes (or form state)
@@ -210,13 +210,15 @@ class Document : Node() {
      */
     class StyleChanges {
         val attrs = ArrayList<Element>(); val inserted = ArrayList<Node>()
+        /** For each of [attrs]: the attribute's name (lower case; "" for a form control's state) and its value before. */
+        val attrNames = ArrayList<String>(); val attrOld = ArrayList<String?>()
         /** Parents that lost an element child, with where it was (an index into their children now). */
         val removed = ArrayList<Node>(); val removedAt = ArrayList<Int>()
         /** Parents whose text children changed (only `:empty` sees that). */
         val textChanged = ArrayList<Node>()
         var all = false
         val size get() = attrs.size + inserted.size + removed.size + textChanged.size
-        fun clear() { attrs.clear(); inserted.clear(); removed.clear(); removedAt.clear(); textChanged.clear() }
+        fun clear() { attrs.clear(); attrNames.clear(); attrOld.clear(); inserted.clear(); removed.clear(); removedAt.clear(); textChanged.clear() }
     }
     /** One list per taker (the page's layouts and its scripts' keep separate style passes), so one never takes the other's changes. */
     private val styleChanges = java.util.IdentityHashMap<Any, StyleChanges>(2)
@@ -259,7 +261,7 @@ class Document : Node() {
     }
     fun attributeChanged(e: Element, name: String, old: String? = null) {
         version++
-        if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; styleChange { it.attrs.add(e) }; attributeListener?.invoke(e, name) }
+        if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; styleChange { it.attrs.add(e); it.attrNames.add(name.lowercase()); it.attrOld.add(old) }; attributeListener?.invoke(e, name) }
         insertionHook?.attributeSet(e, name.lowercase())
     }
 

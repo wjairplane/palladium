@@ -84,11 +84,13 @@ class IncrementalRestyleTest {
         li:first-child { color: #010101 } li:last-child { color: #020202 } li:only-child { color: #030303 } li:nth-child(2n) { margin-top: 3px }
         li:nth-last-child(2) { padding-top: 4px } p:empty { height: 9px } .box:has(.flag) { color: #040404 } .box:has(.flag) .kid { color: #050505 }
         .box:has(.flag) + .after { color: #060606 } [data-x='1'] span { color: #070707 } input:checked + label { color: #080808 }
+        .hot { color: #0a0a0a; font-size: 11px } #ided span { color: #0b0b0b } li:first-child a { color: #0c0c0c } h2 + p { color: #0d0d0d }
     """
     @Test fun incrementalStylesEqualAFullPass() {
         val doc = app.palladium.engine.html.Html.parse("""<div id=top><ul id=ul><li id=l1>1</li><li id=l2>2</li><li id=l3>3</li></ul>
             <div id=box class=box><span class=kid>k</span><i id=deep><b id=f>f</b></i></div><div id=after class=after>x</div>
-            <p id=p></p><div id=s1>a</div><div id=s2>b</div><div id=s3>c</div><input id=cb type=checkbox><label>l</label><div id=dx><span>s</span></div></div>""")
+            <p id=p></p><div id=s1>a</div><div id=s2>b</div><div id=s3>c</div><input id=cb type=checkbox><label>l</label><div id=dx><span>s</span></div>
+            <div id=idbox><span>z</span></div><ol id=ol><li id=o1><a>a</a></li><li id=o2><a>b</a></li></ol><section id=sec><h2>h</h2><p id=sp>p</p></section></div>""")
         val sheets = listOf(app.palladium.engine.css.CssParser.parse(css) to "")
         val cache = StyleCache(); val stats = LayoutStats()
         fun lay() = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sheets, useEmbedded = false, styleCache = cache, stats = stats)
@@ -107,6 +109,12 @@ class IncrementalRestyleTest {
             "attribute selector" to { e("dx").setAttribute("data-x", "1") },
             "checked" to { e("cb").checked = true },
             "remove sibling a" to { e("top").removeChild(e("s1")) },
+            "subject-only class, inherited by descendants" to { e("top").setAttribute("class", "on hot") },
+            "inline style on an ancestor" to { e("top").setAttribute("style", "font-size: 20px; color: #0e0e0e") },
+            "id change" to { e("idbox").setAttribute("id", "ided") },
+            "first child of a list changes" to { e("ol").insertBefore(doc.createElement("li").also { it.appendChild(doc.createElement("a")) }, e("o1")) },
+            "h2 + p loses its h2" to { e("sec").insertBefore(doc.createElement("div"), e("sp")) },
+            "subject-only class removed" to { e("top").setAttribute("class", "on") },
         )
         lay()
         for ((what, f) in steps) {
@@ -116,5 +124,41 @@ class IncrementalRestyleTest {
             assertEquals(ref.styles.size, inc.styles.size, what)
         }
         assertTrue(stats.elementsStyled < stats.styled * 30L, "restyles were partial: ${stats.summary()}")
+    }
+
+    /** A sheet inserted among the others (as script loaders do) restyles only what its rules match, and the result equals a full pass. */
+    @Test fun aSheetAddedInTheMiddleEqualsAFullPass() {
+        val doc = app.palladium.engine.html.Html.parse("<div id=top class=list><p class=a>1</p><p class=b>2</p><span>3</span></div><ul><li>x</li><li class=b>y</li></ul>" + (1..100).joinToString("") { "<div class=filler><i>f</i></div>" })
+        fun sheet(css: String) = app.palladium.engine.css.CssParser.parse(css) to ""
+        val a = sheet(".a { color: red } li { margin-top: 2px }"); val c = sheet(".b { color: green } .a { font-size: 20px }")
+        val b = sheet(".b { color: blue; padding-left: 3px } .list > * { margin-left: 4px } ul li + li { color: #010203 } .a::before { content: 'x' }")
+        val cache = StyleCache(); val stats = LayoutStats()
+        fun lay(sh: List<Pair<app.palladium.engine.css.Stylesheet, String>>) = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sh, useEmbedded = false, styleCache = cache, stats = stats)
+        lay(listOf(a, c))
+        val before = stats.elementsStyled
+        doc.getElementById("top")!!.setAttribute("data-y", "1")
+        val inc = lay(listOf(a, b, c))
+        val ref = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = listOf(a, b, c), useEmbedded = false)
+        for ((el, cs) in ref.styles) assertEquals(cs.raw, inc.styles[el]?.raw, "<${el.localName} class=${el.className}>")
+        assertEquals(ref.styles.size, inc.styles.size)
+        assertTrue(stats.elementsStyled - before < 20, "restyled ${stats.elementsStyled - before} of ${ref.styles.size}")
+    }
+
+    /** A class no selector tests on an ancestor restyles the element alone, and its descendants only where its style changed. */
+    @Test fun aSubjectOnlyClassOnTheRootRestylesLittle() {
+        val doc = app.palladium.engine.html.Html.parse("<div id=top>" + (1..200).joinToString("") { "<p class=x$it><span>t</span></p>" } + "</div>")
+        val sheets = listOf(app.palladium.engine.css.CssParser.parse(".mark.other { outline: 1px solid red } .x1 span { color: blue } li + li { color: red }") to "")
+        val cache = StyleCache(); val stats = LayoutStats()
+        fun lay() = Pipeline.layout(doc, 400.0, 600.0, FixedMeasurer, extraSheets = sheets, useEmbedded = false, styleCache = cache, stats = stats)
+        lay()
+        val before = stats.elementsStyled
+        doc.body!!.setAttribute("class", "mark")
+        val t = lay()
+        assertEquals(1L, stats.elementsStyled - before, stats.summary())
+        assertEquals(app.palladium.engine.css.Color.parse("blue"), t.styles[doc.body!!.descendants().first { it.localName == "span" }]!!.color)
+        doc.getElementById("top")!!.insertBefore(doc.createElement("p"), doc.getElementById("top")!!.children[0])
+        lay()
+        // `li + li` looks at siblings: the later siblings are matched again, but not their subtrees
+        assertTrue(stats.elementsStyled - before - 1 in 200..205, "a sibling inserted at the start restyled ${stats.elementsStyled - before - 1}: ${stats.summary()}")
     }
 }

@@ -30,11 +30,14 @@ object Pipeline {
         try {
             if (cached != null && cached.version == v) { se = cached.engine; styles = cached.styles }
             else if (cached != null && !changes.all) cached.engine.restyle(doc, cached.styles, changes)?.let { se = cached.engine; styles = it; styledElements = cached.engine.restyled }
+            else if (cached == null && !changes.all) cache?.earlier(doc, env, extraSheets)?.let { (prev, added) ->
+                // sheets were added to the ones the last pass used (a script's <style> or <link>): restyle what their rules can reach
+                val e = newEngine(doc, env, extraSheets)
+                val keys = e.adopting(prev.engine, added)
+                e.restyle(doc, prev.styles, changes, keys)?.let { se = e; styles = it; styledElements = e.restyled }
+            }
             if (styles == null) {
-                val e = StyleEngine(env); se = e
-                if (doc.quirks) e.add(UserAgent.quirksSheet, 0)
-                if (useEmbedded) embeddedStyles(doc, e)
-                for ((s, m) in extraSheets) e.add(s, 1, m)
+                val e = newEngine(doc, env, extraSheets, useEmbedded); se = e
                 styles = e.computeTree(doc)
                 styledElements = styles.size
             }
@@ -49,6 +52,14 @@ object Pipeline {
         if (root != null) le.layout(root)
         stats?.add(styledElements, t1 - t0, t2 - t1, System.nanoTime() - t2, le)
         return RenderTree(doc, styles, root, se, le, builder.boxOf)
+    }
+
+    private fun newEngine(doc: Document, env: Env, extraSheets: List<Pair<Stylesheet, String>>, useEmbedded: Boolean = false): StyleEngine {
+        val e = StyleEngine(env)
+        if (doc.quirks) e.add(UserAgent.quirksSheet, 0)
+        if (useEmbedded) embeddedStyles(doc, e)
+        for ((s, m) in extraSheets) e.add(s, 1, m)
+        return e
     }
 
     /** CSS Overflow 3: body's overflow propagates to the viewport when the root's is visible. */
@@ -87,6 +98,18 @@ class StyleCache {
     fun get(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Entry? {
         val x = entry ?: return null
         return if (x.doc === d && sameEnv(x.env, e) && sameSheets(x.sheets, sh)) x else null
+    }
+    /**
+     * The last pass and the sheets added since, if it was made for [d] and [e] with sheets that are all in [sh], in the same order,
+     * with others in between or after (scripts insert `<style>`s among the page's). Rules keep their relative order, so an element no
+     * added rule matches keeps its style.
+     */
+    fun earlier(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Pair<Entry, List<Pair<Stylesheet, String>>>? {
+        val x = entry ?: return null
+        if (x.doc !== d || !sameEnv(x.env, e) || x.sheets.size >= sh.size) return null
+        val added = ArrayList<Pair<Stylesheet, String>>(); var i = 0
+        for (s in sh) { val o = x.sheets.getOrNull(i); if (o != null && o.first === s.first && o.second == s.second) i++ else added.add(s) }
+        return if (i == x.sheets.size) x to added else null
     }
     fun put(d: Document, v: Int, e: Env, sh: List<Pair<Stylesheet, String>>, se: StyleEngine, st: MutableMap<Element, ComputedStyle>) { entry = Entry(d, v, e, ArrayList(sh), se, st) }
     fun clear() { entry = null }
