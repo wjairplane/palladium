@@ -15,8 +15,14 @@ object Profiler {
     @Volatile var intervalMs = 15L
     /** Device and runtime facts for the report's first line (the app: model, Android version, debuggable). */
     @Volatile var describeRuntime: () -> String = { "" }
-    /** Garbage collections so far as (count, total ms), or null where the runtime doesn't say. */
+    /** Garbage collections so far as (count, total ms[, blocking count, blocking ms]), or null where the runtime doesn't say. */
     @Volatile var gcStats: () -> LongArray? = { null }
+    /** Bytes the whole process has allocated so far, or -1 where the runtime doesn't say (ART: art.gc.bytes-allocated). */
+    @Volatile var allocatedBytes: () -> Long = { -1L }
+    /** Bytes the calling thread has allocated so far, or -1 where the runtime can't say (a desktop JVM can; ART can't cheaply). */
+    @Volatile var threadAllocatedBytes: () -> Long = { -1L }
+    /** Reports left for this process: a long session of slow pages shouldn't fill the log with them. */
+    @Volatile var reportsLeft = 40
 
     private val threads = CopyOnWriteArrayList<WeakReference<Thread>>()
     private val sessions = CopyOnWriteArrayList<Session>()
@@ -31,6 +37,7 @@ object Profiler {
         internal val perThread = HashMap<String, ThreadSamples>()
         internal var ticks = 0
         internal val gc0 = gcStats()
+        internal val alloc0 = allocatedBytes()
         @Volatile internal var open = true
         val elapsedMs get() = (System.nanoTime() - startNanos) / 1_000_000
     }
@@ -52,7 +59,8 @@ object Profiler {
     fun end(s: Session?, minMs: Long, counters: List<String> = emptyList()): List<String> {
         s ?: return emptyList()
         s.open = false; sessions.remove(s)
-        if (s.elapsedMs < minMs) return emptyList()
+        if (s.elapsedMs < minMs || reportsLeft <= 0) return emptyList()
+        reportsLeft--
         return synchronized(s) { report(s, counters) }
     }
 
@@ -92,24 +100,37 @@ object Profiler {
         return if (line) "$c.${f.methodName}:${f.lineNumber}" else "$c.${f.methodName}"
     }
 
+    /**
+     * The report, compact: a header (time, samples, device, heap, GC count and time with its share of the session, bytes allocated),
+     * the [counters], then per thread three lines: top frames, top engine frames, and the inclusive engine frames, where synthetic
+     * frames (lambdas, invoke) are left out and frames with the same share are one call chain ("A < B < C"), as they nearly always are.
+     */
     private fun report(s: Session, counters: List<String>): List<String> {
         val out = ArrayList<String>()
         val gc1 = gcStats(); val gc0 = s.gc0
-        val gc = if (gc0 != null && gc1 != null) ", ${gc1[0] - gc0[0]} GCs ${gc1[1] - gc0[1]} ms" else ""
+        val ms = s.elapsedMs
+        val gc = if (gc0 != null && gc1 != null) {
+            val t = gc1[1] - gc0[1]
+            ", ${gc1[0] - gc0[0]} GCs $t ms (${t * 100 / maxOf(1L, ms)}% of it)" + if (gc1.size >= 4 && gc0.size >= 4) ", ${gc1[2] - gc0[2]} blocking ${gc1[3] - gc0[3]} ms" else ""
+        } else ""
+        val a1 = allocatedBytes()
+        val alloc = if (a1 >= 0 && s.alloc0 >= 0) ", ${(a1 - s.alloc0) shr 20} MB allocated" else ""
         val rt = Runtime.getRuntime()
-        out.add("profile: ${s.what} ${s.elapsedMs} ms, ${s.ticks} samples every $intervalMs ms; ${describeRuntime()}, ${rt.availableProcessors()} cores, heap ${(rt.totalMemory() - rt.freeMemory()) shr 20}/${rt.maxMemory() shr 20} MB$gc")
+        out.add("profile: ${s.what} $ms ms, ${s.ticks} samples every $intervalMs ms; ${describeRuntime()}, ${rt.availableProcessors()} cores, heap ${(rt.totalMemory() - rt.freeMemory()) shr 20}/${rt.maxMemory() shr 20} MB$gc$alloc")
         for (c in counters) out.add("profile: $c")
         for ((name, ts) in s.perThread.entries.sortedByDescending { it.value.running }) {
             if (ts.running == 0) continue
-            val sb = StringBuilder("profile: thread $name ${ts.running}/${ts.samples} samples running (${ts.running * 100 / maxOf(1, ts.samples)}%)")
-            fun top(title: String, m: Map<String, Int>, n: Int) {
-                sb.append("\n  ").append(title).append(':')
-                for ((k, v) in m.entries.sortedByDescending { it.value }.take(n)) sb.append("\n   ").append(String.format(java.util.Locale.US, "%3d%% ", v * 100 / ts.running)).append(k)
-            }
-            top("self", ts.self, TOP); top("self in engine", ts.engineSelf, 8); top("inclusive", ts.incl, TOP)
-            out.add(sb.toString().take(3900))
+            fun pct(v: Int) = v * 100 / ts.running
+            fun top(m: Map<String, Int>, n: Int) = m.entries.sortedByDescending { it.value }.take(n).filter { pct(it.value) > 0 }.joinToString(" | ") { "${pct(it.value)}% ${it.key}" }
+            out.add("profile: $name ${ts.running}/${ts.samples} samples running (${ts.running * 100 / maxOf(1, ts.samples)}%); self: " + top(ts.self, 10))
+            out.add("profile: $name self in engine: " + top(ts.engineSelf, 8))
+            // inclusive: chains of frames with one share, outermost first
+            val groups = ts.incl.entries.filter { !synthetic(it.key) && pct(it.value) >= 2 }.groupBy { pct(it.value) }.entries.sortedByDescending { it.key }.take(12)
+            out.add("profile: $name inclusive: " + groups.joinToString(" | ") { (p, l) -> "$p% " + l.sortedByDescending { it.value }.joinToString(" < ") { it.key }.let { c -> if (c.length > 160) c.take(157) + "..." else c } })
         }
         return out
     }
+    private fun synthetic(k: String) = k.contains("\$r8\$") || k.contains("lambda") || k.endsWith(".invoke")
+
     private const val TOP = 15
 }
