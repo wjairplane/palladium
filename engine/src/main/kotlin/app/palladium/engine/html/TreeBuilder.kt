@@ -283,6 +283,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
             ensureHtml()
             val r = doc.documentElement!!
             for ((k, v) in a) if (k !in r.attrs) r.attrs[k] = v
+            r.attrsReplaced()
             return
         }
         if (!bodyStarted) {
@@ -330,7 +331,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     private fun bodyTag(t: Token.StartTag) {
         val n = t.name; val a = t.attrs
         when (n) {
-            "body" -> { val b = doc.body; if (b != null) for ((k, v) in a) if (k !in b.attrs) b.attrs[k] = v; return }
+            "body" -> { val b = doc.body; if (b != null) { for ((k, v) in a) if (k !in b.attrs) b.attrs[k] = v; b.attrsReplaced() }; return }
             "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol", "p", "section", "summary", "ul" -> {
                 closeP(); insertElement(create(n, a))
             }

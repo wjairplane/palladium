@@ -31,7 +31,9 @@ class FontFamilies(val names: List<String>)
 class Edge(val top: Len, val right: Len, val bottom: Len, val left: Len)
 
 class ComputedStyle {
-    companion object {}
+    companion object { private var uids = 0 }
+    /** Identifies this object in style-sharing keys (a plain counter: a rare duplicate only costs a hash collision). */
+    @JvmField val uid = ++uids
     var display = "inline"; var position = "static"; var float = "none"; var clear = "none"; var visibility = "visible"
     var overflowX = "visible"; var overflowY = "visible"; var boxSizing = "content-box"
     var width: Len = Len.Auto; var height: Len = Len.Auto
