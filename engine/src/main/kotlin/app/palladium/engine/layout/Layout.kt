@@ -122,7 +122,15 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val s = box.style
         resolveBox(box, cbW)
         when (box.kind) {
-            Kind.TABLE -> { layoutTableBox(box, cbW, bfc, pBfcX, pBfcY, fixedW); return }
+            Kind.TABLE -> {
+                // a positioned (or transformed...) table is the containing block of its absolutely positioned descendants, as any block is below
+                val st = box.style
+                val cbOfAbs = st.isPositioned || st.transform.isNotEmpty() || st.filter != "none" || st.contain.contains("paint") || st.contain.contains("layout")
+                if (cbOfAbs) cbStack.add(box)
+                layoutTableBox(box, cbW, bfc, pBfcX, pBfcY, fixedW)
+                if (cbOfAbs) { cbStack.removeAt(cbStack.size - 1); layoutAbsolute(box) }
+                return
+            }
             else -> {}
         }
         // ---- width

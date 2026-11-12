@@ -49,6 +49,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     }
     private inline fun <T> shifted(dx: Double, dy: Double, f: () -> T): T { offX += dx; offY += dy; try { return f() } finally { offX -= dx; offY -= dy } }
     private var rootBgFromBody = false
+    private companion object { const val ALL = 0; const val DECORATIONS = 1; const val CONTENTS = 2 }
 
     fun paint(g: Gfx) {
         val root = tree.root ?: return
@@ -278,24 +279,51 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         offX += b.childOffsetX; offY += b.childOffsetY
         if (!hitOnly) b.marker?.let { paintMarker(g, b, it) }
         if (b.inlineContent || b.lines.isNotEmpty()) paintLines(g, b)
-        // floats & blocks
+        // blocks in order, then floats (CSS 2.1 Appendix E: block backgrounds, then floats: a later paragraph's box must not cover an earlier float, nor
+        // for taps), and the rows of a table before their cells (a row spanned by an earlier row's cell must not cover that cell)
+        var later: ArrayList<() -> Unit>? = null
+        fun later(f: () -> Unit) { (later ?: ArrayList<() -> Unit>().also { later = it }).add(f) }
+        val layeredRows = (b.kind == Kind.TABLE_ROW_GROUP || b.kind == Kind.TABLE) && b.children.count { it is BlockBox && it.kind == Kind.TABLE_ROW && !isLayer(it) } > 1
         for (c in b.children) {
             if (isLayer(c)) continue
             when {
                 c is InlineBox || c is TextBox || c is BreakBox -> {}
-                c.isFloat -> paintAtomic(g, c)
+                c.isFloat -> if (b !== floatsAfter) later { paintAtomic(g, c) }
                 c is BlockBox && c.inlineLevel -> {} // painted via lines
                 c is ReplacedBox && c.inlineLevel && !c.isFloat -> {}
+                layeredRows && c is BlockBox && c.kind == Kind.TABLE_ROW -> paintBlock(g, c, DECORATIONS)
+                // floats in a block's inline content (the anonymous block that holds a thumbnail, a paragraph with a floated image) also come after the blocks that follow
+                c is BlockBox && c.inlineContent && !c.style.clipsOverflow && floatsOf(c).isNotEmpty() -> { val saved = floatsAfter; floatsAfter = c; paintBlock(g, c); floatsAfter = saved; later { paintFloatsOf(g, c) } }
                 else -> paintBlock(g, c)
             }
         }
+        if (layeredRows) for (c in b.children) if (!isLayer(c) && c is BlockBox && c.kind == Kind.TABLE_ROW && !c.isFloat) paintBlock(g, c, CONTENTS)
+        later?.forEach { it() }
         // floats nested in inline content
-        if (b.inlineContent) for (c in floatsInInline(b)) if (!isLayer(c)) paintAtomic(g, c)
+        if (b.inlineContent && b !== floatsAfter) for (c in floatsInInline(b)) if (!isLayer(c)) paintAtomic(g, c)
         g.restore()
         offX -= b.childOffsetX; offY -= b.childOffsetY
         scrolledBy?.let { offX += it.scrollLeft; offY += it.scrollTop }
         if (!hitOnly) paintScrollbars(g, b)
     }
+
+    /** The block whose inline-level floats [paintContents] leaves out because its parent paints them after the following blocks. */
+    private var floatsAfter: Box? = null
+    /** Those floats, with g at the parent's content origin. */
+    private fun paintFloatsOf(g: Gfx, c: BlockBox) {
+        val top = offY + c.y + c.relY
+        if (!visibleY(top - 200, top + max(c.h, c.scrollH) + 200)) return
+        g.save()
+        g.translate(c.x + c.relX, c.y + c.relY)
+        shifted(c.x + c.relX, c.y + c.relY) {
+            g.translate(c.childOffsetX, c.childOffsetY); offX += c.childOffsetX; offY += c.childOffsetY
+            for (f in floatsOf(c)) paintAtomic(g, f)
+            offX -= c.childOffsetX; offY -= c.childOffsetY
+        }
+        g.restore()
+    }
+    /** The floats [paintContents] paints for [c]: its own float children, then the ones inside its inline boxes. */
+    private fun floatsOf(c: BlockBox): List<Box> = c.children.filter { it.isFloat && !isLayer(it) } + floatsInInline(c).filter { !isLayer(it) }
 
     private fun floatsInInline(b: Box): List<Box> {
         val out = ArrayList<Box>()
@@ -304,16 +332,16 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         return out
     }
 
-    private fun paintBlock(g: Gfx, c: Box) {
+    /** [part]: [DECORATIONS] and [CONTENTS] paint a table row in two steps (see [paintContents]); [ALL] is everything at once. */
+    private fun paintBlock(g: Gfx, c: Box, part: Int = ALL) {
         val top = offY + c.y + c.relY
         val extent = max(c.h, (c as? BlockBox)?.scrollH ?: 0.0)
         if (!visibleY(top - 200, top + extent + 200) && !(c is BlockBox && hasOverflowingDescendants(c))) return
         g.save()
         g.translate(c.x + c.relX, c.y + c.relY)
         shifted(c.x + c.relX, c.y + c.relY) {
-            paintDecorations(g, c, false)
-            paintContents(g, c)
-            if (!hitOnly) paintOutline(g, c)
+            if (part != CONTENTS) paintDecorations(g, c, false)
+            if (part != DECORATIONS) { paintContents(g, c); if (!hitOnly) paintOutline(g, c) }
         }
         g.restore()
     }
