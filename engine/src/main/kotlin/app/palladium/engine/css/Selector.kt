@@ -159,4 +159,11 @@ class HasMemo {
         m[e] = r
         return r
     }
+    /** Take out [e]'s answers (they may change), returning them as (argument, answer) pairs. */
+    fun forget(e: Element): List<Pair<Selector, Boolean>> {
+        var out: ArrayList<Pair<Selector, Boolean>>? = null
+        for ((s, m) in memo) m.remove(e)?.let { (out ?: ArrayList<Pair<Selector, Boolean>>().also { out = it }).add(s to it) }
+        return out ?: emptyList()
+    }
+    val isEmpty get() = memo.isEmpty()
 }

@@ -21,26 +21,33 @@ object Pipeline {
     fun layout(doc: Document, vw: Double, vh: Double, measurer: TextMeasurer, res: Resources = NoResources, env: Env = Env(vw, vh), extraSheets: List<Pair<Stylesheet, String>> = emptyList(), useEmbedded: Boolean = true,
                styleCache: StyleCache? = null, stats: LayoutStats? = null): RenderTree {
         val t0 = System.nanoTime()
-        val cached = if (useEmbedded) null else styleCache?.get(doc, env, extraSheets)
-        val se: StyleEngine; val styles: MutableMap<Element, ComputedStyle>
-        if (cached != null) { se = cached.first; styles = cached.second }
-        else {
-            se = StyleEngine(env)
-            if (doc.quirks) se.add(UserAgent.quirksSheet, 0)
-            if (useEmbedded) embeddedStyles(doc, se)
-            for ((s, m) in extraSheets) se.add(s, 1, m)
-            val v = doc.styleVersion
-            styles = se.computeTree(doc)
-            propagateOverflow(doc, styles)
-            if (!useEmbedded) styleCache?.put(doc, v, env, extraSheets, se, styles)
-        }
+        var styledElements = -1   // -1: styles kept whole
+        val cache = if (useEmbedded) null else styleCache
+        // only a cache's owner takes the document's changes (another layout of it would leave the cache without them)
+        val (v, changes) = if (cache != null) doc.takeStyleChanges(cache) else doc.styleVersion to Document.StyleChanges().also { it.all = true }
+        val cached = cache?.get(doc, env, extraSheets)
+        var se: StyleEngine? = null; var styles: MutableMap<Element, ComputedStyle>? = null
+        try {
+            if (cached != null && cached.version == v) { se = cached.engine; styles = cached.styles }
+            else if (cached != null && !changes.all) cached.engine.restyle(doc, cached.styles, changes)?.let { se = cached.engine; styles = it; styledElements = cached.engine.restyled }
+            if (styles == null) {
+                val e = StyleEngine(env); se = e
+                if (doc.quirks) e.add(UserAgent.quirksSheet, 0)
+                if (useEmbedded) embeddedStyles(doc, e)
+                for ((s, m) in extraSheets) e.add(s, 1, m)
+                styles = e.computeTree(doc)
+                styledElements = styles.size
+            }
+            if (styledElements >= 0) { propagateOverflow(doc, styles!!); cache?.put(doc, v, env, extraSheets, se!!, styles) }
+        } catch (e: Throwable) { cache?.clear(); throw e }
+        se!!; styles!!
         val t1 = System.nanoTime()
         val builder = BoxBuilder(doc, styles, se, res)
         val root = builder.build()
         val t2 = System.nanoTime()
         val le = LayoutEngine(measurer, res, vw, vh)
         if (root != null) le.layout(root)
-        stats?.add(cached == null, styles.size, t1 - t0, t2 - t1, System.nanoTime() - t2, le)
+        stats?.add(styledElements, t1 - t0, t2 - t1, System.nanoTime() - t2, le)
         return RenderTree(doc, styles, root, se, le, builder.boxOf)
     }
 
@@ -49,7 +56,9 @@ object Pipeline {
         val root = doc.documentElement ?: return
         val rs = styles[root] ?: return
         val body = doc.body?.let { styles[it] }
-        if (rs.overflowX == "visible" && rs.overflowY == "visible") {
+        // from the declared values, not the computed ones this sets: a later restyle may hand back the same (already changed) root style
+        fun visible(p: String) = (rs.raw[p] ?: "visible").lowercase() == "visible"
+        if (visible("overflow-x") && visible("overflow-y")) {
             if (body != null) { body.overflowX = "visible"; body.overflowY = "visible" }
         }
         rs.overflowX = "visible"; rs.overflowY = "visible"
@@ -66,27 +75,25 @@ object FixedMeasurer : TextMeasurer {
 }
 
 /**
- * The last style pass of a page, reused by the next layout while nothing it depends on changed: the document's
- * [Document.styleVersion], the stylesheets (same objects, same media) and the environment. A layout for a new image, a text change
- * or a script's geometry read then skips style entirely (two thirds of a full layout of a large page). Callers serialize on the page.
+ * The last style pass of a page, for the next layout: kept whole while nothing it depends on changed (the document's
+ * [Document.styleVersion], the stylesheets, same objects and media, and the environment), so a layout for a new image, a text change
+ * or a script's geometry read skips style (two thirds of a full layout of a large page); after DOM changes only what they can reach
+ * is restyled ([StyleEngine.restyle]). Each cache takes the document's changes for itself; callers of one cache serialize on the page.
  */
 class StyleCache {
-    private var doc: Document? = null; private var version = -1; private var env: Env? = null
-    private var sheets: List<Pair<Stylesheet, String>> = emptyList()
-    private var engine: StyleEngine? = null; private var styles: MutableMap<Element, ComputedStyle>? = null
-    fun get(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Pair<StyleEngine, MutableMap<Element, ComputedStyle>>? {
-        if (d !== doc || d.styleVersion != version || !sameEnv(e) || !sameSheets(sh)) return null
-        return engine!! to styles!!
+    class Entry(val doc: Document, val version: Int, val env: Env, val sheets: List<Pair<Stylesheet, String>>, val engine: StyleEngine, val styles: MutableMap<Element, ComputedStyle>)
+    private var entry: Entry? = null
+    /** The last pass if it was made for [d] with these sheets and environment (its [Entry.version] says whether [d] changed since). */
+    fun get(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Entry? {
+        val x = entry ?: return null
+        return if (x.doc === d && sameEnv(x.env, e) && sameSheets(x.sheets, sh)) x else null
     }
-    fun put(d: Document, v: Int, e: Env, sh: List<Pair<Stylesheet, String>>, se: StyleEngine, st: MutableMap<Element, ComputedStyle>) {
-        doc = d; version = v; env = e; sheets = ArrayList(sh); engine = se; styles = st
-    }
-    fun clear() { doc = null; engine = null; styles = null; sheets = emptyList() }
-    private fun sameEnv(b: Env): Boolean { val a = env ?: return false
-        return a.vw == b.vw && a.vh == b.vh && a.darkMode == b.darkMode && a.resolution == b.resolution && a.rootFontSize == b.rootFontSize && a.deviceW == b.deviceW && a.deviceH == b.deviceH && a.scripting == b.scripting }
-    private fun sameSheets(b: List<Pair<Stylesheet, String>>): Boolean {
-        if (b.size != sheets.size) return false
-        for (i in b.indices) if (b[i].first !== sheets[i].first || b[i].second != sheets[i].second) return false
+    fun put(d: Document, v: Int, e: Env, sh: List<Pair<Stylesheet, String>>, se: StyleEngine, st: MutableMap<Element, ComputedStyle>) { entry = Entry(d, v, e, ArrayList(sh), se, st) }
+    fun clear() { entry = null }
+    private fun sameEnv(a: Env, b: Env) = a.vw == b.vw && a.vh == b.vh && a.darkMode == b.darkMode && a.resolution == b.resolution && a.rootFontSize == b.rootFontSize && a.deviceW == b.deviceW && a.deviceH == b.deviceH && a.scripting == b.scripting
+    private fun sameSheets(a: List<Pair<Stylesheet, String>>, b: List<Pair<Stylesheet, String>>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) if (a[i].first !== b[i].first || a[i].second != b[i].second) return false
         return true
     }
 }
@@ -96,11 +103,12 @@ class LayoutStats {
     @JvmField var layouts = 0; @JvmField var styled = 0; @JvmField var elementsStyled = 0L
     @JvmField var styleNanos = 0L; @JvmField var boxNanos = 0L; @JvmField var layoutNanos = 0L; @JvmField var maxNanos = 0L
     @JvmField var blocks = 0L; @JvmField var lines = 0L
-    fun add(restyled: Boolean, elements: Int, style: Long, box: Long, layout: Long, le: LayoutEngine) {
-        layouts++; if (restyled) { styled++; elementsStyled += elements }
+    /** [elements]: how many were matched against selectors, -1 when the styles were kept whole. */
+    fun add(elements: Int, style: Long, box: Long, layout: Long, le: LayoutEngine) {
+        layouts++; if (elements >= 0) { styled++; elementsStyled += elements }
         styleNanos += style; boxNanos += box; layoutNanos += layout; maxNanos = maxOf(maxNanos, style + box + layout)
         blocks += le.nBlocks; lines += le.nLines
     }
     fun summary() = "$layouts layouts (${(styleNanos + boxNanos + layoutNanos) / 1_000_000} ms, longest ${maxNanos / 1_000_000} ms): " +
-        "$styled restyles of $elementsStyled elements ${styleNanos / 1_000_000} ms, boxes ${boxNanos / 1_000_000} ms, layout ${layoutNanos / 1_000_000} ms ($blocks block layouts, $lines lines)"
+        "$styled style passes over $elementsStyled elements ${styleNanos / 1_000_000} ms, boxes ${boxNanos / 1_000_000} ms, layout ${layoutNanos / 1_000_000} ms ($blocks block layouts, $lines lines)"
 }

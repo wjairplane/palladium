@@ -33,6 +33,8 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     /** Their total time. */
     @Volatile var layoutNanos = 0L; private set
     private var cache: RenderTree? = null
+    /** Scripts' style passes: their sheet list follows the DOM, the page's own is a snapshot, so each keeps its own (see [StyleCache]). */
+    private val styleCache = StyleCache()
     private var cacheVersion = -1
     private var cacheKey = ""
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
@@ -57,7 +59,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val t0 = System.nanoTime()
         val sh = sheets()
         noteFeatures(doc, sh)
-        val t = try { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, page.styleCache, page.layoutStats) }
+        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats) } }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0

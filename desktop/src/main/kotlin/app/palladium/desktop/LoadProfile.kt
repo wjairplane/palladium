@@ -27,7 +27,7 @@ object LoadProfile {
         }
         val http = HttpClient()
         val done = CountDownLatch(1)
-        val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true } }
+        val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
         val ui = Executors.newSingleThreadExecutor { r -> Thread(r, "ui").also { it.isDaemon = true } }
         val layouts = java.util.concurrent.atomic.AtomicLong(); val layoutNs = java.util.concurrent.atomic.AtomicLong()
         val paints = java.util.concurrent.atomic.AtomicLong(); val paintNs = java.util.concurrent.atomic.AtomicLong(); val maxPaint = java.util.concurrent.atomic.AtomicLong()
@@ -67,6 +67,13 @@ object LoadProfile {
             wt.javascriptEnabled = true; wt.deviceWidth = dw; wt.deviceHeight = 800.0
             wt.load(src); w.await(180, TimeUnit.SECONDS); Thread.sleep(1000); wt.close()
         }
+        // the engine's own profiler, as the app runs it (PROFILE_ENGINE=1); its report goes to the log like the app's
+        if (System.getenv("PROFILE_ENGINE") == "1") {
+            app.palladium.engine.page.Profiler.enabled = true
+            app.palladium.engine.page.Profiler.describeRuntime = { "desktop JVM ${System.getProperty("java.version")}" }
+            val gcs = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()
+            app.palladium.engine.page.Profiler.gcStats = { longArrayOf(gcs.sumOf { it.collectionCount }, gcs.sumOf { it.collectionTime }) }
+        }
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
@@ -96,7 +103,7 @@ object LoadProfile {
         Thread.sleep(after * 1000)
         sampling.set(false)
         System.err.println("---- log")
-        logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(it.take(400)) }
+        logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(if (it.contains("profile:")) it else it.take(400)) }
         System.err.println("---- loaded in $loadMs ms; then ${after}s live. invalidations=${invalidations.get()} host layouts=${layouts.get()} (${layoutNs.get() / 1_000_000} ms) paints=${paints.get()} (${paintNs.get() / 1_000_000} ms, max ${maxPaint.get() / 1_000_000} ms) script layouts=${tab.page.scriptLayouts} contentH=${tab.page.contentHeight.toInt()}")
         val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
         for ((t, _) in Thread.getAllStackTraces()) if (t.name.startsWith("palladium") || t.name == "ui") { val b = mx.getThreadAllocatedBytes(t.id); if (b > 10_000_000) System.err.println("allocated by ${t.name}: ${b shr 20} MB") }
