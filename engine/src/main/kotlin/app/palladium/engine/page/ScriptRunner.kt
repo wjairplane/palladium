@@ -6,6 +6,7 @@ import app.palladium.engine.dom.Node
 import app.palladium.engine.dom.Text
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
+import app.palladium.engine.js.dom.EventObj
 import app.palladium.engine.js.dom.NetApis
 import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
@@ -258,10 +259,12 @@ class ScriptRunner(private val page: Page) {
 
     /**
      * Dispatch a click at [node] without waiting: [done] gets true if a listener called preventDefault, exactly once, on the script
-     * thread or a timeout thread. If the script thread doesn't pick the click up within [CLICK_QUEUE_MS] (a long callback is
-     * running, a forced layout holds the page) the click goes ahead without page scripts ([done] (false)); once picked up, the handler
-     * gets [CLICK_BUDGET_MS], and if no answer has come [CLICK_QUEUE_MS] + budget + 500 ms after the tap the default action is
-     * skipped ([done] (true)). A deterministic page waits 5 s and 10 s instead, and runs the timers the click starts.
+     * thread or a timeout thread. The handlers run only if they can start within [CLICK_QUEUE_MS] (the script thread free and the
+     * page not held by a layout); otherwise the click goes ahead without them ([done] (false)) and they never see it. Once started
+     * they are waited for: they run under [CLICK_BUDGET_MS] and the answer comes as soon as they and their microtasks end, before
+     * the observer checks and timers that follow. Only preventDefault skips the default action: a handler that throws or is
+     * stopped by its budget doesn't, and if an engine stall keeps the answer back [CLICK_STALL_MS] the default action goes ahead and
+     * the late answer is dropped. A deterministic page waits 5 s for the thread and runs the timers the click starts.
      */
     fun dispatchClickAsync(node: Node?, done: (Boolean) -> Unit) {
         val r = realm; val h = host
@@ -273,23 +276,31 @@ class ScriptRunner(private val page: Page) {
         val live = page.liveScripts
         val budget = if (live) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
         try { executor.execute {
-            if (!claimed.compareAndSet(false, true)) return@execute
-            var prevented = false
+            var ran = false
             try {
+                var ev: EventObj? = null
                 guarded(budget, "click handler") {
-                    val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
-                    prevented = !h.hub.dispatch(h.wrap(target) as JSObject, ev)
+                    // claimed holding the page: a click that timed out waiting for the thread or for a layout never reaches the page
+                    if (!claimed.compareAndSet(false, true)) return@guarded
+                    ran = true
+                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
+                    val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent").also { ev = it }
+                    h.hub.dispatch(h.wrap(target) as JSObject, e)
                     r.runMicrotasks()
                 }
-                if (!live) horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
+                if (!ran) return@execute
+                // also when a handler threw or ran out of budget: only preventDefault cancels the default action. A live page answers
+                // before what follows the task; a deterministic one after the timers the click started, so its callers see their effects
+                val prevented = ev?.defaultPrevented == true
+                if (live) answer(prevented)
+                else horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
                 afterTask()
-            } finally { answer(prevented) }
+                answer(prevented)
+            } finally { if (ran) answer(false) }
         } } catch (e: RejectedExecutionException) { answer(false); return }
         val queueMs = if (live) CLICK_QUEUE_MS else 5000L
-        try {
-            timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); answer(false) } }, queueMs, TimeUnit.MILLISECONDS)
-            timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler still running, default action skipped"); answer(true) } }, queueMs + (if (live) budget + 500 else 10_000L), TimeUnit.MILLISECONDS)
-        } catch (e: RejectedExecutionException) {}
+        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
+        catch (e: RejectedExecutionException) {}
     }
 
     /** Nesting of [guarded] on the script thread: an event posted from inside a task joins [soon]; posted between tasks it is queued. */
@@ -906,6 +917,8 @@ class ScriptRunner(private val page: Page) {
         const val CLICK_QUEUE_MS = 300L
         /** Longest a click handler may run (the tap's default action waits for it). */
         const val CLICK_BUDGET_MS = 1000L
+        /** A started click handler with no answer after this long (stuck in an engine call the budget can't stop): the default action goes ahead. */
+        const val CLICK_STALL_MS = 4000L
         /** A load script taking this long gets a `js: slow script` line (at most [MAX_SLOW_LINES] per page). */
         const val SLOW_SCRIPT_MS = 200L
         const val MAX_SLOW_LINES = 10
