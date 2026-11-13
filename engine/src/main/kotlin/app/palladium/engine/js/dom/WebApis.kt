@@ -135,6 +135,16 @@ object WebApis {
         perf.defineData("timeOrigin", currentTimeMillis() - nowMillis(), PWEC)
         for (n in listOf("mark", "measure", "clearMarks", "clearMeasures")) method(perf, n, 1) { _, _, _ -> Undefined }
         g.defineData("performance", perf, PWC)
+        // crypto: random values for ids (uuid, nonces), from SecureRandom
+        val crypto = JSObject(objectProto); val rng = java.security.SecureRandom()
+        method(crypto, "getRandomValues", 1) { _, a, _ ->
+            val ta = a.arg(0) as? JSTypedArray ?: throw typeError("The data argument must be an integer-type TypedArray")
+            val n = ta.length * ta.kind.size
+            if (n > 65536) throw makeException(errorProto, "QuotaExceededError: The ArrayBufferView's byte length ($n) exceeds the number of bytes of entropy available via this API (65536)")
+            val b = ByteArray(n); rng.nextBytes(b); for (i in 0 until n) ta.buffer.bb.put(ta.byteOffset + i, b[i]); ta
+        }
+        method(crypto, "randomUUID", 0) { _, _, _ -> java.util.UUID.randomUUID().toString() }
+        g.defineData("crypto", crypto, PWC)
         for (name in listOf("MutationObserver", "PerformanceObserver")) {
             val p = JSObject(objectProto)
             for (n in listOf("observe", "unobserve", "disconnect")) method(p, n, 1) { _, _, _ -> Undefined }

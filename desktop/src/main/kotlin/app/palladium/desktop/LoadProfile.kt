@@ -3,6 +3,7 @@ package app.palladium.desktop
 import app.palladium.engine.browser.Tab
 import app.palladium.engine.browser.TabListener
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.Response
 import app.palladium.engine.page.Platform
 import app.palladium.engine.paint.PaintOptions
 import java.awt.image.BufferedImage
@@ -78,6 +79,16 @@ object LoadProfile {
         app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
         app.palladium.engine.layout.LayoutStats.traceAll = true
         System.getenv("PROFILE_BUDGET_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.defaultScriptBudgetMs = it }   // a long budget: does a script the time budget stops finish?
+        // PROFILE_SAVE=<dir>: keep every response body under <dir>/<n>-<name> plus an index; PROFILE_PATCH=<file>: lines "urlPart<TAB>old<TAB>new" replace text in matching responses
+        val saveDir = System.getenv("PROFILE_SAVE")?.let { java.io.File(it).also { d -> d.mkdirs() } }
+        val patches = System.getenv("PROFILE_PATCH")?.let { f -> java.io.File(f).readLines().filter { it.count { c -> c == '\t' } >= 2 }.map { it.split('\t') } } ?: emptyList()
+        if (saveDir != null || patches.isNotEmpty()) http.rewrite = { r ->
+            var out = r
+            val ps = patches.filter { it[0] in r.url }
+            if (ps.isNotEmpty()) { var t = r.text(); for (p in ps) { platform.log((if (p[1] in t) "patched " else "patch NOT FOUND in ") + r.url.takeLast(40) + ": " + p[1].take(30)); t = t.replace(p[1], p[2]) }; out = Response(r.url, r.status, r.headers, t.toByteArray()) }
+            if (saveDir != null) synchronized(saveDir) { val n = saveDir.listFiles()!!.size; java.io.File(saveDir, "%03d-%s".format(n, r.url.substringBefore('?').substringAfterLast('/').ifEmpty { "index" }.take(60))).writeBytes(r.body); java.io.File(saveDir, "index.txt").appendText("%03d %d %s\n".format(n, r.status, r.url)) }
+            out
+        }
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
