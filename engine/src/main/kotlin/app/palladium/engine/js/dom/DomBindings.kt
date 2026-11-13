@@ -113,6 +113,17 @@ object DomBindings {
         method(nodeProto, "insertBefore", 2) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
         method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); doc.batch { insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old) }; a.arg(1) }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
+        method(nodeProto, "isSameNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && nodeOf(it) === self(t) } }
+        // structural equality (DOM spec "equals"): same type and name, same data or attributes (any order), pairwise-equal children
+        fun equalNodes(x: Node, y: Node): Boolean {
+            if (x === y) return true
+            if (x.nodeType != y.nodeType || x.nodeName != y.nodeName) return false
+            if (x is Text && y is Text && x.data != y.data) return false
+            if (x is Comment && y is Comment && x.data != y.data) return false
+            if (x is Element && y is Element && (x.namespace != y.namespace || x.attrs != y.attrs)) return false
+            return x.children.size == y.children.size && x.children.indices.all { equalNodes(x.children[it], y.children[it]) }
+        }
+        method(nodeProto, "isEqualNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && equalNodes(self(t), nodeOf(it)) } }
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
         method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
 

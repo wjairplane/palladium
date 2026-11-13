@@ -124,7 +124,12 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     /** Requests that went to the network (diagnostics, tests). */
     val networkRequests = java.util.concurrent.atomic.AtomicInteger()
 
-    fun fetch(req: Request): Response {
+    /** Diagnostics only (desktop harnesses): sees every response and may replace it, to save a page's files or patch a script. */
+    @Volatile var rewrite: ((Response) -> Response)? = null
+
+    fun fetch(req: Request): Response = fetchRaw(req).let { r -> rewrite?.invoke(r) ?: r }
+
+    private fun fetchRaw(req: Request): Response {
         val scheme = req.url.substringBefore(':').lowercase()
         if (scheme == "data") return DataUrl.decode(req.url)
         if (scheme == "about") return Response(req.url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), "<!doctype html><html><head><title></title></head><body></body></html>".toByteArray())
@@ -136,7 +141,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         val other = inflight.putIfAbsent(req.url, mine)
         if (other != null) return try { other.get() } catch (e: java.util.concurrent.ExecutionException) {
             // the request we joined was cancelled (its page closed), not ours: ask again ourselves rather than fail with its interruption
-            if ((e.cause is java.io.InterruptedIOException || e.cause is InterruptedException || e.cause is java.nio.channels.ClosedByInterruptException) && !Thread.currentThread().isInterrupted) return fetch(req)
+            if ((e.cause is java.io.InterruptedIOException || e.cause is InterruptedException || e.cause is java.nio.channels.ClosedByInterruptException) && !Thread.currentThread().isInterrupted) return fetchRaw(req)
             throw (e.cause as? java.io.IOException) ?: java.io.IOException(e.cause)
         }
         try { return network(req, stale).also { mine.complete(it) } }
