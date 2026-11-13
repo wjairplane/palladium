@@ -121,6 +121,13 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     /** Off for private tabs: nothing is kept, in memory or on disk, and no response is shared. */
     var cacheEnabled = true
     private val inflight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Response>>()
+    /** The connection each thread is using now, so that a closed page can cut its downloads short ([abort]). */
+    private val active = ConcurrentHashMap<Thread, HttpURLConnection>()
+    /**
+     * Cuts short what [t] is downloading: a read that waits for a slow server doesn't answer Thread.interrupt, and until its timeout
+     * the thread (and with it the closed page its task belongs to) would stay alive.
+     */
+    fun abort(t: Thread) { active[t]?.disconnect() }
     /** Requests that went to the network (diagnostics, tests). */
     val networkRequests = java.util.concurrent.atomic.AtomicInteger()
 
@@ -156,6 +163,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         while (true) {
             val conn = URL(url).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
+            active[Thread.currentThread()] = conn
             conn.connectTimeout = timeoutMs; conn.readTimeout = timeoutMs
             conn.requestMethod = method
             conn.setRequestProperty("User-Agent", userAgent)
@@ -193,7 +201,13 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
                 val resp = Response(url, status, headers, bytes)
                 if (method == "GET" && status == 200 && cacheEnabled) cache.put(req.url, resp, System.currentTimeMillis())
                 return resp
-            } catch (e: Throwable) { conn.disconnect(); throw e }   // a broken exchange must not go back to the pool
+            } catch (e: Throwable) {
+                conn.disconnect()   // a broken exchange must not go back to the pool
+                // cut short by [abort] after the thread was interrupted: say "cancelled", as a page that shared this request expects (see fetchRaw)
+                if (e is java.io.IOException && e !is java.io.InterruptedIOException && Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("cancelled").also { it.initCause(e) }
+                throw e
+            }
+            finally { active.remove(Thread.currentThread(), conn) }
         }
     }
 

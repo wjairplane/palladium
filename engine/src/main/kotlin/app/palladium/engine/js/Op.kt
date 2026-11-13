@@ -72,6 +72,6 @@ class FunctionCode(
     companion object { private val EMPTY = IntArray(0) }
 }
 
-/** A tagged template's strings; its template object is made once per realm (compiled code is shared between pages: [CompiledScripts]). */
-class TemplateSite(val cooked: List<String?>, val raw: List<String>) { @Volatile var cached: JSObject? = null; @Volatile var cachedRealm: Realm? = null }
+/** A tagged template's strings; its template object is made once per realm and kept by the realm ([Realm.templateObject]): compiled code is shared between pages ([CompiledScripts]) and must not point at a page's realm. */
+class TemplateSite(val cooked: List<String?>, val raw: List<String>)
 class RegexSite(val pattern: String, val flags: String)

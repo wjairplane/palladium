@@ -15,6 +15,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Memory soak: one live tab (layout thread, paint "UI" thread, script actions on the UI thread) that loads a page N times and,
  * after each load, scrolls, taps the elements given and reports the heap in use after a forced GC. Run it under a small -Xmx.
  * Usage: MemSoak <url> [width=1385] [height=830] [loads=5] [settleSec=6] [tapSelectors, ';'-separated, e.g. "sup.reference a;#mw-mf-main-menu-button"] [alternateUrl]
+ *
+ * Multi-site mode: SOAK_SITES="url1 url2 ..." (space-separated; `data:big` is a 16000 px tall data: page, `about:home` as the tab loads it)
+ * visits the sites in turn in ONE tab (a different site each load, `loads` counts the whole cycles) and prints the heap after GC for every
+ * step. SOAK_FRESH=1 closes the tab and opens a new one for every page (the control: what each page costs when nothing carries over),
+ * SOAK_BACK=1 also goes Back/Forward once between sites. The first argument is then ignored (pass anything).
  */
 object MemSoak {
     private fun matches(e: Element, s: String): Boolean {
@@ -27,7 +32,9 @@ object MemSoak {
         val parts = sel.split(' ').filter { it.isNotEmpty() }
         return root.descendants().firstOrNull { e -> matches(e, parts.last()) && (parts.size == 1 || run { var ok = parts.size - 2; var p = e.parent; while (p != null && ok >= 0) { if (p is Element && matches(p, parts[ok])) ok--; p = p.parent }; ok < 0 }) }
     }
-    private fun used(): Long { System.gc(); Thread.sleep(150); System.gc(); val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
+    private fun bigDataPage(): String = "data:text/html," + java.net.URLEncoder.encode("<!doctype html><title>source</title><pre style='font:12px monospace'>" + (1..700).joinToString("\n") { "line $it: <div class=\"row\"><a href=\"/x$it\">link number $it with some text to wrap</a></div>".replace("<", "&lt;") } + "</pre>", "UTF-8").replace("+", "%20")
+    /** SOAK_DROP=1: the shared caches (compiled scripts, text pieces, SVG) are emptied before each measurement: what is left is the page and anything leaked. */
+    private fun used(): Long { if (System.getenv("SOAK_DROP") == "1") app.palladium.engine.page.Memory.dropShared(); System.gc(); Thread.sleep(150); System.gc(); val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
 
     @JvmStatic fun main(args: Array<String>) {
         val url = args[0]; val dw = args.getOrNull(1)?.toDouble() ?: 1385.0; val dh = args.getOrNull(2)?.toDouble() ?: 830.0
@@ -40,24 +47,29 @@ object MemSoak {
         val pending = AtomicBoolean(); var loaded = CountDownLatch(1)
         lateinit var tab: Tab
         var scrollY = 0.0
+        val sites = System.getenv("SOAK_SITES")?.split(' ')?.filter { it.isNotBlank() }?.map { if (it == "data:big") bigDataPage() else it }
         fun paint() = ui.execute {
             val p = tab.page; val tr = p.tree ?: return@execute
             try { p.paintTree(tr, app.palladium.engine.paint.ContentCountingGfx(app.palladium.engine.paint.HitGfx(-1.0, -1.0)), PaintOptions(0.0, scrollY, p.layoutWidth, dh / p.initialScale)) } catch (e: Throwable) { logs.add("paint failed: $e") }
         }
-        tab = Tab(platform, HttpClient(), object : TabListener {
+        fun newTab(): Tab = Tab(platform, HttpClient(), object : TabListener {
             override fun onInvalidate(tab: Tab) {
                 if (!pending.compareAndSet(false, true)) return
                 layoutExec.execute { try { val p = tab.page; if (p.dirty || p.tree == null) p.ensureLayout() } catch (e: Throwable) { logs.add("layout failed: $e") }; pending.set(false); paint() }
             }
             override fun onLoadFinished(tab: Tab) { loaded.countDown() }
+            override fun onLoadFailed(tab: Tab, url: String, error: String) { loaded.countDown() }
             override fun onScriptAction(tab: Tab, action: () -> Unit) { ui.execute(action) }
-        })
-        tab.javascriptEnabled = System.getenv("JS") != "0"; tab.deviceWidth = dw; tab.deviceHeight = dh
+        }).also { it.javascriptEnabled = System.getenv("JS") != "0"; it.deviceWidth = dw; it.deviceHeight = dh }
+        tab = newTab()
         val rt = Runtime.getRuntime()
         println("start: ${used()} MB after GC (max ${rt.maxMemory() shr 20} MB)")
-        for (i in 1..loads) {
-            val u = if (alt != null && i % 2 == 0) alt else url
+        val steps = if (sites != null) loads * sites.size else loads
+        val fresh = System.getenv("SOAK_FRESH") == "1"; val back = System.getenv("SOAK_BACK") == "1"
+        for (i in 1..steps) {
+            val u = if (sites != null) sites[(i - 1) % sites.size] else if (alt != null && i % 2 == 0) alt else url
             loaded = CountDownLatch(1); logs.clear()
+            if (fresh && i > 1) { tab.close(); tab = newTab() }
             val t0 = System.currentTimeMillis()
             ui.submit { tab.load(u) }.get()
             val ok = loaded.await(120, TimeUnit.SECONDS); val ms = System.currentTimeMillis() - t0
@@ -73,14 +85,23 @@ object MemSoak {
                 res.poll(10, TimeUnit.SECONDS); Thread.sleep(1500)
             }
             Thread.sleep(2000)
+            if (back && sites != null && i > 1) {   // Back to the previous page and forward again, as a user does
+                for (go in listOf({ tab.back() }, { tab.forward() })) { loaded = CountDownLatch(1); ui.submit { go() }.get(); loaded.await(120, TimeUnit.SECONDS); Thread.sleep(settle * 500) }
+            }
             val tr = tab.page.tree
-            println("load $i of $u: ${if (ok) "done" else "TIMEOUT"} in $ms ms; heap before GC $peakBefore MB, after GC ${used()} MB; elements ${tr?.doc?.documentElement?.descendants()?.count()}; errors: ${logs.count { it.contains("OutOfMemory") || it.contains("failed") }}")
+            println("load $i of ${u.take(60)}: ${if (ok) "done" else "TIMEOUT"} in $ms ms; heap before GC $peakBefore MB, after GC ${used()} MB; elements ${tr?.doc?.documentElement?.descendants()?.count()}; errors: ${logs.count { it.contains("OutOfMemory") || it.contains("failed") }}")
+            if (System.getenv("SOAK_HISTO") == "1") {   // what is alive now, by class (jcmd collects first)
+                val out = ProcessBuilder("jcmd", ProcessHandle.current().pid().toString(), "GC.class_histogram").redirectErrorStream(true).start().inputStream.bufferedReader().readLines()
+                out.filter { !it.startsWith("Picked up") }.take(26).forEach { println("    $it") }
+            }
             if (System.getenv("SOAK_LOG") == "1") logs.filter { it.startsWith("load:") || it.contains("profile:") || it.contains("scripts:") }.forEach { println("    " + it.take(300)) }
         }
         if (System.getenv("SOAK_PATH") != null) {
             // after one more load, who still holds the previous pages' documents?
             val cur = tab.page.doc
-            val path = RefPath.find(listOf("tab" to tab, "logs" to logs), { it is app.palladium.engine.page.Page && it !== tab.page })
+            // SOAK_PATH=<simple class name> looks for an object of that class instead (what keeps a parse tree node alive?)
+            val want = System.getenv("SOAK_PATH")!!.takeIf { it != "1" }
+            val path = RefPath.find(listOf("tab" to tab, "logs" to logs), { if (want != null) it.javaClass.simpleName == want else it is app.palladium.engine.page.Page && it !== tab.page })
             println("path to a stale Document: " + (path?.joinToString("\n  ") ?: "none found"))
         }
         tab.close(); Thread.sleep(500)

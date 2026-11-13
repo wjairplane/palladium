@@ -1,6 +1,7 @@
 package app.palladium.engine
 
 import app.palladium.engine.browser.Tab
+import app.palladium.engine.js.CompiledScripts
 import app.palladium.engine.layout.*
 import app.palladium.engine.net.HttpClient
 import app.palladium.engine.page.*
@@ -68,5 +69,55 @@ class PageReleaseTest {
             // the last page stays open; the ones before it (all but the final pair of references) must go
             assertTrue(gcUntil(old.dropLast(2)), "pages left by navigation stayed reachable")
         } finally { tab.close(); dir.deleteRecursively() }
+    }
+
+    /**
+     * Different documents one after another in one tab, as a user browses: each page has a script big enough for the shared compiled-script
+     * cache with a tagged template (its template object once kept its page's realm alive through the cached code), a live interval, an
+     * observer, a fetch that never gets an answer, and the tab keeps a history entry for each page (entries hold a URL, not a page).
+     */
+    @Test fun pagesOfDifferentSitesAreCollectedWithTheirTimersObserversAndFetches() {
+        val dir = java.nio.file.Files.createTempDirectory("pagerelease2").toFile()
+        val silent = java.net.ServerSocket(0)   // accepts and never answers: a pending fetch
+        val held = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
+        val acceptor = Thread { try { while (true) held.add(silent.accept()) } catch (e: Exception) {} }.also { it.isDaemon = true; it.start() }
+        fun site(i: Int): java.io.File {
+            // over 4096 characters so that CompiledScripts keeps the compiled script (it is shared between pages), unique per site
+            val pad = (0 until 200).joinToString("\n") { "function pad${i}_$it(a, b) { return a + b * $it + '$i' }" }
+            val f = java.io.File(dir, "s$i.html")
+            val js = "function tag(s, v) { return s.raw.join('|') + v }\n" +
+                "window.t = tag\u0060a\u0024{1}b\u0060;\n" +   // a tagged template
+                "setInterval(function () { window.n = (window.n || 0) + 1 }, 20);\n" +
+                "new ResizeObserver(function () { window.r = 1 }).observe(document.getElementById('d'));\n" +
+                "new IntersectionObserver(function () { window.i = 1 }).observe(document.getElementById('d'));\n" +
+                "document.getElementById('a').addEventListener('click', function () { window.c = 1 });\n" +
+                "fetch('http://127.0.0.1:" + silent.localPort + "/slow').then(function () { window.f = 1 }, function () {});\n"
+            f.writeText("<!doctype html><title>site " + i + "</title><style>p{color:red}</style><body><p id=a>page " + i + "</p><div id=d style='height:50px'></div><script>" + pad + "\n" + js + "</script>")
+            return f
+        }
+        val files = (0..3).map { site(it) }
+        val tab = Tab(platform, HttpClient())
+        tab.javascriptEnabled = true
+        val old = ArrayList<WeakReference<*>>()
+        try {
+            fun open(u: String) {
+                tab.load(u)
+                val end = System.currentTimeMillis() + 20_000
+                while ((tab.loading || tab.page.doc.body == null) && System.currentTimeMillis() < end) Thread.sleep(10)
+                Thread.sleep(150)
+                tab.page.ensureLayout()
+            }
+            for (round in 0..1) for (f in files) {
+                open(f.toURI().toString())
+                assertTrue(tab.page.doc.getElementsByTagName("title").first().textContent.startsWith("site"))
+                old += WeakReference(tab.page); old += WeakReference(tab.page.doc); old += WeakReference(tab.page.tree)
+            }
+            tab.back(); Thread.sleep(500)   // back reloads the entry's page: a new Page, the one shown before it goes
+            assertTrue(CompiledScripts.hits > 0, "the shared compiled-script cache was not used, so the test does not cover it")
+            open(files[0].toURI().toString())
+            // every page recorded above has been replaced by now (the open one is a later load)
+            assertTrue(gcUntil(old), "a page left by navigation stayed reachable: ${old.indices.filter { old[it].get() != null }} of ${old.size}")
+            assertTrue(tab.history.size >= 8)
+        } finally { tab.close(); silent.close(); held.forEach { try { it.close() } catch (e: Exception) {} }; dir.deleteRecursively() }
     }
 }

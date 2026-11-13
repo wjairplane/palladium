@@ -158,6 +158,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val entry = history.getOrNull(index)   // the entry this load fills in
         current?.cancel(true)
         loading = true; progress = 10
+        app.palladium.engine.page.Memory.note()
         listener?.onLoadStarted(this, url)
         current = loader.submit {
             var loaded: Page? = null

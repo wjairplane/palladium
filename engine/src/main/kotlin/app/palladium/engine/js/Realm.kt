@@ -231,7 +231,10 @@ class Realm {
 
     fun newArray(items: List<Any?> = emptyList()): JSArray { val a = JSArray(arrayProto, items.size); a.dense.addAll(items); return a }
 
-    fun templateObject(site: TemplateSite): JSObject {
+    private val templates = java.util.IdentityHashMap<TemplateSite, JSObject>()
+    /** The template object of a tagged template site: one per site and realm (the same object each time the site runs). */
+    fun templateObject(site: TemplateSite): JSObject = templates.getOrPut(site) { makeTemplateObject(site) }
+    private fun makeTemplateObject(site: TemplateSite): JSObject {
         val raw = newArray(site.raw)
         val cooked = newArray(site.cooked.map { it ?: Undefined })
         cooked.defineData("raw", raw, 0)
