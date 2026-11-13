@@ -42,6 +42,8 @@ interface TabListener {
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
+    /** The tab's `sessionStorage`: kept while the tab lives (across navigation and reloads), gone with it; never written to disk. */
+    private val sessionStorage = WebStorage()
     @Volatile var page: Page = newPage()
     val history = ArrayList<HistoryEntry>()
     var index = -1
@@ -77,6 +79,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun stopScripts() = page.stopScripts()
 
     private fun newPage() = Page(platform, http).also { p ->
+        p.sessionStorage = sessionStorage
         p.liveScripts = true
         p.onInvalidate = { listener?.onInvalidate(this) }
         p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts

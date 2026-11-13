@@ -18,6 +18,8 @@ class NodeObj(proto: JSObject?, val node: Node) : JSObject(proto) {
 }
 
 /** Minimal DOM exposed to scripts: document, Node/Element basics, attributes, queries, tree mutation. */
+private val RAW_TEXT_CONTEXTS = setOf("script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext")
+
 object DomBindings {
     private val VOID = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr")
     private val RAW = setOf("script", "style")
@@ -279,7 +281,11 @@ object DomBindings {
         accessor(elementProto, "innerHTML", { t, _, _ -> serializeChildren(el(t)) }) { t, a, _ ->
             val e = el(t)
             e.children.toList().forEach { e.removeChild(it) }
-            Html.fragment(str(a.arg(0))).forEach { e.appendChild(it) }
+            val src = str(a.arg(0))
+            // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
+            if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
+            else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
+            else Html.fragment(src).forEach { e.appendChild(it) }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
@@ -418,6 +424,8 @@ object DomBindings {
         global.defineData("SVGElement", nativeCtor("SVGElement", 0, illegal).also { c -> c.defineData("prototype", elementProto, 0)
             c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.namespace == Element.SVG_NS }, 0) }, PWC)
         for (n in listOf("CharacterData", "Comment")) ctor(n, 0, textProto, illegal)
+        // the interface exists (`x instanceof DocumentType`, `DocumentType.prototype.remove`) though no document has a doctype node here
+        global.defineData("DocumentType", nativeCtor("DocumentType", 0, illegal).also { c -> c.defineData("prototype", JSObject(nodeProto), 0); c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, _, _ -> false }, 0) }, PWC)
         ctor("Text", 0, textProto) { _, a, _ -> wrap(doc.createTextNode(if (a.arg(0) === Undefined) "" else str(a.arg(0)))) }
         ctor("DocumentFragment", 0, textProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
         for (n in listOf("Document", "HTMLDocument")) ctor(n, 0, docProto, illegal)

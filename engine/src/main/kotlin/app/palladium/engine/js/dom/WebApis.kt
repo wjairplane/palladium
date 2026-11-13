@@ -7,6 +7,8 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+import app.palladium.engine.net.StorageArea
+import app.palladium.engine.net.WebStorage
 
 private class ParamsObj(proto: JSObject?) : JSObject(proto) {
     val list = ArrayList<Pair<String, String>>()
@@ -24,11 +26,26 @@ private class UrlObj(proto: JSObject?, var href: String) : JSObject(proto) {
     val uri: URI get() = URI(href)
 }
 
+/** A Storage object: its keys are the area's keys, except that what the prototype has (getItem, length, ...) wins, as on the web. */
+private class StorageObj(proto: JSObject?, val area: StorageArea, val quota: (String) -> JSException) : JSObject(proto) {
+    override val className get() = "Storage"
+    private fun named(key: Any): Boolean = key is String && getProto()?.hasProperty(key) != true
+    override fun getOwnProperty(key: Any): Prop? = if (named(key)) area.get(key as String)?.let { Prop(it, PWEC) } else super.getOwnProperty(key)
+    override fun get(key: Any, receiver: Any?): Any? = if (named(key)) area.get(key as String) ?: Undefined else super.get(key, receiver)
+    override fun set(key: Any, value: Any?, receiver: Any?): Boolean {
+        if (!named(key)) return super.set(key, value, receiver)
+        if (!area.set(key as String, JS.toString(value))) throw quota(key)
+        return true
+    }
+    override fun hasProperty(key: Any): Boolean = (named(key) && area.has(key as String)) || super.hasProperty(key)
+    override fun delete(key: Any): Boolean { if (named(key)) { area.remove(key as String); return true }; return super.delete(key) }
+    override fun ownKeys(): List<Any> = area.keys()
+}
+
 /** Window-level Web APIs that need no page access: URL, URLSearchParams, Image, storage, media queries, observers, base64, performance. */
 object WebApis {
-    private val local = java.util.concurrent.ConcurrentHashMap<String, LinkedHashMap<String, String>>()
-
-    fun install(r: Realm, doc: Document, host: DomBindings.Host) = with(r) {
+    /** [local] and [session] are the page's `localStorage` and `sessionStorage` stores (by origin); the defaults are private to this page. */
+    fun install(r: Realm, doc: Document, host: DomBindings.Host, local: WebStorage = WebStorage(), session: WebStorage = WebStorage()) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val g = global
 
@@ -114,26 +131,84 @@ object WebApis {
             if (a.arg(1) !== Undefined) e.setAttribute("height", str(a.arg(1)))
             host.wrap(e)
         }, PWC)
-        fun storage(name: String, store: MutableMap<String, String>): JSObject {
-            val o = JSObject(objectProto)
-            method(o, "getItem", 1) { _, a, _ -> store[str(a.arg(0))] ?: JSNull }
-            method(o, "setItem", 2) { _, a, _ -> store[str(a.arg(0))] = str(a.arg(1)); Undefined }
-            method(o, "removeItem", 1) { _, a, _ -> store.remove(str(a.arg(0))); Undefined }
-            method(o, "clear", 0) { _, _, _ -> store.clear(); Undefined }
-            method(o, "key", 1) { _, a, _ -> store.keys.toList().getOrNull(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
-            getter(o, "length") { _, _, _ -> store.size.toDouble() }
-            return o
-        }
+        // Storage: `localStorage.key = value`, `localStorage['key']`, `delete`, `Object.keys` and the methods all work on the same area
+        val storageProto = JSObject(objectProto)
+        fun area(t: Any?) = (t as? StorageObj)?.area ?: throw typeError("Illegal invocation")
+        fun quota(key: String) = makeException(errorProto, "QuotaExceededError: Failed to execute 'setItem' on 'Storage': Setting the value of '${key.take(40)}' exceeded the quota.")
+        method(storageProto, "getItem", 1) { t, a, _ -> area(t).get(str(a.arg(0))) ?: JSNull }
+        method(storageProto, "setItem", 2) { t, a, _ -> val k = str(a.arg(0)); if (!area(t).set(k, str(a.arg(1)))) throw quota(k); Undefined }
+        method(storageProto, "removeItem", 1) { t, a, _ -> area(t).remove(str(a.arg(0))); Undefined }
+        method(storageProto, "clear", 0) { t, _, _ -> area(t).clear(); Undefined }
+        method(storageProto, "key", 1) { t, a, _ -> area(t).key(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
+        getter(storageProto, "length") { t, _, _ -> area(t).size().toDouble() }
+        ctor("Storage", 0, storageProto) { _, _, _ -> throw typeError("Illegal constructor") }
         val origin = try { URI(doc.url).let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else doc.url } } catch (e: Exception) { doc.url }
-        g.defineData("localStorage", storage("localStorage", synchronized(local) { local.getOrPut(origin) { LinkedHashMap() } }), PWC)
-        g.defineData("sessionStorage", storage("sessionStorage", LinkedHashMap()), PWC)
+        fun storage(a: StorageArea): JSObject = StorageObj(storageProto, a) { k -> quota(k) }
+        g.defineData("localStorage", storage(local.area(origin)), PWC)
+        g.defineData("sessionStorage", storage(session.area(origin)), PWC)
 
         // ---- viewport, media queries, performance, observers, base64
         WindowApis.install(r, doc, host)   // viewport, screen, scrolling, matchMedia and the layout observers: real values from the page's layout
+        // ---- performance: the timeline (marks, measures, the navigation entry; no resource or paint entries) and the legacy `timing`
         val perf = JSObject(objectProto)
         method(perf, "now", 0) { _, _, _ -> nowMillis() }
         perf.defineData("timeOrigin", currentTimeMillis() - nowMillis(), PWEC)
-        for (n in listOf("mark", "measure", "clearMarks", "clearMeasures")) method(perf, n, 1) { _, _, _ -> Undefined }
+        val entries = ArrayList<JSObject>()   // marks and measures in creation order
+        fun entry(type: String, name: String, start: Double, duration: Double, detail: Any?): JSObject {
+            val o = JSObject(objectProto)
+            o.defineData("name", name, PWEC); o.defineData("entryType", type, PWEC); o.defineData("startTime", start, PWEC); o.defineData("duration", duration, PWEC)
+            if (type == "mark" || type == "measure") o.defineData("detail", detail ?: JSNull, PWEC)
+            method(o, "toJSON", 0) { t, _, _ -> val j = JSObject(objectProto); for (k in listOf("name", "entryType", "startTime", "duration", "detail")) (t as JSObject).getOwnProperty(k)?.let { j.defineData(k, (t).get(k, t), PWEC) }; j }
+            return o
+        }
+        fun navigation(): JSObject {
+            val now = nowMillis()
+            return entry("navigation", doc.url, 0.0, now, null).also { o ->
+                for ((k, v) in listOf("fetchStart" to 0.0, "domainLookupStart" to 0.0, "domainLookupEnd" to 0.0, "connectStart" to 0.0, "connectEnd" to 0.0, "requestStart" to 0.0, "responseStart" to 0.0, "responseEnd" to 0.0,
+                    "domInteractive" to now, "domContentLoadedEventStart" to now, "domContentLoadedEventEnd" to now, "domComplete" to now, "loadEventStart" to now, "loadEventEnd" to now, "unloadEventStart" to 0.0, "unloadEventEnd" to 0.0, "redirectStart" to 0.0, "redirectEnd" to 0.0, "secureConnectionStart" to 0.0,
+                    "transferSize" to 0.0, "encodedBodySize" to 0.0, "decodedBodySize" to 0.0, "redirectCount" to 0.0)) o.defineData(k, v, PWEC)
+                o.defineData("type", "navigate", PWEC); o.defineData("initiatorType", "navigation", PWEC); o.defineData("nextHopProtocol", "", PWEC)
+            }
+        }
+        fun all(): List<JSObject> = (listOf(navigation()) + entries).sortedBy { JS.toNumber(it.get("startTime", it)) }
+        method(perf, "mark", 1) { _, a, _ ->
+            val name = str(a.arg(0)); val opts = a.arg(1) as? JSObject
+            val st = opts?.get("startTime", opts)?.takeIf { it !== Undefined }?.let { JS.toNumber(it) } ?: nowMillis()
+            if (st < 0) throw typeError("Failed to execute 'mark' on 'Performance': '$name' cannot have a negative time stamp.")
+            entry("mark", name, st, 0.0, opts?.get("detail", opts)?.takeIf { it !== Undefined }).also { entries.add(it) }
+        }
+        fun markTime(v: Any?, whatFor: String): Double {
+            if (v is String) { val m = entries.lastOrNull { it.get("entryType", it) == "mark" && it.get("name", it) == v }; if (m != null) return JS.toNumber(m.get("startTime", m)); if (v == "navigationStart" || v == "fetchStart") return 0.0; throw makeException(errorProto, "SyntaxError: Failed to execute 'measure' on 'Performance': The mark '$v' does not exist") }
+            return JS.toNumber(v)
+        }
+        method(perf, "measure", 1) { _, a, _ ->
+            val name = str(a.arg(0)); val s1 = a.arg(1); val e1 = a.arg(2)
+            var start = 0.0; var end = nowMillis(); var detail: Any? = null
+            if (s1 is JSObject) {
+                s1.get("start", s1).takeIf { it !== Undefined }?.let { start = markTime(it, "start") }
+                s1.get("end", s1).takeIf { it !== Undefined }?.let { end = markTime(it, "end") }
+                s1.get("duration", s1).takeIf { it !== Undefined }?.let { d -> val dur = JS.toNumber(d); if (s1.get("end", s1) === Undefined) end = start + dur else if (s1.get("start", s1) === Undefined) start = end - dur }
+                detail = s1.get("detail", s1).takeIf { it !== Undefined }
+            } else { if (s1 !== Undefined) start = markTime(s1, "start"); if (e1 !== Undefined) end = markTime(e1, "end") }
+            entry("measure", name, start, end - start, detail).also { entries.add(it) }
+        }
+        fun clear(type: String, a: Array<Any?>) { val n = a.arg(0).takeIf { it !== Undefined }?.let { str(it) }; entries.removeAll { it.get("entryType", it) == type && (n == null || it.get("name", it) == n) } }
+        method(perf, "clearMarks", 0) { _, a, _ -> clear("mark", a); Undefined }
+        method(perf, "clearMeasures", 0) { _, a, _ -> clear("measure", a); Undefined }
+        method(perf, "clearResourceTimings", 0) { _, _, _ -> Undefined }
+        method(perf, "setResourceTimingBufferSize", 1) { _, _, _ -> Undefined }
+        method(perf, "getEntries", 0) { _, _, _ -> newArray(all()) }
+        method(perf, "getEntriesByType", 1) { _, a, _ -> val t = str(a.arg(0)); newArray(all().filter { it.get("entryType", it) == t }) }
+        method(perf, "getEntriesByName", 1) { _, a, _ -> val n = str(a.arg(0)); val t = a.arg(1).takeIf { it !== Undefined }?.let { str(it) }; newArray(all().filter { it.get("name", it) == n && (t == null || it.get("entryType", it) == t) }) }
+        // the pre-Level-2 attributes, which analytics scripts still read
+        val timing = JSObject(objectProto); val t0 = currentTimeMillis() - nowMillis()
+        for (k in listOf("navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "requestStart", "responseStart", "responseEnd", "domLoading", "domInteractive",
+            "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd")) getter(timing, k) { _, _, _ -> if (k == "navigationStart" || k == "fetchStart") t0 else currentTimeMillis() }
+        for (k in listOf("unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd", "secureConnectionStart")) timing.defineData(k, 0.0, PWEC)
+        perf.defineData("timing", timing, PWEC)
+        val nav = JSObject(objectProto); nav.defineData("type", 0.0, PWEC); nav.defineData("redirectCount", 0.0, PWEC)
+        perf.defineData("navigation", nav, PWEC)
+        method(perf, "toJSON", 0) { _, _, _ -> val j = JSObject(objectProto); j.defineData("timeOrigin", perf.get("timeOrigin", perf), PWEC); j }
         g.defineData("performance", perf, PWC)
         // crypto: random values for ids (uuid, nonces), from SecureRandom
         val crypto = JSObject(objectProto); val rng = java.security.SecureRandom()

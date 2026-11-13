@@ -118,6 +118,8 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     var timeoutMs = 20000
     var maxBytes = 40 * 1024 * 1024
     val cache = HttpCache()
+    /** `localStorage` of the pages loaded through this client, by origin: in memory, for the session, separate for each client (so private tabs, which have their own, share none with normal ones). */
+    val storage = WebStorage()
     /** Off for private tabs: nothing is kept, in memory or on disk, and no response is shared. */
     var cacheEnabled = true
     private val inflight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Response>>()
@@ -234,6 +236,9 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             // idle connections the platform keeps for reuse: 5 by default (per host on the JDK, in all on Android), fewer than a page
             // fetches in parallel, so connections were closed and handshaken again. Read when the platform's HTTP classes load.
             if (System.getProperty("http.maxConnections") == null) System.setProperty("http.maxConnections", "16")
+            // the JDK's HttpURLConnection silently drops `Origin` (a "restricted header"): cross-origin fetches then get no CORS headers back from servers that vary on it
+            // (the desktop harnesses and tests only: Android's HttpURLConnection sends it)
+            if (System.getProperty("sun.net.http.allowRestrictedHeaders") == null) System.setProperty("sun.net.http.allowRestrictedHeaders", "true")
         }
     }
 }

@@ -413,7 +413,7 @@ class ScriptRunner(private val page: Page) {
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
         h.log = { page.platform.log("js: $it") }
-        WebApis.install(r, page.doc, h)
+        WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
         if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
         else NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)
@@ -693,7 +693,40 @@ class ScriptRunner(private val page: Page) {
         nav.defineData("languages", newArray(listOf("en-US", "en")), PWEC)
         nav.defineData("platform", "Linux", PWEC)
         nav.defineData("cookieEnabled", false, PWEC)
+        // what pages test for before using a feature
+        nav.defineData("onLine", true, PWEC); nav.defineData("webdriver", false, PWEC); nav.defineData("hardwareConcurrency", Runtime.getRuntime().availableProcessors().coerceIn(1, 8).toDouble(), PWEC)
+        nav.defineData("maxTouchPoints", 5.0, PWEC); nav.defineData("vendor", "Google Inc.", PWEC); nav.defineData("product", "Gecko", PWEC); nav.defineData("appName", "Netscape", PWEC)
+        nav.defineData("appVersion", page.http.userAgent.removePrefix("Mozilla/"), PWEC); nav.defineData("doNotTrack", JSNull, PWEC)
+        // navigator.sendBeacon: a POST that nobody waits for, through fetch (so CORS, cookies and the page's pool apply as for fetch); false if it can't be queued
+        method(nav, "sendBeacon", 1) { _, a, _ ->
+            val f = global.get("fetch", global)
+            if (!JS.isCallable(f)) return@method false
+            try {
+                val init = JSObject(objectProto)
+                init.defineData("method", "POST", PWEC); init.defineData("keepalive", true, PWEC); init.defineData("credentials", "include", PWEC)
+                if (a.arg(1) !== Undefined && a.arg(1) !== JSNull) init.defineData("body", a.arg(1), PWEC)
+                val p = call(f, Undefined, arrayOf(JS.toStringSafe(a.arg(0)), init))
+                if (p is JSObject) { val c = p.get("catch", p); if (JS.isCallable(c)) call(c, p, arrayOf(native("beaconFailed", 1) { _, _, _ -> Undefined })) }
+                true
+            } catch (e: JSException) { false }
+        }
         global.defineData("navigator", nav, PWC)
+        // window.postMessage: the window can only post to itself (no frames or other windows): a `message` event follows the current task if the target origin allows it
+        method(global, "postMessage", 1) { _, a, _ ->
+            val opt = a.arg(1)
+            val target = JS.toStringSafe((if (opt is JSObject) opt.get("targetOrigin", opt) else opt).let { if (it === Undefined) "/" else it })
+            val origin = originOf(page.url)
+            if (target == "*" || target == "/" || target == origin) {
+                val data = a.arg(0)
+                runEvent {
+                    val h = host ?: return@runEvent; val rr = realm ?: return@runEvent
+                    val ev = h.hub.create("message", bubbles = false, cancelable = false, kind = "MessageEvent")
+                    ev.defineData("data", data, PWEC); ev.defineData("origin", origin, PWEC); ev.defineData("lastEventId", "", PWEC); ev.defineData("source", rr.global, PWEC); ev.defineData("ports", rr.newArray(), PWEC)
+                    rr.isolate { h.hub.dispatch(rr.global, ev) }
+                }
+            }
+            Undefined
+        }
     }
 
     // ------------------------------------------------------------------ location and history
