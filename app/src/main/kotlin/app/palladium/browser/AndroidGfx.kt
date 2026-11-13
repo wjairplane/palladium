@@ -102,12 +102,13 @@ class AndroidGfx(private val c: Canvas, private val measurer: AndroidMeasurer) :
         s.pathEffect = null
     }
 
+    /** Copies of the measurer's paints: setting color and letter spacing on the shared ones would change what other threads measure meanwhile. */
+    private val textPaints = HashMap<FontSpec, Paint>()
     override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) {
-        val p = measurer.paintFor(font)
+        val p = textPaints.getOrPut(font) { Paint(measurer.paintFor(font)) }
         p.color = color
         p.letterSpacing = if (letterSpacing != 0.0) (letterSpacing / font.size).toFloat() else 0f
         c.drawText(text, x.toFloat(), baselineY.toFloat(), p)
-        p.letterSpacing = 0f
     }
 
     override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) {

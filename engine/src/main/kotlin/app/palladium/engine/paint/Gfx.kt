@@ -112,3 +112,10 @@ interface Gfx {
     /** Image intrinsic size for handles. */
     fun imageSize(image: Any): Pair<Double, Double>? = null
 }
+
+/** Passes drawing to [g] and counts text runs and images drawn: a frame with any is the page's first contentful paint. */
+class ContentCountingGfx(private val g: Gfx) : Gfx by g {
+    var content = 0; private set
+    override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) { if (text.isNotBlank()) content++; g.drawText(text, x, baselineY, font, color, letterSpacing) }
+    override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) { content++; g.drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh, smooth) }
+}

@@ -3,19 +3,70 @@ package app.palladium.engine.layout
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
 
-data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false)
+data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false) {
+    // fonts key the measurers' caches, looked up for every word and line: hash once, compare the family list last
+    private val hash = (((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()
+    override fun hashCode() = hash
+    override fun equals(other: Any?) = this === other || other is FontSpec && hash == other.hash && size == other.size && weight == other.weight &&
+        italic == other.italic && smallCaps == other.smallCaps && families == other.families
+}
+
+/**
+ * Word widths and font metrics per font, for measurers whose platform calls are costly (an Android `measureText` or
+ * `getFontMetrics` is a JNI call, the latter also allocates). Keyed by font, then text, so another font never gets these widths;
+ * thread-safe without a lock on hits. Long texts aren't kept; a font's table is emptied when it reaches [maxPerFont].
+ * [stats] counts hits, platform calls and the time spent in them (racy plain counters: diagnostics only).
+ */
+class MeasureCache(private val measure: (String, FontSpec) -> Double, private val metrics: (FontSpec) -> DoubleArray, private val maxPerFont: Int = 5000, private val maxFonts: Int = 256) {
+    private val widths = java.util.concurrent.ConcurrentHashMap<FontSpec, java.util.concurrent.ConcurrentHashMap<String, Double>>()
+    private val fontMetrics = java.util.concurrent.ConcurrentHashMap<FontSpec, DoubleArray>()
+    val stats = MeasureStats()
+    fun width(text: String, font: FontSpec): Double {
+        if (text.length > 48) return timed(text, font)
+        if (widths.size >= maxFonts && !widths.containsKey(font)) { widths.clear(); stats.evictions++ }   // fonts differ in size, weight and family: bounded too, at most maxFonts x maxPerFont words
+        val m = widths.getOrPut(font) { java.util.concurrent.ConcurrentHashMap() }
+        m[text]?.let { stats.hits++; return it }
+        val w = timed(text, font)
+        if (m.size >= maxPerFont) { m.clear(); stats.evictions++ }
+        m[text] = w
+        return w
+    }
+    private fun timed(text: String, font: FontSpec): Double {
+        val a = System.nanoTime(); val w = measure(text, font)
+        stats.calls++; stats.nanos += System.nanoTime() - a
+        return w
+    }
+    /** [ascent, descent] of [font]. */
+    fun metrics(font: FontSpec): DoubleArray = fontMetrics.getOrPut(font) { stats.metricCalls++; metrics.invoke(font) }
+    fun clear() { widths.clear(); fontMetrics.clear() }
+}
+
+/** What a measurer's cache did; [calls] and [nanos] are platform measure calls and their total time. */
+class MeasureStats {
+    @JvmField var hits = 0L; @JvmField var calls = 0L; @JvmField var nanos = 0L; @JvmField var metricCalls = 0L; @JvmField var evictions = 0L
+    fun snapshot() = longArrayOf(hits, calls, nanos, metricCalls, evictions)
+    /** "calls/hits/time" since [before] (a [snapshot]). */
+    fun since(before: LongArray): String { val c = calls - before[1]; val h = hits - before[0]
+        return "$c measure calls (${(nanos - before[2]) / 1_000_000} ms), $h cache hits (${if (c + h > 0) h * 100 / (c + h) else 0}%), ${metricCalls - before[3]} font metrics, ${evictions - before[4]} cache flushes" }
+}
 
 interface TextMeasurer {
     fun width(text: String, font: FontSpec): Double
+    /** The cache's counters, for diagnostics; null when the measurer keeps none. */
+    val stats: MeasureStats? get() = null
     fun ascent(font: FontSpec): Double
     fun descent(font: FontSpec): Double
     fun xHeight(font: FontSpec): Double = font.size * 0.5
+    /** Drop what the measurer caches (the engine asks when memory runs short). */
+    fun trim() {}
 }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
 
 interface Resources {
     fun image(url: String): ImageInfo?
+    /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
+    fun imageSizeGuessed(url: String, w: Double, h: Double) {}
 }
 
 object NoResources : Resources { override fun image(url: String): ImageInfo? = null }
@@ -40,6 +91,10 @@ abstract class Box(val style: ComputedStyle, val node: Node?) {
     var isFixedPos = false
     /** Extra top padding used for table-cell vertical alignment. */
     var padExtraTop = 0.0
+    /** The highest [LayoutEngine.layoutBlock] sequence number finished by this box or any box below it (see there). */
+    @JvmField var touchedSeq = 0
+    /** Out-of-flow boxes among the descendants: 0 not looked at, 1 none, 2 some. */
+    @JvmField var oofBelow = 0
     val element: Element? get() = node as? Element
 
     val contentW get() = (w - pl - pr - bl - br).coerceAtLeast(0.0)
@@ -68,6 +123,9 @@ open class BlockBox(style: ComputedStyle, node: Node?, var kind: Kind = Kind.BLO
     /** Out-of-flow descendants whose containing block is this box (laid out after size is known). */
     val abspos = ArrayList<Box>()
     var anonymous = false
+    /** What the last memoized [LayoutEngine.layoutBlock] of this box was given and left behind, and its sequence number. */
+    @JvmField var memo: BlockMemo? = null
+    @JvmField var memoSeq = 0
     /** Scroll extents for overflow containers (content size). */
     var scrollW = 0.0; var scrollH = 0.0
     // table data
@@ -135,4 +193,21 @@ class AtomicFragment(val box: Box) : Fragment()
 class LineBox(val y: Double, val height: Double, val baseline: Double) {
     val fragments = ArrayList<Fragment>()
     var x = 0.0; var width = 0.0
+}
+
+/** The inputs of a block layout and the geometry it left on the box itself: the same inputs and the same geometry later mean the same result. */
+class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink: Boolean, private val geo: DoubleArray) {
+    fun sameGeometry(b: BlockBox): Boolean {
+        val g = geo
+        return g[0] == b.w && g[1] == b.h && g[2] == b.mt && g[3] == b.mr && g[4] == b.mb && g[5] == b.ml && g[6] == b.pt && g[7] == b.pr && g[8] == b.pb && g[9] == b.pl &&
+            g[10] == b.bt && g[11] == b.br && g[12] == b.bb && g[13] == b.bl && g[14] == b.relX && g[15] == b.relY && g[16] == b.padExtraTop && g[17] == b.scrollW && g[18] == b.scrollH &&
+            g[19] == (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0) &&
+            g[20].toRawBits() == (b.baselineOffset ?: Double.NaN).toRawBits() && g[21].toRawBits() == (b.lastBaselineOffset ?: Double.NaN).toRawBits()
+    }
+    companion object {
+        fun bits(d: Double?) = if (d == null) 0x7ff8dead00000000L else d.toRawBits()
+        fun of(b: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean) = BlockMemo(cbW, bits(fixedW), bits(fixedH), shrink, doubleArrayOf(
+            b.w, b.h, b.mt, b.mr, b.mb, b.ml, b.pt, b.pr, b.pb, b.pl, b.bt, b.br, b.bb, b.bl, b.relX, b.relY, b.padExtraTop, b.scrollW, b.scrollH,
+            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN))
+    }
 }

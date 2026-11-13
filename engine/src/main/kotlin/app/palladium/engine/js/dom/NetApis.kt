@@ -10,7 +10,8 @@ import java.net.URI
  * Networking for page scripts. Kotlin supplies a few primitives (`__net.fetch/encode/decode`, `document.cookie`,
  * `document.referrer`, `EventTarget`); `net-prelude.js` builds fetch, XMLHttpRequest, Headers, Request, Response,
  * Blob, FormData, AbortController and TextEncoder/Decoder on top of them.
- * Requests are performed synchronously when called (the JS thread blocks), with CORS enforced for cross-origin requests.
+ * On a live page fetch and async XHR go to the network on the page's pool and their results come back as tasks; elsewhere (and
+ * synchronous XHR) the script thread waits. CORS is enforced for cross-origin requests.
  */
 object NetApis {
     private val STATUS = mapOf(200 to "OK", 201 to "Created", 202 to "Accepted", 204 to "No Content", 206 to "Partial Content", 301 to "Moved Permanently", 302 to "Found", 303 to "See Other",
@@ -23,7 +24,11 @@ object NetApis {
 
     private fun origin(u: String): String = try { URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority.substringAfter('@')}" else "null" } } catch (e: Exception) { "null" }
 
-    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String) = with(r) {
+    /**
+     * [background] runs a task off the script thread (false if it can't: the page is closing) and [post] brings one back to it as
+     * a task; given both (a live page), fetch and async XHR don't block the script thread.
+     */
+    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String, background: ((() -> Unit) -> Boolean)? = null, post: (((() -> Unit)) -> Unit)? = null) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val docUrl = doc.url
         val docOrigin = origin(docUrl)
@@ -48,7 +53,11 @@ object NetApis {
             val off = if (b.size >= 3 && b[0] == 0xEF.toByte() && b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) 3 else 0
             String(b, off, b.size - off, Charsets.UTF_8)
         }
-        method(net, "fetch", 5) { _, a, _ ->
+        /** A request as the script made it, checked and ready to go to the network (built on the script thread). */
+        class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean)
+        class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray)
+        class FetchError(msg: String) : Exception(msg)
+        fun prepare(a: Array<Any?>): Prepared {
             val method = str(a.arg(0)).uppercase(); val abs = str(a.arg(1)); val creds = str(a.arg(4))
             val scheme = abs.substringBefore(':').lowercase()
             if (scheme != "http" && scheme != "https" && scheme != "data") throw typeError("Failed to fetch: unsupported URL scheme '$scheme'")
@@ -61,47 +70,69 @@ object NetApis {
             val body = if (method == "GET" || method == "HEAD") null else TypedArrays.bytesOf(a.arg(3))
             val withCreds = when (creds) { "omit" -> false; "include" -> true; else -> !cross }
             if (cross || (method != "GET" && method != "HEAD")) headers["Origin"] = docOrigin
+            return Prepared(method, abs, cross, headers, body, withCreds)
+        }
+        /** The network part, CORS checks included; no JS values, so it can run on another thread. */
+        fun perform(q: Prepared): Result {
             try {
-                if (cross) {
-                    val unsafeHeaders = headers.keys.filter { it.lowercase() !in SAFE_HEADERS && !it.equals("origin", true) }.map { it.lowercase() }
-                    val ct = headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value?.substringBefore(';')?.trim()?.lowercase()
-                    if (method !in setOf("GET", "HEAD", "POST") || unsafeHeaders.isNotEmpty() || (ct != null && ct !in SIMPLE_TYPES)) {
-                        val ph = HashMap<String, String>(); ph["Origin"] = docOrigin; ph["Access-Control-Request-Method"] = method
+                if (q.cross) {
+                    val unsafeHeaders = q.headers.keys.filter { it.lowercase() !in SAFE_HEADERS && !it.equals("origin", true) }.map { it.lowercase() }
+                    val ct = q.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value?.substringBefore(';')?.trim()?.lowercase()
+                    if (q.method !in setOf("GET", "HEAD", "POST") || unsafeHeaders.isNotEmpty() || (ct != null && ct !in SIMPLE_TYPES)) {
+                        val ph = HashMap<String, String>(); ph["Origin"] = docOrigin; ph["Access-Control-Request-Method"] = q.method
                         val asked = unsafeHeaders + (if (ct != null && ct !in SIMPLE_TYPES) listOf("content-type") else emptyList())
                         if (asked.isNotEmpty()) ph["Access-Control-Request-Headers"] = asked.sorted().joinToString(",")
-                        val pre = http.fetch(Request(abs, "OPTIONS", ph, null, ref, credentials = withCreds))
+                        val pre = http.fetch(Request(q.abs, "OPTIONS", ph, null, ref, credentials = q.withCreds))
                         val allowOrigin = pre.header("access-control-allow-origin")
-                        val okOrigin = (allowOrigin == "*" && !withCreds) || allowOrigin == docOrigin
+                        val okOrigin = (allowOrigin == "*" && !q.withCreds) || allowOrigin == docOrigin
                         val methods = (pre.header("access-control-allow-methods") ?: "").split(',').map { it.trim().uppercase() }
                         val hdrs = (pre.header("access-control-allow-headers") ?: "").split(',').map { it.trim().lowercase() }
-                        if (!pre.ok || !okOrigin || (method !in setOf("GET", "HEAD", "POST") && method !in methods && "*" !in methods) || asked.any { it !in hdrs && "*" !in hdrs })
-                            throw typeError("Failed to fetch: CORS preflight failed for $abs")
+                        if (!pre.ok || !okOrigin || (q.method !in setOf("GET", "HEAD", "POST") && q.method !in methods && "*" !in methods) || asked.any { it !in hdrs && "*" !in hdrs })
+                            throw FetchError("Failed to fetch: CORS preflight failed for ${q.abs}")
                     }
                 }
-                val resp = http.fetch(Request(abs, method, headers, body, ref, credentials = withCreds))
+                val resp = http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds))
                 var exposed = emptySet<String>()
-                if (cross) {
+                if (q.cross) {
                     val acao = resp.header("access-control-allow-origin")
-                    val ok = (acao == "*" && !withCreds) || (acao == docOrigin && (!withCreds || resp.header("access-control-allow-credentials") == "true"))
-                    if (!ok) throw typeError("Failed to fetch: blocked by CORS policy ($abs)")
+                    val ok = (acao == "*" && !q.withCreds) || (acao == docOrigin && (!q.withCreds || resp.header("access-control-allow-credentials") == "true"))
+                    if (!ok) throw FetchError("Failed to fetch: blocked by CORS policy (${q.abs})")
                     exposed = (resp.header("access-control-expose-headers") ?: "").split(',').map { it.trim().lowercase() }.toSet()
                 }
-                val out = JSObject(objectProto)
-                out.defineData("status", resp.status.toDouble(), PWEC)
-                out.defineData("statusText", STATUS[resp.status] ?: "", PWEC)
-                out.defineData("url", resp.url, PWEC)
-                out.defineData("cors", cross, PWEC)
-                val pairs = ArrayList<Any?>()
-                for ((k, vs) in resp.headers) if (k != null && k.lowercase() != "set-cookie" && k.lowercase() != "set-cookie2" && (!cross || k.lowercase() in SAFE_RESPONSE || k.lowercase() in exposed || "*" in exposed))
-                    pairs.add(newArray(listOf(k.lowercase(), vs.joinToString(", "))))
-                out.defineData("headers", newArray(pairs), PWEC)
-                out.defineData("body", TypedArrays.newUint8Array(r, resp.body), PWEC)
-                out
-            } catch (e: java.io.IOException) { throw typeError("Failed to fetch: ${e.message ?: e.javaClass.simpleName}") }
+                val pairs = ArrayList<Pair<String, String>>()
+                for ((k, vs) in resp.headers) if (k != null && k.lowercase() != "set-cookie" && k.lowercase() != "set-cookie2" && (!q.cross || k.lowercase() in SAFE_RESPONSE || k.lowercase() in exposed || "*" in exposed))
+                    pairs.add(k.lowercase() to vs.joinToString(", "))
+                return Result(resp.status, resp.url, q.cross, pairs, resp.body)
+            } catch (e: java.io.IOException) { throw FetchError("Failed to fetch: ${e.message ?: e.javaClass.simpleName}") }
+        }
+        fun toJs(res: Result): JSObject {
+            val out = JSObject(objectProto)
+            out.defineData("status", res.status.toDouble(), PWEC)
+            out.defineData("statusText", STATUS[res.status] ?: "", PWEC)
+            out.defineData("url", res.url, PWEC)
+            out.defineData("cors", res.cross, PWEC)
+            out.defineData("headers", newArray(res.headers.map { newArray(listOf(it.first, it.second)) }), PWEC)
+            out.defineData("body", TypedArrays.newUint8Array(r, res.body), PWEC)
+            return out
+        }
+        method(net, "fetch", 5) { _, a, _ -> try { toJs(perform(prepare(a))) } catch (e: FetchError) { throw typeError(e.message ?: "Failed to fetch") } }
+        // fetch and async XMLHttpRequest on a live page: the network runs on the page's pool and the result comes back as a task,
+        // so the script thread keeps running timers and events meanwhile. Without [background] (a deterministic page) it is synchronous.
+        method(net, "fetchAsync", 6) { _, a, _ ->
+            val cb = a.arg(5)
+            val q = prepare(a)
+            val bg = background; val ps = post
+            if (bg == null || ps == null) {
+                val (res, err) = try { toJs(perform(q)) to null } catch (e: FetchError) { null to e.message }
+                r.call(cb, Undefined, arrayOf(err ?: JSNull, res ?: Undefined))
+            } else if (!bg({ val out = try { perform(q) } catch (e: FetchError) { e } catch (e: Exception) { FetchError("Failed to fetch: $e") }
+                    ps { r.call(cb, Undefined, if (out is Result) arrayOf(JSNull, toJs(out)) else arrayOf((out as Exception).message ?: "Failed to fetch", Undefined)) } }))
+                throw typeError("Failed to fetch: the page is closing")
+            Undefined
         }
         global.defineData("__net", net, PWC)
 
         val src = NetApis::class.java.getResourceAsStream("/app/palladium/net-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }
-        if (src != null) try { evalScript(src, "net-prelude.js") } catch (e: JSException) { reportError(e.value) }
+        if (src != null) isolate { evalScript(src, "net-prelude.js") }
     }
 }

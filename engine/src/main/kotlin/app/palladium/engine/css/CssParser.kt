@@ -114,7 +114,7 @@ object CssParser {
                 p.ws(); if (p.eof()) break
                 val sel = p.until('{').trim(); if (p.eof()) break
                 val body = p.block()
-                val offs = sel.split(',').mapNotNull { when (val t = it.trim().lowercase()) { "from" -> 0.0; "to" -> 1.0; else -> t.removeSuffix("%").toDoubleOrNull()?.div(100) } }
+                val offs = sel.split(',').mapNotNull { when (val t = it.trim().lowercase()) { "from" -> 0.0; "to" -> 1.0; else -> t.removeSuffix("%").toDoubleFast()?.div(100) } }
                 out.add(offs to P(body).declarations(null))
             }
             return out
@@ -156,8 +156,8 @@ object CssParser {
                 var value = until(';', '}').trim()
                 if (!eof() && s[i] == ';') i++
                 var important = false
-                val m = Regex("!\\s*important\\s*$", RegexOption.IGNORE_CASE).find(value)
-                if (m != null) { important = true; value = value.substring(0, m.range.first).trim() }
+                val bang = Scan.importantAt(value)
+                if (bang >= 0) { important = true; value = value.substring(0, bang).trim() }
                 val prop = head.trim()
                 if (prop.isEmpty()) continue
                 out.add(Declaration(if (prop.startsWith("--")) prop else prop.lowercase(), value, important))

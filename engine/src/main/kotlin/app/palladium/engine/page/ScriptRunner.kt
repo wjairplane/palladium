@@ -1,145 +1,692 @@
 package app.palladium.engine.page
 
 import app.palladium.engine.dom.Element
+import app.palladium.engine.dom.InsertionHook
 import app.palladium.engine.dom.Node
+import app.palladium.engine.dom.Text
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
+import app.palladium.engine.js.dom.EventObj
 import app.palladium.engine.js.dom.NetApis
 import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Charsets
 import app.palladium.engine.net.Request
 import java.util.PriorityQueue
-import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Runs a page's classic `<script>`s (inline and external) in document order against its DOM, then drains
- * timers on a virtual clock. Everything happens on one dedicated thread with a large stack.
- * Still missing: events, modules, document.write, real-time timers, fetch/XHR.
+ * Runs a page's classic `<script>`s (inline and external) in document order against its DOM, then runs timers
+ * (setTimeout/setInterval/requestAnimationFrame). Everything happens on one dedicated thread with a large stack.
+ *
+ * Two clocks. A bare [Page] (tests, the desktop PNG tool) is deterministic: timers run on a virtual clock that jumps
+ * straight to the next due time, for [Page.virtualTimerMs], and then nothing runs but click handlers. A [Page] with
+ * [Page.liveScripts] (the browser's tabs) drains only what is due within [INITIAL_DRAIN_MS] after `load`, so first paint
+ * is complete and repeatable, and then [startLive] hands the rest to a real-time loop on the same thread that fires
+ * timers at wall-clock times until [shutdown]. `Date.now()` and `performance.now()` follow the same clock in both modes
+ * (virtual jumps count as elapsed time). Page scripts run holding the page's monitor, so layout (also `@Synchronized`)
+ * never sees the DOM mid-change. Page events (scroll, resize, media query changes, observer checks: see [PageLayout]) run
+ * on the same thread under the same rules ([runEvent]).
+ *
+ * Scripts that scripts insert (`createElement('script')` + `appendChild`) are prepared at insertion ([hook]): inline ones run at
+ * once, external ones are fetched on the page's pool and run as their own task when fetched (async ones as they arrive,
+ * `async = false` ones in insertion order), then get `load`/`error`. During the load both modes wait for them before `load`
+ * (a live page only for [LIVE_LOAD_WAIT_MS]); a deterministic page runs them in insertion order, waiting for each, so the
+ * result never depends on network timing. Not supported: ES modules (`type=module` is skipped and `nomodule` scripts run).
  */
 class ScriptRunner(private val page: Page) {
-    private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?) { var runs = 0 }
+    private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?, val nesting: Int) { var runs = 0 }
+    private class Frame(val id: Int, val fn: Any?)
+    /** A script-inserted external script: fetched on the page's pool, run on the script thread. */
+    private class Dyn(val el: Element, val url: String, val inOrder: Boolean) { @Volatile var result: Fetched? = null; var future: Future<Fetched>? = null }
+    private class Fetched(val code: String?, val error: String?)
+    /** [Fetched.error] of a download cut short by closing the page: not a failure to report. */
+    private val CANCELLED = "cancelled"
 
     private val SCRIPT_BUDGET_MS get() = page.scriptBudgetMs
     private val CALLBACK_BUDGET_MS get() = maxOf(page.scriptBudgetMs / 2, 1L)
     private val jsTypes = setOf("", "text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript")
+
+    // Timer state: touched only on the script thread.
     private val timers = PriorityQueue<Timer>(compareBy<Timer>({ it.at }, { it.seq }))
-    private val cancelled = HashSet<Int>()
+    private val frames = ArrayList<Frame>()
+    private var frameAt = -1L
+    /** Ids of timers and frame callbacks that haven't fired or been cleared (intervals stay until cleared). */
+    private val pending = HashSet<Int>()
     private var nextId = 1
     private var seq = 0L
-    private var now = 0L
+    private var nesting = 0
+    private var vnow = 0L          // virtual timeline, ms
+    private var skippedMs = 0L     // virtual time that passed without real time passing
+    private val epoch = System.nanoTime()
+    private val wallStart = System.currentTimeMillis()
+    private var seenVersion = 0
+    private var dirtyPending = false   // the page needs a redraw (throttled to one per frame)
+    private var relayoutPending = false   // ... and a new layout, because the DOM changed
+    private var horizon = 0L       // deterministic mode: how far virtual time may run; only load and clicks move it
+    /** Event tasks that arrived while the page was hidden; run when it shows again (each kind is coalesced at its source). */
+    private val held = ArrayList<() -> Unit>()
+    /** Tasks page scripts themselves queued (observer checks after a DOM change): they run right after the current callback, before the next timer. */
+    private val soon = ArrayDeque<() -> Unit>()
+    private var inSoon = false
+    private var scriptThread: Thread? = null
+    private var lastInvalidate = Long.MIN_VALUE / 2
+    private var pump: ScheduledFuture<*>? = null
+    /** How long creating the page's realm took: a measure of the device's speed (see [speed]). */
+    @Volatile private var setupMs = 0L
+    private var loadDeadline = 0L  // nanoTime by which the page's initial scripts must all be done; 0 = none
 
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true } }
-    private var realm: Realm? = null
+    // Script-inserted scripts (script thread only, except [inflight]).
+    private val dynQueue = ArrayList<Dyn>()          // fetching or fetched, not yet run; insertion order
+    private val inflight = ConcurrentLinkedQueue<Future<*>>()
+    private var pumping = false
+    private val arrivals = java.util.concurrent.LinkedBlockingQueue<Dyn>()   // fetches done: wakes a live page waiting during its load
+    private var dynHeld = false                       // fetched while the page was hidden: run when it shows
+    private var dynBytes = 0L
+    private var capLogged = false
+    /** Parser scripts still to run during the load (document.write adds to it). */
+    private var parserQueue: ArrayList<Element>? = null
+    private var parserIndex = 0
+
+    // Counters for the "scripts:" summary line and the error cap.
+    private var nFound = 0; private var nRun = 0; private var nFetchFailed = 0; private var nSkippedType = 0
+    private var nDynamic = 0; private var nDynamicRun = 0; private var nErrors = 0; private var nNotShown = 0; private var nBudget = 0
+    private var deadlineHit = false
+    /** A live page's load stopped waiting for its scripts, which went on. */
+    @Volatile private var loadOutlasted = false
+
+    @Volatile private var live = false
+    @Volatile private var visible = true
+    @Volatile private var stopped = false
+    @Volatile private var hasPending = false
+    @Volatile private var realm: Realm? = null
     private var host: DomBindings.Host? = null
+    /** True while the page still has timers or animation frames waiting. */
+    val busy: Boolean get() = !stopped && hasPending
+    /** Layout geometry, page environment and scroll/resize delivery for this page's scripts (see PageLayout). */
+    val layoutBridge = PageLayout(page, postTask = { runEvent(it) }, repaint = { dirtyPending = true })
 
-    /** Run the page's scripts, fire DOMContentLoaded/load, then drain timers. Gives up waiting after [timeoutMs]. */
-    fun run(timeoutMs: Long = 15000) {
-        val root = page.doc.documentElement ?: return
-        val scripts = (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
-        if (scripts.isEmpty()) { executor.shutdown(); return }
-        submit(timeoutMs) { runAll(scripts) }
+    /**
+     * Run [task] (scroll, resize, media query change, observer check) on the script thread like an event callback: page monitor,
+     * callback budget, microtasks, then [afterTask]. Does not wait. While the page is hidden the task waits for [setVisible].
+     */
+    fun runEvent(task: () -> Unit) {
+        if (stopped) return
+        if (Thread.currentThread() === scriptThread && inGuarded > 0) { soon.add(task); return }   // within a task: runs right after it
+        try { executor.execute { if (visible) runTask(task) else held.add(task) } } catch (e: RejectedExecutionException) {}
+    }
+    private fun runTask(task: () -> Unit) { execTask(task); afterTask() }
+    private fun execTask(task: () -> Unit) { val r = realm ?: return; guarded(CALLBACK_BUDGET_MS, "event") { task(); r.runMicrotasks() } }
+    private fun runSoon() {
+        if (inSoon) return
+        inSoon = true
+        try { while (!stopped) execTask(soon.removeFirstOrNull() ?: break) } finally { inSoon = false }
     }
 
-    private fun <T> submit(timeoutMs: Long, task: () -> T): T? {
-        val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { page.platform.log("js: $e"); throw e } } }
-            catch (e: Throwable) { page.platform.log("js: could not start script thread: $e"); return null }
+    /**
+     * After a task that came from outside (an event, a click): a live page reschedules its timers and asks for a redraw if the DOM
+     * changed; a deterministic one runs the timers due before its horizon at once (see [horizon]) and marks the page dirty.
+     */
+    private fun afterTask() {
+        runSoon()
+        if (stopped) return
+        if (page.liveScripts) { noteChanges(); rearm(); return }
+        drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20)
+        noteChanges()
+        if (dirtyPending) { dirtyPending = false; page.scriptsChanged(relayoutPending); relayoutPending = false }
+    }
+
+    private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true; Profiler.watch(it) } }.also {
+        it.removeOnCancelPolicy = true; it.setKeepAliveTime(30, TimeUnit.SECONDS); it.allowCoreThreadTimeOut(true)
+    }
+
+    private fun realNanos() = System.nanoTime() - epoch + skippedMs * 1_000_000
+    private fun realMs() = realNanos() / 1_000_000
+    private fun time() = if (live) realMs() else vnow
+
+    /** Run the page's scripts, fire DOMContentLoaded/load, then run the first timers. All of it stops after [timeoutMs]. */
+    fun run(timeoutMs: Long = 15000) {
+        val t0 = System.nanoTime()
+        val root = page.doc.documentElement
+        val all = if (root == null) emptyList() else (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") }.toList()
+        // parser scripts never run again (moved, cloned, re-inserted), whether or not they run now
+        for (e in all) { e.scriptStarted = true; e.parserInserted = true; e.forceAsync = false }
+        val scripts = all.filter { runnable(it) }
+        nFound = all.size; nSkippedType = all.size - scripts.size
+        if (scripts.isEmpty()) { stopped = true; executor.shutdown(); page.platform.log("scripts: ${summary(t0)}"); return }
+        // classic scripts in document order (async ones included: deterministic), then `defer` ones, as after parsing in a browser
+        val (deferred, normal) = scripts.partition { it.hasAttribute("defer") && !it.hasAttribute("async") && !it.getAttribute("src").isNullOrBlank() }
+        val end = t0 + timeoutMs * 1_000_000
+        loadDeadline = end
+        // a live page is already on screen: past the deadline its scripts go on as the page's own work (each task still under its
+        // budget), only the load stops waiting for them; a bare page (tests, the desktop tool) stops them, deterministically
+        val live = page.liveScripts
+        submit(timeoutMs + 1000, stopOnTimeout = !live) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
+        // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
+        if (!stopped && !loadOutlasted) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000, stopOnTimeout = !live) {}
+        val tm = page.timing
+        tm.scriptsMs = (System.nanoTime() - t0) / 1_000_000; tm.forcedLayouts = layoutBridge.layouts; tm.forcedLayoutMs = layoutBridge.layoutNanos / 1_000_000
+        tm.scriptFetchWaitMs = fetchWaitNanos / 1_000_000
+        page.platform.log("scripts: ${summary(t0)}")
+    }
+
+    /** "12 found, 9 run, 2 failed to fetch, 1 skipped (type), 3 errors, 4 timers pending, live, 820 ms" and what cut the load short. */
+    private fun summary(t0: Long): String {
+        val parts = ArrayList<String>()
+        parts.add("$nFound found"); parts.add("$nRun run")
+        if (nDynamic > 0) parts.add("$nDynamic inserted by scripts ($nDynamicRun run${if (dynQueue.isNotEmpty()) ", ${dynQueue.size} still loading" else ""})")
+        if (nFetchFailed > 0) parts.add("$nFetchFailed failed to fetch")
+        if (nSkippedType > 0) parts.add("$nSkippedType skipped (type)")
+        parts.add("$nErrors error${if (nErrors == 1) "" else "s"}" + if (nNotShown > 0) " ($nNotShown not shown)" else "")
+        if (nBudget > 0) parts.add("$nBudget stopped by the time budget")
+        if (deadlineHit) parts.add(if (loadOutlasted) "load deadline passed, scripts go on" else "load deadline hit")
+        if (realm != null && !stopped) { parts.add("${pending.size} timers pending"); parts.add(if (page.liveScripts) "live" else "deterministic") }
+        else if (stopped && realm != null) parts.add("stopped")
+        parts.add("${(System.nanoTime() - t0) / 1_000_000} ms" + if (setupMs > 0) " (realm setup $setupMs ms)" else "")
+        return parts.joinToString(", ")
+    }
+
+    /**
+     * Run [task] on the script thread and wait; a cancelled load stops the page's scripts, and so does a script still running after
+     * [timeoutMs] if [stopOnTimeout] (else the wait ends and the task goes on: [loadOutlasted]).
+     */
+    private fun <T> submit(timeoutMs: Long, stopOnTimeout: Boolean = true, task: () -> T): T? {
+        val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (!stopped) page.platform.log("js: $e"); throw e } } }
+            catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
-        catch (e: TimeoutException) { page.platform.log("js: still running after ${timeoutMs}ms, continuing without waiting"); null }
+        catch (e: TimeoutException) {
+            deadlineHit = true
+            if (stopOnTimeout) { page.platform.log("js: still running after ${timeoutMs}ms, stopping it"); abort("the load took too long") }
+            else { loadOutlasted = true; page.platform.log("js: still running after ${timeoutMs}ms: the load ends, the page's scripts go on") }
+            null
+        }
+        catch (e: InterruptedException) { abort("load cancelled"); Thread.currentThread().interrupt(); null }   // navigation
         catch (e: Exception) { null }
     }
 
-    fun shutdown() { realm?.interrupted = true; executor.shutdownNow() }
+    /** Last resort for a script stuck somewhere that doesn't check the budget: kill the page's scripts and wait briefly. */
+    private fun abort(reason: String) { shutdown(reason); try { executor.awaitTermination(1, TimeUnit.SECONDS) } catch (e: InterruptedException) {} }
 
-    /** Dispatch a click at [node] (or its nearest element). Returns true if a listener called preventDefault. */
-    fun dispatchClick(node: Node?, timeoutMs: Long = 5000): Boolean {
-        val r = realm ?: return false
-        val h = host ?: return false
-        var n = node; while (n != null && n !is Element) n = n.parent
-        val target = (n ?: return false)
-        return submit(timeoutMs) {
-            val prev = Realm.enter(r)
-            r.setBudget(CALLBACK_BUDGET_MS)
-            try {
-                val ev = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent")
-                val ok = h.hub.dispatch(h.wrap(target) as JSObject, ev)
-                r.runMicrotasks(); drainTimers(r)
-                !ok
-            } catch (e: ScriptTerminated) { page.platform.log("js: click handler: ${e.message}"); false } finally { r.clearBudget(); Realm.leave(prev) }
-        } ?: false
+    /** Stops the page's scripts for good: timers, animation frames, script fetches and whatever is running now. Safe from any thread. */
+    fun shutdown(reason: String = "page closed") {
+        val was = stopped
+        stopped = true; live = false
+        realm?.interrupted = true
+        while (true) (inflight.poll() ?: break).cancel(true)   // abandoned: a fetch that still finishes posts nothing
+        executor.shutdownNow()
+        if (!was && realm != null) page.platform.log("scripts: stopped ($reason)" + if (nNotShown > 0) ", $nNotShown more errors not shown" else "")
     }
 
+    /** Switch to real-time timers (see class comment). Called by the tab once the page is on screen. */
+    fun startLive() {
+        if (realm == null) return
+        try { executor.execute {
+            if (stopped) return@execute
+            live = true
+            if (vnow > realMs()) skippedMs += vnow - realMs()   // never let the clock run behind timers already due
+            page.platform.log("scripts: timers live (${pending.size} pending${if (dynQueue.isNotEmpty()) ", ${dynQueue.size} scripts still loading" else ""})")
+            rearm()
+        } } catch (e: RejectedExecutionException) {}
+    }
+
+    /** Timers, animation frames and page events wait while the page isn't visible (background tab, app in the background). */
+    fun setVisible(v: Boolean) {
+        val changed = visible != v
+        visible = v
+        try { executor.execute {
+            if (changed && live && !stopped) page.platform.log(if (v) "scripts: timers resumed (page visible)" else "scripts: timers paused (page hidden, ${pending.size} pending)")
+            if (visible && held.isNotEmpty()) { val tasks = ArrayList(held); held.clear(); for (t in tasks) runTask(t) }
+            if (visible && dynHeld) { dynHeld = false; pumpDynamic(false); afterTask() }
+            rearm()
+        } } catch (e: RejectedExecutionException) {}
+    }
+
+    /**
+     * Dispatch a click at [node] (or its nearest element) and wait for the answer: true if a listener called preventDefault.
+     * For a deterministic page (tests, the desktop tool), which waits up to 5 s for the script thread and 10 s for the handler,
+     * including the timers the click starts. A live page's host (the UI thread) must use [dispatchClickAsync] instead.
+     */
+    fun dispatchClick(node: Node?): Boolean {
+        val q = java.util.concurrent.ArrayBlockingQueue<Boolean>(1)
+        dispatchClickAsync(node) { q.offer(it) }
+        return try { q.poll(16, TimeUnit.SECONDS) ?: true } catch (e: InterruptedException) { Thread.currentThread().interrupt(); false }
+    }
+
+    /**
+     * Dispatch a click at [node] without waiting: [done] gets true if a listener called preventDefault, exactly once, on the script
+     * thread or a timeout thread. The handlers run only if they can start within [CLICK_QUEUE_MS] (the script thread free and the
+     * page not held by a layout); otherwise the click goes ahead without them ([done] (false)) and they never see it. Once started
+     * they are waited for: they run under [CLICK_BUDGET_MS] and the answer comes as soon as they and their microtasks end, before
+     * the observer checks and timers that follow. Only preventDefault skips the default action: a handler that throws or is
+     * stopped by its budget doesn't, and if an engine stall keeps the answer back [CLICK_STALL_MS] the default action goes ahead and
+     * the late answer is dropped. A deterministic page waits 5 s for the thread and runs the timers the click starts.
+     * [note] gets a few words on what happened to the handlers (for the `tap:` log line), just before [done].
+     */
+    fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) {
+        val r = realm; val h = host
+        var n = node; while (n != null && n !is Element) n = n.parent
+        val target = n
+        if (r == null || h == null || target == null || stopped) { note?.invoke(if (target == null) "none (no element)" else "none (scripts stopped)"); done(false); return }
+        val claimed = AtomicBoolean(); val answered = AtomicBoolean()
+        val t0 = System.nanoTime()
+        var why = "none"
+        fun answer(prevented: Boolean) { if (answered.compareAndSet(false, true)) { note?.invoke(why); done(prevented) } }
+        val live = page.liveScripts
+        val budget = if (live) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
+        try { executor.execute {
+            var ran = false
+            try {
+                var ev: EventObj? = null
+                guarded(budget, "click handler") {
+                    // claimed holding the page: a click that timed out waiting for the thread or for a layout never reaches the page
+                    if (!claimed.compareAndSet(false, true)) return@guarded
+                    ran = true
+                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
+                    val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent").also { ev = it }
+                    h.hub.dispatch(h.wrap(target) as JSObject, e)
+                    r.runMicrotasks()
+                }
+                if (!ran) return@execute
+                // also when a handler threw or ran out of budget: only preventDefault cancels the default action. A live page answers
+                // before what follows the task; a deterministic one after the timers the click started, so its callers see their effects
+                val prevented = ev?.defaultPrevented == true
+                why = "ran ${(System.nanoTime() - t0) / 1_000_000} ms, " + (if (prevented) "preventDefault" else "not prevented")
+                if (live) answer(prevented)
+                else horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
+                afterTask()
+                answer(prevented)
+            } finally { if (ran) { if (!answered.get()) why = "ended abnormally after ${(System.nanoTime() - t0) / 1_000_000} ms"; answer(false) } }
+        } } catch (e: RejectedExecutionException) { why = "skipped (scripts stopped)"; answer(false); return }
+        val queueMs = if (live) CLICK_QUEUE_MS else 5000L
+        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); why = "skipped (script thread busy ${queueMs} ms)"; answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
+        catch (e: RejectedExecutionException) {}
+    }
+
+    /** Nesting of [guarded] on the script thread: an event posted from inside a task joins [soon]; posted between tasks it is queued. */
+    private var inGuarded = 0
+
+    /** What the script thread is running now (a script's URL, "timer", "click handler"...): named in error lines. */
+    private var task = ""
+
+    /**
+     * Run [body] on the script thread inside the page's monitor with a time budget; however it ends, the thread stays usable.
+     * Any other exception (a Kotlin one: an engine bug) ends only this script or callback and is logged with where it happened.
+     */
+    private fun guarded(ms: Long, what: String, body: () -> Unit) {
+        val r = realm ?: return
+        if (stopped) return
+        synchronized(page) {
+            scriptThread = Thread.currentThread(); inGuarded++
+            val prev = Realm.enter(r)
+            val prevTask = task; task = what
+            // a bare page's scripts all end by the load deadline; a live page's tasks only by their own budgets
+            val clip = if (page.liveScripts) 0L else loadDeadline
+            val remaining = if (clip != 0L) maxOf((clip - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
+            r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = clip
+            val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
+            try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
+            catch (e: JSException) { r.reportError(e.value) }
+            // how long, and how much of it was layouts the script forced: tells a slow loop from one that asks for layout again and again
+            catch (e: ScriptTerminated) { if (!stopped) { nBudget++; val n = layoutBridge.layouts - l0; page.platform.log("js: $what: ${e.message} [${(System.nanoTime() - t0) / 1_000_000} ms, $n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms]") } }
+            catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
+            catch (e: OutOfMemoryError) { outOfMemory(what) }
+            catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
+            finally {
+                r.clearBudget(); Realm.leave(prev); task = prevTask; inGuarded--
+                val ms = (System.nanoTime() - t0) / 1_000_000   // a callback that got through but took a large part of its budget (React's synchronous renders), so a near miss shows in the log too
+                if (ms >= SLOW_CALLBACK_MS && !what.contains('/') && ++nSlowCallbacks <= MAX_SLOW_LINES && !stopped) page.platform.log("js: slow $what: $ms ms (${layoutBridge.layouts - l0} forced layouts)")
+            }
+        }
+    }
+
+    private fun engineFault(e: Throwable) { if (!stopped) logError("js: engine error in $task: ${describeFault(e)}") }
+
+    private var nConsole = 0
+    /** Page console output: long lines are cut and only the first [MAX_CONSOLE_LINES] per page are logged. */
+    private fun console(s: String) {
+        if (++nConsole > MAX_CONSOLE_LINES) { if (nConsole == MAX_CONSOLE_LINES + 1) page.platform.log("console: (more console output not shown)"); return }
+        page.platform.log("console: " + if (s.length > 1500) s.take(1500) + "..." else s)
+    }
+
+    /** Error lines are capped per page so a failing loop cannot flood the log; the rest are counted (summary and stop lines). */
+    private fun logError(line: String) { if (stopped) return; nErrors++;   // a page that was closed or stopped reports no more (its cancelled fetch() and XHR reject with an interruption)
+         if (nErrors <= MAX_ERROR_LINES) page.platform.log(line) else nNotShown++ }
+
+    /** Out of memory: the page's scripts are dropped from the app's heap rather than risking the whole app. */
+    private fun outOfMemory(what: String) {
+        stopped = true; live = false
+        realm?.interrupted = true
+        timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
+        dynQueue.clear(); while (true) (inflight.poll() ?: break).cancel(true)
+        realm = null; host = null
+        pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
+        page.platform.log("js: $what: out of memory, page scripts stopped")
+        page.platform.log("scripts: stopped (out of memory)")
+    }
+
+    /** Classic scripts only. Modules aren't supported, so (like a browser without modules) `nomodule` fallbacks do run. */
     private fun runnable(e: Element): Boolean {
-        if (e.hasAttribute("nomodule")) return false
         val type = (e.getAttribute("type") ?: "").substringBefore(';').trim().lowercase()
         val lang = (e.getAttribute("language") ?: "").lowercase()
         return type in jsTypes && (lang.isEmpty() || lang.startsWith("javascript"))
     }
 
-    private fun runAll(scripts: List<Element>) {
-        val r = Realm()
-        r.errorReporter = { page.platform.log("js error: " + JsShell.inspect(it, 0)) }
-        JsShell.installConsole(r) { page.platform.log("console: $it") }
-        val h = DomBindings.install(r, page.doc)
-        realm = r; host = h
-        WebApis.install(r, page.doc, h, page.deviceWidth, page.deviceHeight)
-        NetApis.install(r, page.doc, h, page.http, page.referrer)
-        installWindow(r)
-        for (s in scripts) {
-            val src = s.getAttribute("src")
-            val (code, name) = if (src != null && src.isNotBlank()) fetch(UrlUtil.resolve(page.doc.url, src.trim())) ?: continue else s.textContent to "inline"
-            h.currentScript = s
-            r.setBudget(SCRIPT_BUDGET_MS)
-            try { r.runScript(code, name) } catch (e: ScriptTerminated) { page.platform.log("js: $name: ${e.message}") } finally { h.currentScript = null; r.clearBudget() }
-        }
-        fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
-        fire(r, h, "load", target = r.global, state = "complete")
-        drainTimers(r)
+    /** Called on the script thread (between scripts) once the render-blocking parser scripts have run: the page can be shown. */
+    @Volatile var onRenderBlockingDone: (() -> Unit)? = null
+    private var renderBlockingDone = false
+    /** A classic script in `<head>` that isn't async or deferred: browsers don't paint before it has run. */
+    private fun renderBlocking(s: Element): Boolean {
+        val external = !s.getAttribute("src").isNullOrBlank()
+        if (external && (s.hasAttribute("async") || s.hasAttribute("defer"))) return false
+        var n = s.parent; val head = page.doc.head ?: return false
+        while (n != null) { if (n === head) return true; n = n.parent }
+        return false
     }
+
+    /** External parser scripts, fetching on the page's pool ([prefetch]). */
+    private val fetches = HashMap<Element, Future<Fetched>>()
+    /** Start downloading the document's external scripts now (the page can do other work, such as showing itself, meanwhile). Loading thread. */
+    fun prefetch() {
+        val root = page.doc.documentElement ?: return
+        for (s in sequenceOf(root) + root.descendants()) if (s.isHtml("script") && runnable(s) && s !in fetches)
+            s.getAttribute("src")?.takeIf { it.isNotBlank() }?.let { src -> startFetch(UrlUtil.resolve(page.doc.url, src.trim()))?.let { fetches[s] = it } }
+    }
+
+    private fun runAll(scripts: List<Element>) {
+        // external parser scripts are fetched in parallel on the page's pool, then run in order
+        prefetch()
+        val setup0 = System.nanoTime()
+        val r = Realm()
+        r.errorReporter = { reportUncaught(it) }
+        r.internalErrorReporter = { engineFault(it) }
+        r.onUnhandledRejection = { p, reason -> unhandledRejection(p, reason) }
+        r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
+        r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
+        JsShell.installConsole(r) { console(it) }
+        val h = DomBindings.install(r, page.doc, layoutBridge)
+        realm = r; host = h
+        h.log = { page.platform.log("js: $it") }
+        WebApis.install(r, page.doc, h)
+        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
+        else NetApis.install(r, page.doc, h, page.http, page.referrer)
+        installWindow(r)
+        setupMs = (System.nanoTime() - setup0) / 1_000_000
+        page.onRealmCreated?.invoke(r)
+        page.doc.insertionHook = hook
+        val queue = ArrayList(scripts); parserQueue = queue
+        h.onWrite = { written -> queue.addAll(parserIndex + 1, written.filter { runnable(it) }); nFound += written.size }
+        var inline = 0
+        parserIndex = 0
+        while (parserIndex < queue.size) {
+            val s = queue[parserIndex]
+            if (stopped) return
+            if (!renderBlockingDone && !renderBlocking(s)) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
+            if (!page.liveScripts && loadDeadline != 0L && System.nanoTime() > loadDeadline) { deadlineHit = true; page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
+            val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
+            if (src != null) {
+                val url = UrlUtil.resolve(page.doc.url, src.trim())
+                val res = awaitFetch(fetches[s] ?: startFetch(url), url, if (page.liveScripts) 0L else loadDeadline)
+                if (res?.code != null) { runClassic(s, res.code, url); guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(s, "load") } }
+                else {
+                    if (res != null && res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed $url: ${res.error}") }
+                    guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(s, "error") }
+                }
+            } else runClassic(s, s.textContent, "inline#${++inline}")
+            runSoon()
+            parserIndex++
+        }
+        parserQueue = null
+        if (!renderBlockingDone) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
+        fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
+        // `load` waits for the scripts inserted so far (a live page only briefly: later ones run as they arrive)
+        if (dynQueue.isNotEmpty()) pumpDynamic(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
+        fire(r, h, "load", target = r.global, state = "complete")
+        if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
+        else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }
+        runSoon()
+        seenVersion = page.doc.renderVersion   // from here on, DOM changes ask for a redraw
+    }
+
+    /** Run one classic script as its own task: `document.currentScript` is [e] meanwhile. */
+    private fun runClassic(e: Element, code: String, name: String) {
+        val h = host ?: return; val r = realm ?: return
+        val prev = h.currentScript
+        h.currentScript = e
+        val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
+        try { guarded(SCRIPT_BUDGET_MS, name) { r.runScript(code, name) } } finally { h.currentScript = prev }
+        nRun++
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        if (ms >= SLOW_SCRIPT_MS && ++nSlow <= MAX_SLOW_LINES) {
+            val n = layoutBridge.layouts - l0
+            page.platform.log("js: slow script ${if (name.length > 100) name.take(70) + "..." + name.takeLast(20) else name}: $ms ms" + if (n > 0) " ($n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms)" else "")
+        }
+        if (loadDeadline != 0L) page.onScriptProgress?.invoke(nRun, maxOf(nRun, nFound - nSkippedType))
+    }
+    private var nSlow = 0
+    private var nSlowCallbacks = 0
+    /** Time the script thread spent waiting for script downloads during the load. */
+    private var fetchWaitNanos = 0L
 
     private fun fire(r: Realm, h: DomBindings.Host, type: String, target: JSObject, state: String) {
         h.readyState = state
-        try { h.hub.dispatch(target, h.hub.create(type, bubbles = type == "DOMContentLoaded", cancelable = false)) } catch (e: JSException) { r.reportError(e.value) }
+        guarded(SCRIPT_BUDGET_MS, type) {
+            try { h.hub.dispatch(target, h.hub.create(type, bubbles = type == "DOMContentLoaded", cancelable = false)) } catch (e: JSException) { r.reportError(e.value) }
+            r.runMicrotasks()
+        }
+    }
+
+    /** `load` or `error` at a script element (its onload/onerror property, attribute or listeners), then microtasks. Call inside a task. */
+    private fun elementEvent(e: Element, type: String) {
+        val h = host ?: return; val r = realm ?: return
+        val target = h.wrap(e) as? JSObject ?: return
+        r.isolate { h.hub.dispatch(target, h.hub.create(type, bubbles = false, cancelable = false)) }
         r.runMicrotasks()
     }
 
-    private fun fetch(abs: String): Pair<String, String>? = try {
+    // ------------------------------------------------------------------ fetching scripts
+    private fun fetchScript(abs: String): Fetched = page.fetchingNow { fetchScriptNow(abs) }
+    private fun fetchScriptNow(abs: String): Fetched = try {
         val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url))
-        if (resp.ok) Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" }) to abs else { page.platform.log("js fetch $abs: HTTP ${resp.status}"); null }
-    } catch (e: Exception) { page.platform.log("js fetch $abs: $e"); null }
+        if (resp.ok) Fetched(Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" }), null) else Fetched(null, "HTTP ${resp.status}")
+    } catch (e: Exception) { if (page.isCancel(e)) { page.noteCancelled("scripts"); Fetched(null, CANCELLED) } else Fetched(null, e.toString()) }
+
+    /** Fetch [abs] on the page's pool; [then] runs on the pool thread when it is done (not after [shutdown]). Null if the page is shutting down. */
+    private fun startFetch(abs: String, then: (Fetched) -> Unit = {}): Future<Fetched>? {
+        if (stopped) return null
+        return try { page.submitFetch { fetchScript(abs).also { if (!stopped) then(it) } }.also { inflight.add(it) } }
+        catch (e: RejectedExecutionException) { null }
+    }
+
+    /** Wait (on the script thread) for a fetch until [deadline] (nanoTime, 0 = none); null if it timed out or the page stopped. */
+    private fun awaitFetch(f: Future<Fetched>?, url: String, deadline: Long): Fetched? {
+        if (f == null) return null
+        if (!f.isDone) { val w0 = System.nanoTime(); try { f.get(if (deadline == 0L) 60_000L else maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) } catch (e: Exception) {}; fetchWaitNanos += System.nanoTime() - w0 }
+        return try { f.get(if (deadline == 0L) 60_000L else maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) }
+        catch (e: TimeoutException) { deadlineHit = true; page.platform.log("js: gave up waiting for $url (load deadline)"); null }
+        catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }
+        catch (e: Exception) { null }
+    }
+
+    // ------------------------------------------------------------------ script-inserted scripts
+    /** DOM insertions and attribute changes by page scripts: a `<script>` that becomes connected (or gets its src or text) is prepared. */
+    private val hook = object : InsertionHook {
+        override fun inserted(nodes: List<Node>) {
+            if (Thread.currentThread() !== scriptThread || stopped) return
+            val found = ArrayList<Element>()
+            for (n in nodes) {
+                if (n is Text) (n.parent as? Element)?.takeIf { it.isHtml("script") }?.let { found.add(it) }
+                if (n is Element) for (e in sequenceOf(n) + n.descendants()) if (e.isHtml("script")) found.add(e)
+            }
+            for (e in found) prepare(e)
+        }
+        override fun attributeSet(e: Element, name: String) {
+            if (name == "src" && e.isHtml("script") && Thread.currentThread() === scriptThread && !stopped) prepare(e)
+        }
+    }
+
+    /** HTML's "prepare the script element" for a script inserted by script: once per element ("already started"). */
+    private fun prepare(e: Element) {
+        if (e.scriptStarted || !e.isConnected) return
+        val src = e.getAttribute("src")
+        if (src == null && e.textContent.isEmpty()) return   // waits for its src or text
+        if (!runnable(e)) return
+        e.scriptStarted = true
+        nFound++; nDynamic++
+        val h = host ?: return
+        if (src == null) {   // inline: runs now, inside the task that inserted it
+            val r = realm ?: return
+            val prev = h.currentScript; h.currentScript = e
+            // nested in the inserting task: its microtasks run when that task ends
+            try { r.isolate { r.evalScript(e.textContent, "inline#d$nDynamic") } } finally { h.currentScript = prev }
+            nRun++; nDynamicRun++
+            return
+        }
+        if (src.isBlank() || nDynamic > page.maxInsertedScripts || dynBytes > page.maxInsertedScriptBytes) {
+            if (src.isNotBlank()) capReached()
+            soon.add { elementEvent(e, "error") }   // as its own step, after the inserting code
+            return
+        }
+        val url = UrlUtil.resolve(page.doc.url, src.trim())
+        val d = Dyn(e, url, inOrder = !e.forceAsync && !e.hasAttribute("async"))
+        dynQueue.add(d)
+        d.future = startFetch(url) { res -> d.result = res; arrivals.offer(d); postPump() }
+        if (d.future == null) dynQueue.remove(d)
+    }
+
+    private fun capReached() {
+        if (capLogged) return
+        capLogged = true
+        page.platform.log("js: more than ${page.maxInsertedScripts} script-inserted scripts or ${page.maxInsertedScriptBytes / 1024} KB of them on this page, the rest are not run")
+    }
+
+    /** Pool thread: a fetch finished. A live page runs what is ready as a task of its own; a deterministic one runs them in [drainVirtual]. */
+    private fun postPump() {
+        if (stopped || !page.liveScripts) return
+        try { executor.execute { if (stopped) return@execute; if (!visible) { dynHeld = true; return@execute }; pumpDynamic(false); afterTask() } } catch (e: RejectedExecutionException) {}
+    }
+
+    /**
+     * Run fetched script-inserted scripts: those already fetched, async ones as they came and `async = false` ones in insertion
+     * order. With [wait], until [deadline] or none is left: a live page (its load) waits for the next arrival; a deterministic
+     * page runs every one in insertion order, waiting for each, so network timing never changes the result.
+     */
+    private fun pumpDynamic(wait: Boolean, deadline: Long = 0L) {
+        if (pumping) return
+        pumping = true
+        try {
+            while (!stopped) {
+                var d: Dyn? = null
+                var res: Fetched? = null
+                if (wait && !page.liveScripts) {
+                    d = dynQueue.firstOrNull() ?: break
+                    res = d.result ?: awaitFetch(d.future, d.url, deadline) ?: break
+                } else {
+                    val firstInOrder = dynQueue.firstOrNull { it.inOrder }
+                    d = dynQueue.firstOrNull { it.result != null && (!it.inOrder || it === firstInOrder) }
+                    if (d != null) res = d.result
+                    else if (!wait || dynQueue.isEmpty()) break
+                    else {
+                        val left = (deadline - System.nanoTime()) / 1_000_000
+                        val w0 = System.nanoTime()
+                        if (left <= 0 || (try { arrivals.poll(left, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }).also { fetchWaitNanos += System.nanoTime() - w0 } == null) break
+                        continue
+                    }
+                }
+                dynQueue.remove(d!!)
+                runDynamic(d, res!!)
+                runSoon()
+            }
+        } finally { pumping = false }
+    }
+
+    private fun runDynamic(d: Dyn, res: Fetched) {
+        val code = res.code
+        if (code == null) { if (res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed ${d.url}: ${res.error}") } }
+        else if (dynBytes + code.length > page.maxInsertedScriptBytes) capReached()
+        else {
+            dynBytes += code.length
+            runClassic(d.el, code, d.url); nDynamicRun++
+            guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(d.el, "load") }
+            return
+        }
+        guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(d.el, "error") }
+    }
+
+    /** Deterministic page: scripts that timers or clicks inserted run before virtual time moves on (waiting for their fetch). */
+    private fun drainDynamicDeterministic() {
+        if (page.liveScripts || dynQueue.isEmpty()) return
+        pumpDynamic(true, if (loadDeadline != 0L) loadDeadline else System.nanoTime() + page.scriptTimeoutMs * 1_000_000)
+        if (dynQueue.isNotEmpty()) { page.platform.log("js: ${dynQueue.size} script-inserted scripts did not arrive in time, dropped"); dynQueue.forEach { it.future?.cancel(true) }; dynQueue.clear() }
+    }
+
+    // ------------------------------------------------------------------ errors
+    /** An uncaught JS error: one log line with where it was thrown and a short stack, then the window's `error` event. */
+    private fun reportUncaught(v: Any?) {
+        val trace = (v as? JSError)?.trace ?: emptyList()
+        val msg = JSException.describe(v)
+        val top = trace.firstOrNull()
+        logError("js error: $msg" + (if (top != null) " (${short(top)})" else " (in $task)") + trace.drop(1).take(4).joinToString("") { "\n    at ${if (it.fn.isEmpty()) short(it) else "${it.fn} (${short(it)})"}" })
+        val r = realm ?: return; val h = host ?: return
+        if (inErrorEvent) return   // an error in an error handler is only logged
+        inErrorEvent = true
+        try {
+            val ev = h.hub.create("error", bubbles = false, cancelable = true, kind = "ErrorEvent")
+            val file = top?.file ?: ""; val line = (top?.line ?: 0).toDouble(); val col = (top?.col ?: 0).toDouble()
+            ev.defineData("message", "Uncaught $msg", PWEC); ev.defineData("filename", file, PWEC); ev.defineData("lineno", line, PWEC)
+            ev.defineData("colno", col, PWEC); ev.defineData("error", v, PWEC)
+            ev.handlerArgs = arrayOf("Uncaught $msg", file, line, col, v)   // window.onerror(message, source, lineno, colno, error)
+            r.isolate { h.hub.dispatch(r.global, ev) }
+        } finally { inErrorEvent = false }
+    }
+    private var inErrorEvent = false
+
+    /** A promise rejected with no handler by the end of a task: logged, then `unhandledrejection` at the window. */
+    private fun unhandledRejection(p: JSObject, reason: Any?) {
+        val top = (reason as? JSError)?.trace?.firstOrNull()
+        logError("js unhandled rejection: ${JSException.describe(reason)}" + if (top != null) " (${short(top)})" else " (in $task)")
+        val r = realm ?: return; val h = host ?: return
+        if (inErrorEvent) return
+        inErrorEvent = true
+        try {
+            val ev = h.hub.create("unhandledrejection", bubbles = false, cancelable = true, kind = "PromiseRejectionEvent")
+            ev.defineData("promise", p, PWEC); ev.defineData("reason", reason, PWEC)
+            r.isolate { h.hub.dispatch(r.global, ev) }
+            r.runMicrotasks()
+        } finally { inErrorEvent = false }
+    }
 
     private fun installWindow(r: Realm) = with(r) {
+        /** setTimeout/setInterval: a timer nested more than 5 deep waits at least 4 ms, and intervals never go below 4 ms (as browsers do). */
         fun add(repeat: Boolean) = { _: Any?, a: Array<Any?>, _2: Any? ->
             val fn = a.arg(0)
-            val delay = maxOf(0L, JS.toNumber(a.arg(1)).let { if (it.isNaN()) 0.0 else it }.toLong())
+            var delay = JS.toNumber(a.arg(1)).let { if (it.isNaN()) 0.0 else it }.coerceIn(0.0, 2147483647.0).toLong()
+            val level = nesting + 1
+            if (level > 5 && delay < 4) delay = 4
             val id = nextId++
-            timers.add(Timer(id, now + delay, seq++, fn, if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray(), if (repeat) maxOf(delay, 1L) else null))
+            pending.add(id); hasPending = true
+            timers.add(Timer(id, time() + delay, seq++, fn, if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray(), if (repeat) maxOf(delay, 4L) else null, level))
             id.toDouble()
         }
+        fun clear(a: Array<Any?>) { if (a.arg(0) is Double) pending.remove(JS.toNumber(a.arg(0)).toInt()); hasPending = pending.isNotEmpty() }
         method(global, "setTimeout", 2, add(false))
         method(global, "setInterval", 2, add(true))
         method(global, "requestAnimationFrame", 1) { _, a, _ ->
             val id = nextId++
-            timers.add(Timer(id, now + 16, seq++, a.arg(0), arrayOf(now + 16.0), null))
+            frames.add(Frame(id, a.arg(0))); pending.add(id); hasPending = true
+            if (frameAt < 0) frameAt = time() + FRAME_MS
             id.toDouble()
         }
-        method(global, "cancelAnimationFrame", 1) { _, a, _ -> if (a.arg(0) is Double) cancelled.add(JS.toNumber(a.arg(0)).toInt()); Undefined }
-        for (n in listOf("clearTimeout", "clearInterval")) method(global, n, 1) { _, a, _ -> if (a.arg(0) is Double) cancelled.add(JS.toNumber(a.arg(0)).toInt()); Undefined }
+        method(global, "cancelAnimationFrame", 1) { _, a, _ -> clear(a); Undefined }
+        for (n in listOf("clearTimeout", "clearInterval")) method(global, n, 1) { _, a, _ -> clear(a); Undefined }
 
-        val loc = JSObject(objectProto)
-        val u = try { java.net.URI(page.doc.url) } catch (e: Exception) { null }
-        loc.defineData("href", page.doc.url, PWEC)
-        loc.defineData("protocol", (u?.scheme ?: "about") + ":", PWEC)
-        loc.defineData("host", u?.authority ?: "", PWEC)
-        loc.defineData("hostname", u?.host ?: "", PWEC)
-        loc.defineData("pathname", u?.rawPath?.ifEmpty { "/" } ?: "", PWEC)
-        loc.defineData("search", u?.rawQuery?.let { "?$it" } ?: "", PWEC)
-        loc.defineData("hash", u?.rawFragment?.let { "#$it" } ?: "", PWEC)
-        loc.defineData("origin", if (u?.host != null) "${u.scheme}://${u.authority}" else "null", PWEC)
-        global.defineData("location", loc, PWC)
-        (global.get("document", global) as? JSObject)?.defineData("location", loc, PWC)
+        installLocationAndHistory(r)
         val nav = JSObject(objectProto)
         nav.defineData("userAgent", page.http.userAgent, PWEC)
         nav.defineData("language", "en-US", PWEC)
@@ -149,20 +696,250 @@ class ScriptRunner(private val page: Page) {
         global.defineData("navigator", nav, PWC)
     }
 
-    /** Run pending timers in order on a virtual clock (no real waiting), bounded so runaway loops end. */
-    private fun drainTimers(r: Realm) {
-        var ran = 0
-        val deadline = now + 3000
-        while (true) {
-            val t = timers.poll() ?: break
-            if (t.at > deadline || ran >= 500) { timers.add(t); break }
-            if (t.id in cancelled) continue
-            now = maxOf(now, t.at); ran++; t.runs++
-            r.setBudget(CALLBACK_BUDGET_MS)
-            if (JS.isCallable(t.fn)) try { r.call(t.fn, Undefined, t.args) } catch (e: JSException) { r.reportError(e.value) } catch (e: ScriptTerminated) { page.platform.log("js: timer: ${e.message}") }
-            r.clearBudget()
-            r.runMicrotasks()
-            if (t.interval != null && t.runs < 20 && t.id !in cancelled) timers.add(Timer(t.id, now + t.interval, seq++, t.fn, t.args, t.interval).also { it.runs = t.runs })
+    // ------------------------------------------------------------------ location and history
+    private var historyState: Any? = JSNull
+    private var historyLength = 1
+    private var scrollRestoration = "auto"
+    private fun uri(u: String) = try { java.net.URI(u) } catch (e: Exception) { null }
+    private fun originOf(u: String) = uri(u)?.let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else null } ?: "null"
+    private fun noFragment(u: String) = u.substringBefore('#')
+
+    /** `location` reads the page's current URL; assigning navigates the tab (a fragment-only change stays in the document). */
+    private fun installLocationAndHistory(r: Realm) = with(r) {
+        val loc = JSObject(objectProto)
+        fun part(name: String, f: (java.net.URI?) -> String, set: ((String) -> String?)? = null) = loc.defineAccessor(name,
+            native("get $name", 0) { _, _, _ -> f(uri(page.url)) },
+            native("set $name", 1) { _, a, _ -> set?.invoke(JS.toStringSafe(a.arg(0)))?.let { navigate(it, false) }; Undefined }, PE or PC)
+        part("href", { page.url }) { UrlUtil.resolve(page.doc.url, it.trim()) }
+        part("protocol", { u -> (u?.scheme ?: "about") + ":" })
+        part("host", { u -> u?.rawAuthority?.substringAfter('@') ?: "" })
+        part("hostname", { u -> u?.host ?: "" })
+        part("port", { u -> u?.port?.takeIf { it >= 0 }?.toString() ?: "" })
+        part("pathname", { u -> u?.rawPath?.ifEmpty { "/" } ?: "" }) { p -> page.url.substringBefore('#').substringBefore('?').let { cur -> UrlUtil.resolve(cur, if (p.startsWith("/")) p else "/$p") } }
+        part("search", { u -> u?.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" } ?: "" }) { q -> page.url.substringBefore('#').substringBefore('?') + (if (q.isEmpty() || q == "?") "" else "?" + q.removePrefix("?")) }
+        part("hash", { u -> u?.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" } ?: "" }) { h -> noFragment(page.url) + "#" + h.removePrefix("#") }
+        part("origin", { _ -> originOf(page.url) })
+        method(loc, "assign", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), false); Undefined }
+        method(loc, "replace", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), true); Undefined }
+        method(loc, "reload", 0) { _, _, _ -> requestLoad(page.url, true); Undefined }
+        method(loc, "toString", 0) { _, _, _ -> page.url }   // `new URL(x, location)`, "" + location
+        method(loc, "valueOf", 0) { t, _, _ -> t }
+        val doc = global.get("document", global) as? JSObject
+        // `location = url` and `document.location = url` navigate too
+        for (o in listOfNotNull(global, doc)) o.defineAccessor("location", native("get location", 0) { _, _, _ -> loc },
+            native("set location", 1) { _, a, _ -> navigate(UrlUtil.resolve(page.doc.url, JS.toStringSafe(a.arg(0)).trim()), false); Undefined }, PE or PC)
+        if (doc != null) for (n in listOf("URL", "documentURI")) getter(doc, n) { _, _, _ -> page.url }
+
+        val hist = JSObject(objectProto)
+        getter(hist, "length") { _, _, _ -> historyLength.toDouble() }
+        getter(hist, "state") { _, _, _ -> historyState }
+        accessor(hist, "scrollRestoration", { _, _, _ -> scrollRestoration }) { _, a, _ -> JS.toStringSafe(a.arg(0)).let { if (it == "auto" || it == "manual") scrollRestoration = it }; Undefined }
+        fun change(a: Array<Any?>, replace: Boolean, what: String) {
+            val json = if (a.arg(0) === Undefined) null else JsonBuiltins.stringify(this, a.arg(0), Undefined, Undefined) as? String
+            if (a.arg(0) !== Undefined && json == null) throw makeException(errorProto, "DataCloneError: Failed to execute '$what' on 'History': the state could not be cloned.")
+            val raw = a.arg(2)
+            val target = if (JS.isNullish(raw)) page.url else UrlUtil.resolve(page.doc.url, JS.toStringSafe(raw).trim())
+            if (originOf(target) != originOf(page.url) || !(target.startsWith("http:") || target.startsWith("https:") || target == page.url))
+                throw makeException(errorProto, "SecurityError: Failed to execute '$what' on 'History': A history state object with URL '$target' cannot be created in a document with origin '${originOf(page.url)}' and URL '${page.url}'.")
+            historyState = parseState(json)   // a copy, as with structured clone (here a JSON round trip)
+            if (!replace) historyLength++
+            page.changeUrl(target)
+            page.onUrlChange?.invoke(target, replace, json, false)
         }
+        method(hist, "pushState", 2) { _, a, _ -> change(a, false, "pushState"); Undefined }
+        method(hist, "replaceState", 2) { _, a, _ -> change(a, true, "replaceState"); Undefined }
+        method(hist, "back", 0) { _, _, _ -> page.onHistoryGo?.invoke(-1); Undefined }
+        method(hist, "forward", 0) { _, _, _ -> page.onHistoryGo?.invoke(1); Undefined }
+        method(hist, "go", 0) { _, a, _ -> val n = JS.toNumber(a.arg(0)).let { if (it.isNaN()) 0 else it.toInt() }; if (n == 0) requestLoad(page.url, true) else page.onHistoryGo?.invoke(n); Undefined }
+        global.defineData("history", hist, PWC)
+    }
+
+    private fun parseState(json: String?): Any? = json?.let { j -> realm?.let { r -> try { JsonBuiltins.JsonParser(r, j).parseTop() } catch (e: JSException) { JSNull } } } ?: JSNull
+
+    /** Script navigation to [abs]: a change of fragment only stays in this document (hashchange); anything else asks the tab to load it. */
+    private fun navigate(abs: String, replace: Boolean) {
+        if (abs.startsWith("javascript:", ignoreCase = true)) return
+        if (abs.contains('#') && noFragment(abs) == noFragment(page.url)) {
+            val old = page.url
+            if (abs != old) {
+                if (!replace) historyLength++
+                historyState = JSNull
+                page.changeUrl(abs)
+                page.onUrlChange?.invoke(abs, replace, null, true)
+                soon.add { hashChange(old, abs) }   // its own step, after the assigning script
+            } else page.onUrlChange?.invoke(abs, true, null, true)   // same fragment: only scrolls
+            return
+        }
+        requestLoad(abs, replace)
+    }
+    private fun requestLoad(abs: String, replace: Boolean) {
+        val nav = page.onNavigate
+        if (nav == null) { page.platform.log("js: navigation to $abs ignored (no tab)"); return }
+        page.platform.log("scripts: page navigates to $abs${if (replace) " (replace)" else ""}")
+        nav(abs, replace)
+    }
+    private fun hashChange(old: String, new: String) {
+        val h = host ?: return; val r = realm ?: return
+        val ev = h.hub.create("hashchange", bubbles = false, cancelable = false, kind = "HashChangeEvent")
+        ev.defineData("oldURL", old, PWEC); ev.defineData("newURL", new, PWEC)
+        r.isolate { h.hub.dispatch(r.global, ev) }
+        r.runMicrotasks()
+    }
+
+    /** The tab moved to another entry of this document (back/forward over pushState or fragment entries): `popstate`, and `hashchange` if the fragment changed. */
+    fun traversed(old: String, url: String, stateJson: String?) {
+        runEvent {
+            historyState = parseState(stateJson)
+            val h = host ?: return@runEvent; val r = realm ?: return@runEvent
+            val ev = h.hub.create("popstate", bubbles = false, cancelable = false, kind = "PopStateEvent")
+            ev.defineData("state", historyState, PWEC)
+            r.isolate { h.hub.dispatch(r.global, ev) }
+            r.runMicrotasks()
+            if (old.substringAfter('#', "") != url.substringAfter('#', "") && noFragment(old) == noFragment(url)) hashChange(old, url)
+        }
+    }
+
+    /** The user followed a link to a fragment of this document: location follows and `hashchange` fires. */
+    fun fragmentNavigated(old: String, url: String) {
+        runEvent { historyLength++; historyState = JSNull; if (old != url) hashChange(old, url) }
+    }
+
+    // ------------------------------------------------------------------ timers
+    private fun virtualCallbacks(virtualMs: Long) = maxOf(500L, virtualMs / 2).toInt()
+
+    private fun dropCancelled() { while (true) { val t = timers.peek() ?: break; if (t.id in pending) break; timers.poll() } }
+
+    /** Run one timer callback (a cancelled one is skipped) and re-arm an interval. [maxRuns] bounds an interval in the virtual drain. */
+    private fun runTimer(t: Timer, maxRuns: Int) {
+        if (t.id !in pending) return
+        val interval = t.interval
+        if (interval == null) pending.remove(t.id)
+        nesting = t.nesting
+        guarded(CALLBACK_BUDGET_MS, "timer") {
+            if (JS.isCallable(t.fn)) try { realm!!.call(t.fn, Undefined, t.args) } catch (e: JSException) { realm!!.reportError(e.value) }
+            realm!!.runMicrotasks()
+        }
+        nesting = 0
+        // Next run counts from the due time, but a page that fell behind runs once, not in a burst.
+        if (interval != null && t.id in pending && ++t.runs < maxRuns) {
+            val due = t.at + interval
+            timers.add(Timer(t.id, if (due > time()) due else time() + interval, seq++, t.fn, t.args, interval, t.nesting + 1).also { it.runs = t.runs })
+        } else if (interval != null) pending.remove(t.id)
+        hasPending = pending.isNotEmpty()
+    }
+
+    /** One animation frame: every callback registered so far, with one timestamp; callbacks registered meanwhile wait for the next. */
+    private fun runFrame() {
+        val batch = ArrayList(frames); frames.clear(); frameAt = -1
+        val stamp = realNanos() / 1e6   // = performance.now()
+        for (f in batch) {
+            if (!pending.remove(f.id) || stopped) continue
+            guarded(CALLBACK_BUDGET_MS, "animation frame") {
+                if (JS.isCallable(f.fn)) try { realm!!.call(f.fn, Undefined, arrayOf(stamp)) } catch (e: JSException) { realm!!.reportError(e.value) }
+                realm!!.runMicrotasks()
+            }
+        }
+        hasPending = pending.isNotEmpty()
+    }
+
+    /** Deterministic mode: run what's due up to virtual time [until] in order, jumping the clock to each due time. */
+    private fun drainVirtual(until: Long, maxCallbacks: Int, maxRuns: Int) {
+        val deadline = until
+        var ran = 0
+        while (!stopped) {
+            runSoon()
+            drainDynamicDeterministic()
+            dropCancelled()
+            val t = timers.peek()
+            val tAt = t?.at ?: Long.MAX_VALUE
+            val fAt = if (frameAt >= 0) frameAt else Long.MAX_VALUE
+            if (minOf(tAt, fAt) > deadline || ran >= maxCallbacks) break
+            if (tAt <= fAt) { timers.poll(); advanceTo(tAt); ran++; runTimer(t!!, maxRuns) }
+            else { advanceTo(fAt); ran++; runFrame() }
+        }
+    }
+    private fun advanceTo(at: Long) { if (at > vnow) { skippedMs += at - vnow; vnow = at } }
+
+    // ------------------------------------------------------------------ real-time loop
+    /** Script thread only: (re)schedule the pump for the next due timer, frame or redraw. Nothing pending means no wake-ups at all. */
+    private fun rearm() {
+        pump?.cancel(false); pump = null
+        if (!live || stopped || !visible) return
+        dropCancelled()
+        var next = Long.MAX_VALUE
+        timers.peek()?.let { next = it.at }
+        if (frameAt >= 0 && frameAt < next) next = frameAt
+        if (dirtyPending && lastInvalidate + MIN_REDRAW_MS < next) next = lastInvalidate + MIN_REDRAW_MS
+        if (next == Long.MAX_VALUE) return
+        val delay = maxOf(0L, next - realMs())
+        try { pump = executor.schedule({ tick() }, delay, TimeUnit.MILLISECONDS) } catch (e: RejectedExecutionException) {}
+    }
+
+    /** Run everything that is due now, for at most about one frame's time, then tell the page if the DOM changed and sleep until the next one. */
+    private fun tick() {
+        pump = null
+        if (stopped || !live || !visible) return
+        val sliceEnd = System.nanoTime() + SLICE_NANOS
+        while (!stopped && visible) {
+            runSoon()
+            dropCancelled()
+            val now = realMs()
+            val t = timers.peek()
+            if (t != null && t.at <= now) { timers.poll(); runTimer(t, Int.MAX_VALUE) }
+            else if (frameAt in 0..now) runFrame()
+            else break
+            noteChanges()
+            if (System.nanoTime() > sliceEnd) break
+        }
+        runSoon()
+        noteChanges()
+        maybeInvalidate()
+        rearm()
+    }
+
+    private fun noteChanges() { val v = page.doc.renderVersion; if (v != seenVersion) { seenVersion = v; dirtyPending = true; relayoutPending = true } }
+
+    /** Redraws are requested at most once per frame, and only if a script changed the DOM (or scrolled a box) since the last one. */
+    private fun maybeInvalidate() {
+        if (!dirtyPending) return
+        val now = realMs()
+        if (now - lastInvalidate < MIN_REDRAW_MS) return
+        dirtyPending = false; lastInvalidate = now
+        page.scriptsChanged(relayoutPending); relayoutPending = false
+    }
+
+    companion object {
+        /** file:line:col with a long URL (load.php?modules=...) cut in the middle, for log lines. */
+        fun short(l: StackLine): String = (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}"
+        /** A Kotlin exception from running script, for the log: the exception, its top Kotlin frames and, if known, the JS stack it came from. */
+        fun describeFault(e: Throwable): String {
+            val cause = (e as? EngineFault)?.cause ?: e
+            val frames = cause.stackTrace.take(4).joinToString(" < ") { "${it.className.substringAfterLast('.')}.${it.methodName}(${it.fileName}:${it.lineNumber})" }
+            val js = (e as? EngineFault)?.jsStack?.take(3)?.joinToString(" < ") { if (it.fn.isEmpty()) short(it) else "${it.fn} (${short(it)})" }
+            return "$cause [$frames]" + if (js.isNullOrEmpty()) "" else " at $js"
+        }
+        /** Error lines logged per page; later ones are only counted. */
+        const val MAX_ERROR_LINES = 20
+        const val MAX_CONSOLE_LINES = 50
+        /** A live page's `load` waits at most this long for scripts inserted during the load; later ones run when they arrive. */
+        const val LIVE_LOAD_WAIT_MS = 3000L
+        /** In a live page, timers due within this much virtual time after `load` run before the first paint. */
+        const val INITIAL_DRAIN_MS = 100L
+        const val FRAME_MS = 16L
+        const val MIN_REDRAW_MS = 16L
+        const val SLICE_NANOS = 12_000_000L
+        /** A click waits at most this long for the script thread to become free, then goes ahead without page scripts. */
+        const val CLICK_QUEUE_MS = 300L
+        /** Longest a click handler may run (the tap's default action waits for it). */
+        const val CLICK_BUDGET_MS = 1000L
+        /** A started click handler with no answer after this long (stuck in an engine call the budget can't stop): the default action goes ahead. */
+        const val CLICK_STALL_MS = 4000L
+        /** A load script taking this long gets a `js: slow script` line (at most [MAX_SLOW_LINES] per page). */
+        const val SLOW_SCRIPT_MS = 200L
+        const val MAX_SLOW_LINES = 10
+        /** A timer, event or frame callback this long gets a `js: slow timer` style line. */
+        const val SLOW_CALLBACK_MS = 800L
+        /** Fires the click timeouts: one daemon thread for all pages, so nothing waits for an answer from the script thread. */
+        private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-timeout").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
     }
 }

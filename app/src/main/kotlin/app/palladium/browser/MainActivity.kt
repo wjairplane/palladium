@@ -37,6 +37,7 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Cookie
 import app.palladium.engine.net.CookieJar
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.page.Profiler
 import app.palladium.engine.paint.Highlight
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,11 +45,24 @@ import org.json.JSONObject
 class MainActivity : Activity(), TabListener {
     private lateinit var store: Store
     private val platform by lazy { AndroidPlatform() }
+    /**
+     * Private tabs log only their timing summaries, with any URL replaced: the engine's other lines (slow scripts, console messages,
+     * script errors) name the page's URLs or show its content, and the log is kept on disk.
+     */
+    private val privatePlatform by lazy {
+        object : app.palladium.engine.page.Platform by platform {
+            override fun log(msg: String) {
+                if (PRIVATE_LOG_PREFIXES.any { msg.startsWith(it) }) platform.log("(private tab) " + msg.replace(URL_PATTERN, "(url)"))
+            }
+        }
+    }
     private val cookies = CookieJar()
-    private val http by lazy { HttpClient(cookies) }
+    /** The disk cache lives in the app's private cache dir (the system may clear it); private tabs use [privateHttp], which keeps nothing. */
+    private val http by lazy { HttpClient(cookies).also { it.cache.dir = java.io.File(cacheDir, "http") } }
     private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false } }
     private val main = Handler(Looper.getMainLooper())
 
+    private val pendingCookies = java.util.concurrent.atomic.AtomicReference<List<Cookie>?>()
     private val tabs = ArrayList<Tab>()
     private var current: Tab? = null
 
@@ -71,15 +85,41 @@ class MainActivity : Activity(), TabListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashReporter.install(this)
+        // once per process, before anything logs: the lines survive a kill, and a stalled UI thread gets its stack logged
+        platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
+        if (watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
         store = Store(this)
+        setUpProfiler()
         restoreCookies()
-        cookies.persist = { list -> main.post { persistCookies(list.toList()) } }
+        // every cookie a response sets calls this (on fetch threads): keep only the newest list and write it once from the UI thread
+        cookies.persist = { list -> if (pendingCookies.getAndSet(list) == null) main.post { pendingCookies.getAndSet(null)?.let { persistCookies(it) } } }
         buildUi()
         val saved = store.savedTabs()
         val initial = intentUrl(intent)
         if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
         if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
         CrashReporter.showIfPending(this)
+    }
+
+    /** The engine's sampling profiler (slow loads and layouts into the diagnostics log), and the device facts its reports start with. */
+    private fun setUpProfiler() {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val build = (if (debuggable) "debuggable" else "not debuggable") + " build, " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL +
+            ", Android " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")"
+        Profiler.enabled = store.profiler
+        Profiler.describeRuntime = { build }
+        // ART's own counters (API 23+): collections and their total time since the process started
+        Profiler.gcStats = {
+            val n = android.os.Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull(); val ms = android.os.Debug.getRuntimeStat("art.gc.gc-time")?.toLongOrNull()
+            val bn = android.os.Debug.getRuntimeStat("art.gc.blocking-gc-count")?.toLongOrNull(); val bms = android.os.Debug.getRuntimeStat("art.gc.blocking-gc-time")?.toLongOrNull()
+            if (n != null && ms != null) (if (bn != null && bms != null) longArrayOf(n, ms, bn, bms) else longArrayOf(n, ms)) else null
+        }
+        Profiler.allocatedBytes = { android.os.Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() ?: -1L }
+        if (!appInfoLogged) {
+            appInfoLogged = true
+            val rt = Runtime.getRuntime()
+            platform.log("app: $build, ${rt.availableProcessors()} cores, heap limit ${rt.maxMemory() shr 20} MB, profiler ${if (store.profiler) "on" else "off"}")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -94,10 +134,18 @@ class MainActivity : Activity(), TabListener {
         else -> null
     }
 
+    override fun onResume() { super.onResume(); watchdog?.resume(); onScreen = true; applyVisibility() }
+
     override fun onPause() {
         super.onPause()
+        watchdog?.pause()   // time spent in the background is not the UI thread stalling
+        onScreen = false; applyVisibility()
         store.saveTabs(tabs.filter { !it.private }.map { it.url })
     }
+
+    /** Page timers run only for the selected tab while the app is on screen. */
+    private var onScreen = false
+    private fun applyVisibility() { for (x in tabs) x.visible = onScreen && x === current }
 
     // ------------------------------------------------------------------ UI
     private fun btn(label: String, desc: String, onClick: (View) -> Unit): TextView = TextView(this).apply {
@@ -141,6 +189,7 @@ class MainActivity : Activity(), TabListener {
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
         content = FrameLayout(this)
         pageView = PageView(this, platform.measurer)
+        pageView.log = { platform.log(it) }
         pageView.onLongPressNode = { n, x, y -> longPress(n) }
         pageView.onScrollChanged = { updateEditorPosition() }
         pageView.onPainted = { updateEditorPosition() }
@@ -175,7 +224,13 @@ class MainActivity : Activity(), TabListener {
 
     private fun onViewportChanged() {
         val w = pageView.deviceCssWidth(); val h = pageView.deviceCssHeight()
-        for (t in tabs) { t.deviceWidth = if (store.desktopMode) 1024.0 else w; t.deviceHeight = h; t.page.deviceWidth = t.deviceWidth; t.page.deviceHeight = h; t.page.dirty = true }
+        for (t in tabs) {
+            val dw = if (store.desktopMode) 1024.0 else w
+            // the same size again (the view measured after coming back to the screen) changes nothing: no resize event, no layout
+            val changed = Math.abs(t.page.deviceWidth - dw) > 0.01 || Math.abs(t.page.deviceHeight - h) > 0.01
+            t.deviceWidth = dw; t.deviceHeight = h; t.page.deviceWidth = dw; t.page.deviceHeight = h
+            if (changed) t.page.dirty = true
+        }
         pageView.requestLayoutAsync(); pageView.invalidate()
     }
 
@@ -190,7 +245,7 @@ class MainActivity : Activity(), TabListener {
 
     // ------------------------------------------------------------------ tabs
     private fun newTab(url: String?, select: Boolean = true, private: Boolean = false): Tab {
-        val t = Tab(platform, if (private) privateHttp else http, this)
+        val t = Tab(if (private) privatePlatform else platform, if (private) privateHttp else http, this)
         t.private = private
         t.searchTemplate = store.searchEngine
         t.darkMode = store.darkMode
@@ -198,6 +253,7 @@ class MainActivity : Activity(), TabListener {
         t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
         t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
+        t.visible = false
         tabs.add(t)
         if (url == null || url == "about:home") showHome(t) else t.load(t.resolveInput(url))
         if (select) selectTab(t)
@@ -228,6 +284,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     private fun selectTab(t: Tab) {
         current = t
+        applyVisibility()
         pageView.tab = t
         commitEditor()
         updateChrome()
@@ -268,6 +325,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         m.menu.add(0, 8, 0, "Desktop site").apply { isCheckable = true; isChecked = store.desktopMode }
         m.menu.add(0, 9, 0, "Dark pages").apply { isCheckable = true; isChecked = store.darkMode }
         m.menu.add(0, 12, 0, "JavaScript (experimental)").apply { isCheckable = true; isChecked = store.javascript }
+        if (t?.scriptsBusy == true) m.menu.add(0, 13, 0, "Stop page scripts")
         m.menu.add(0, 10, 0, "View source"); m.menu.add(0, 11, 0, "Settings")
         m.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -281,7 +339,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient().userAgent; onViewportChanged(); t?.reload() }
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
                 12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
-                10 -> t?.let { val u = it.url; newTab(null).also { nt -> nt.load("data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(it), "UTF-8").replace("+", "%20")) } }
+                13 -> { t?.stopScripts(); toast("Page scripts stopped") }
+                10 -> t?.let { src -> Thread { val data = "data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(src), "UTF-8").replace("+", "%20"); main.post { newTab(null).load(data) } }.start() }   // a big DOM takes a while to serialize: not on the UI thread
                 11 -> showSettings()
             }
             true
@@ -295,7 +354,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
             is Element -> "<${n.localName}" + n.attrs.entries.joinToString("") { " ${it.key}=\"${it.value}\"" } + ">" + n.children.joinToString("") { ser(it) } + "</${n.localName}>"
             else -> n.children.joinToString("") { ser(it) }
         }
-        return t.page.doc.documentElement?.let { ser(it) } ?: ""
+        repeat(3) { try { return t.page.doc.documentElement?.let { ser(it) } ?: "" } catch (e: RuntimeException) {} }   // a page script changed the DOM meanwhile: try again
+        return ""
     }
 
     private fun pickUrl(title: String, items: List<Pair<String, String>>, clear: (() -> Unit)? = null) {
@@ -307,7 +367,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     private fun showSettings() {
         val engines = listOf("DuckDuckGo (HTML)" to "https://html.duckduckgo.com/html/?q=%s", "DuckDuckGo Lite" to "https://lite.duckduckgo.com/lite/?q=%s", "Google" to "https://www.google.com/search?q=%s", "Bing" to "https://www.bing.com/search?q=%s", "Wikipedia" to "https://en.m.wikipedia.org/w/index.php?search=%s", "Startpage" to "https://www.startpage.com/do/search?q=%s")
-        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "Diagnostics log", "About")
+        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "Diagnostics log", "Profile slow loads: " + (if (store.profiler) "on" else "off"), "About")
         AlertDialog.Builder(this).setTitle("Settings").setItems(opts) { _, i ->
             when {
                 i < engines.size -> { store.searchEngine = engines[i].second; for (t in tabs) t.searchTemplate = store.searchEngine; toast("Search engine: ${engines[i].first}") }
@@ -315,6 +375,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 i == engines.size + 1 -> { cookies.clear(); toast("Cookies cleared") }
                 i == engines.size + 2 -> { http.clearCache(); toast("Cache cleared") }
                 i == engines.size + 3 -> CrashReporter.show(this, "Diagnostics log", platform.recentLog().ifEmpty { "(empty)" })
+                i == engines.size + 4 -> { store.profiler = !store.profiler; Profiler.enabled = store.profiler; toast("Profiling slow loads " + (if (store.profiler) "on" else "off")) }
                 else -> AlertDialog.Builder(this).setTitle("Palladium").setMessage("A web browser with its own engine written from scratch: HTML parser, CSS cascade, layout (block, inline, float, flex, grid, table), painting and SVG. No Chromium, Gecko or WebKit.").setPositiveButton("OK", null).show()
             }
         }.show()
@@ -380,7 +441,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 if (n is Text) { var i = n.data.indexOf(q, ignoreCase = true); while (i >= 0 && out.size < 1000) { out.add(Highlight(n, i, i + q.length, 0x88FFEB3B.toInt())); i = n.data.indexOf(q, i + q.length, ignoreCase = true) } }
                 for (c in n.children) walk(c)
             }
-            root?.let { walk(it) }
+            try { root?.let { walk(it) } } catch (e: RuntimeException) {}   // page scripts may change the DOM meanwhile: keep what was found
         }
         findMatches = out; findIndex = 0
         findStep(0)
@@ -465,7 +526,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     // ------------------------------------------------------------------ chrome state
     private fun updateChrome() {
         val t = current ?: return
-        if (!urlBar.hasFocus()) urlBar.setText(if (t.url == "about:home") "" else t.url)
+        val shown = if (t.url == "about:home") "" else t.url
+        if (!urlBar.hasFocus() && urlBar.text.toString() != shown) urlBar.setText(shown)   // setText relays out the toolbar: only on a change
         backBtn.alpha = if (t.canGoBack) 1f else 0.35f
         fwdBtn.alpha = if (t.canGoForward) 1f else 0.35f
         reloadBtn.text = if (t.loading) "✕" else "⟳"
@@ -493,7 +555,17 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         if (tab === current) { updateChrome(); pageView.requestLayoutAsync(); pageView.invalidate(); if (tab.lastScrollY == 0.0) pageView.scrollToY(0.0) }
     }
     override fun onLoadFailed(tab: Tab, url: String, error: String) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
-    override fun onInvalidate(tab: Tab) = ui { if (tab === current) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    /** Invalidations arrive from page scripts (up to once per frame), image loads and the loader: at most one is waiting on the UI thread. */
+    private val invalidatePosted = java.util.concurrent.atomic.AtomicBoolean()
+    override fun onInvalidate(tab: Tab) {
+        if (!invalidatePosted.compareAndSet(false, true)) return
+        main.post { invalidatePosted.set(false); if (current != null) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    }
+    private val progressPosted = java.util.concurrent.atomic.AtomicBoolean()
+    override fun onProgress(tab: Tab) {
+        if (!progressPosted.compareAndSet(false, true)) return
+        main.post { progressPosted.set(false); current?.let { t -> progress.visibility = if (t.loading) View.VISIBLE else View.GONE; progress.progress = t.progress } }
+    }
     override fun onOpenInNewTab(tab: Tab, url: String) = ui { newTab(url, private = tab.private) }
     override fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) = ui { download(url, mime, disposition) }
     override fun onExternalUrl(tab: Tab, url: String) = ui {
@@ -506,6 +578,9 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         AlertDialog.Builder(this).setSingleChoiceItems(opts.map { it.textContent.trim().replace(Regex("\\s+"), " ") }.toTypedArray(), cur) { d, i -> tab.selectOption(e, i); d.dismiss() }.show()
     }
     override fun onScrollTo(tab: Tab, y: Double) = ui { if (tab === current) pageView.scrollToY(y) }
+    override fun onScrollTo(tab: Tab, x: Double, y: Double) = ui { if (tab === current) pageView.scrollTo(x, y) }
+    // page scripts' navigation and history changes arrive on the script thread: the tab is driven from the UI thread
+    override fun onScriptAction(tab: Tab, action: () -> Unit) = ui(action)
 
     private fun closeFindQuiet() { if (findBar.visibility == View.VISIBLE) closeFind() }
     private fun ui(f: () -> Unit) { main.post(f) }
@@ -527,6 +602,11 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); onViewportChanged() }
 
     companion object {
+        private var diskLog: DiskLog? = null
+        private var watchdog: MainThreadWatchdog? = null
+        private var appInfoLogged = false
+        private val PRIVATE_LOG_PREFIXES = listOf("load:", "styles:", "scripts:")
+        private val URL_PATTERN = Regex("[a-zA-Z][a-zA-Z0-9+.-]*:(//)?[^\\s,;)]+")
         const val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Safari/537.36"
     }
 }

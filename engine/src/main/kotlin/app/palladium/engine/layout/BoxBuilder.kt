@@ -10,6 +10,9 @@ class BoxBuilder(
     private val res: Resources,
     private val formState: (Element) -> String? = { null },
 ) {
+    /** One style for all text directly in an element (it only inherits): a new one per text node was a fifth of style's allocation. */
+    private val textStyles = java.util.IdentityHashMap<ComputedStyle, ComputedStyle>()
+    private fun textStyle(cs: ComputedStyle) = textStyles.getOrPut(cs) { ComputedStyle.inheriting(cs, "inline") }
     private class Counter(var value: Int, val owner: Node?)
     private val counters = HashMap<String, ArrayList<Counter>>()
     private var quoteDepth = 0
@@ -54,7 +57,7 @@ class BoxBuilder(
             for (c in e.children) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
         } else for (c in e.children) {
             when (c) {
-                is Text -> if (c.data.isNotEmpty()) items.add(TextBox(ComputedStyle.inheriting(cs, "inline"), c, c.data).also { it.style.visibility = cs.visibility })
+                is Text -> if (c.data.isNotEmpty()) items.add(TextBox(textStyle(cs), c, c.data))
                 is Element -> items.addAll(childBoxes(c, cs, container))
                 else -> {}
             }
@@ -72,7 +75,7 @@ class BoxBuilder(
             val out = ArrayList<Box>()
             val saved = enterCounters(c, cs)
             for (g in c.children) when (g) {
-                is Text -> if (g.data.isNotEmpty()) out.add(TextBox(ComputedStyle.inheriting(cs, "inline"), g, g.data))
+                is Text -> if (g.data.isNotEmpty()) out.add(TextBox(textStyle(cs), g, g.data))
                 is Element -> out.addAll(childBoxes(g, cs, container))
                 else -> {}
             }
@@ -204,18 +207,23 @@ class BoxBuilder(
                 if (!hasDims && rb.alt != null) { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
             }
         }
-        if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleOrNull() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleOrNull() ?: 150.0) }
+        if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleFast() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleFast() ?: 150.0) }
         if (kind == ReplacedKind.IFRAME) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
-        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleOrNull() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleOrNull() ?: 150.0 }
+        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleFast() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleFast() ?: 150.0 }
         if (kind == ReplacedKind.SVG) {
-            val vb = c.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-            val w = c.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() }
-            val h = c.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() }
+            val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
+            val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
+            val h = c.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
             rb.intrinsicW = w ?: vb?.getOrNull(2)?.takeIf { h == null || true && vb.size == 4 && cs.width is Len.Auto }?.let { if (w == null && h != null && vb[3] != 0.0) h * vb[2] / vb[3] else it } ?: 300.0
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
         }
-        if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+        if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
+            // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives
+            val aw = c.getAttribute("width")?.trim()?.toDoubleFast(); val ah = c.getAttribute("height")?.trim()?.toDoubleFast()
+            if (aw != null && ah != null && aw > 0 && ah > 0 && c.getAttribute("src") != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+            c.getAttribute("src")?.let { res.imageSizeGuessed(UrlUtil.resolve(doc.url, it.trim()), rb.intrinsicW!!, rb.intrinsicH!!) }
+        }
         return rb
     }
 
@@ -348,7 +356,7 @@ class BoxBuilder(
         }
         val text = ListStyles.format(ls, value) ?: run { return }
         val bullet = if (ListStyles.isBullet(ls)) ListStyles.bulletChar(ls) else null
-        val mtext = bullet ?: (text + ". ").let { if (ls in setOf("lower-greek", "arabic-indic", "devanagari", "bengali", "thai")) "$text. " else it }
+        val mtext = bullet ?: (text + ". ").let { if (ls in SET_BOXBUILDER_1) "$text. " else it }
         box.marker = MarkerBox(ComputedStyle.inheriting(cs, "inline"), mtext, null, cs.listStylePosition == "inside", bullet)
     }
 
@@ -462,7 +470,13 @@ object UrlUtil {
             else {
                 val b = java.net.URI(base.substringBefore('#'))
                 val fixed = if (b.host != null && b.rawPath.isNullOrEmpty()) java.net.URI(b.scheme + "://" + b.rawAuthority + "/" + (b.rawQuery?.let { "?$it" } ?: "")) else b
-                fixed.resolve(java.net.URI(encode(ref))).toString()
+                val r = encode(ref.trim())
+                when {   // java.net.URI follows RFC 2396 here: "?q" would drop the base's last path segment
+                    r.isEmpty() -> fixed.toString()
+                    r.startsWith("?") -> fixed.toString().substringBefore('?') + r
+                    r.startsWith("#") -> fixed.toString() + r
+                    else -> fixed.resolve(java.net.URI(r)).toString()
+                }
             }
         } catch (e: Exception) { ref }
     }
@@ -472,3 +486,6 @@ object UrlUtil {
         return sb.toString()
     }
 }
+
+// sets the hot paths test against, built once
+private val SET_BOXBUILDER_1 = setOf("lower-greek", "arabic-indic", "devanagari", "bengali", "thai")

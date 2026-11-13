@@ -43,20 +43,37 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
     override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) {}
     override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) {}
     override fun drawShadow(p: PathData, color: Int, blur: Double) {}
+    /** Debugging: every hit area handed in, with its rect in viewport coordinates and whether a clip already excluded the point. */
+    var trace: ((target: Any?, x: Double, y: Double, w: Double, h: Double, clipped: Boolean) -> Unit)? = null
     override fun hitArea(x: Double, y: Double, w: Double, h: Double, target: Any?) {
+        trace?.let { t -> val m = cur.m; t(target, m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5], w * m[0], h * m[3], cur.clipped) }
         if (target == null || cur.clipped) return
-        if (target is Element && pointerNone(target)) return
-        if (inside(x, y, w, h)) hit = target
+        // pointer-events:none lets the point through to what is below: for inline content that is the enclosing inline element, whose box contains it
+        // (Wikipedia's reference number is `<a><span style="pointer-events:none">1</span></a>`: the tap belongs to the link)
+        val t = if (target is Element && pointerNone(target)) (passThrough(target) ?: return) else target
+        if (inside(x, y, w, h)) hit = t
     }
     var pointerNone: (Element) -> Boolean = { false }
+    /** For an inline element that takes no pointer events: the nearest enclosing inline element that does, else null. */
+    var passThrough: (Element) -> Element? = { null }
 }
 
 object HitTest {
     /** Returns the topmost DOM node at document-viewport point (x,y) (viewport coords, scroll applied by painter options). */
-    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double): Node? {
+    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false): Node? {
         val g = HitGfx(x, y)
         g.pointerNone = { e -> tree.styles[e]?.pointerEvents == "none" }
-        painterFactory().paint(g)
+        g.passThrough = { e ->
+            var cur: Element = e; var found: Element? = null
+            while (found == null && tree.styles[cur]?.display == "inline") {
+                val p = cur.parent as? Element ?: break
+                if (tree.styles[p]?.display != "inline") break
+                if (tree.styles[p]?.pointerEvents != "none") found = p else cur = p
+            }
+            found
+        }
+        // [full]: really paint into the hit Gfx (the slow way, for comparing against the fast path in tests and the HitCompare harness)
+        painterFactory().also { if (!full) { it.hitOnly = true; it.hitX = x; it.hitY = y } }.paint(g)
         return g.hit as? Node
     }
 }

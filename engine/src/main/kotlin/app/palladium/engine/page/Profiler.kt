@@ -1,0 +1,136 @@
+package app.palladium.engine.page
+
+import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * A sampling profiler for slow page loads and slow layouts on a device, where no other profiler is at hand: while a [Session] is
+ * open, a sampler thread reads the stacks of the engine's registered threads ([watch]: loader, layout, script, early show) every
+ * [intervalMs] and counts, per thread, the top frame ("self") and every engine frame on the stack ("inclusive"). A slow session
+ * ends in a short report in the log ([report]). When no session is open the sampler sleeps on a monitor: nothing runs.
+ * Off unless [enabled]; the app turns it on (debug/preview builds by default, a setting in Settings).
+ */
+object Profiler {
+    @Volatile var enabled = false
+    @Volatile var intervalMs = 15L
+    /** Device and runtime facts for the report's first line (the app: model, Android version, debuggable). */
+    @Volatile var describeRuntime: () -> String = { "" }
+    /** Garbage collections so far as (count, total ms[, blocking count, blocking ms]), or null where the runtime doesn't say. */
+    @Volatile var gcStats: () -> LongArray? = { null }
+    /** Bytes the whole process has allocated so far, or -1 where the runtime doesn't say (ART: art.gc.bytes-allocated). */
+    @Volatile var allocatedBytes: () -> Long = { -1L }
+    /** Bytes the calling thread has allocated so far, or -1 where the runtime can't say (a desktop JVM can; ART can't cheaply). */
+    @Volatile var threadAllocatedBytes: () -> Long = { -1L }
+    /** Reports left for this process: a long session of slow pages shouldn't fill the log with them. */
+    @Volatile var reportsLeft = 40
+
+    private val threads = CopyOnWriteArrayList<WeakReference<Thread>>()
+    private val sessions = CopyOnWriteArrayList<Session>()
+    private val lock = Object()
+    private var sampler: Thread? = null
+
+    /** Sample [t] while sessions are open (until it dies). */
+    fun watch(t: Thread) { threads.removeAll { it.get().let { x -> x == null || x.state == Thread.State.TERMINATED } }; threads.add(WeakReference(t)) }
+
+    class Session internal constructor(val what: String) {
+        internal val startNanos = System.nanoTime()
+        internal val perThread = HashMap<String, ThreadSamples>()
+        internal var ticks = 0
+        internal val gc0 = gcStats()
+        internal val alloc0 = allocatedBytes()
+        @Volatile internal var open = true
+        val elapsedMs get() = (System.nanoTime() - startNanos) / 1_000_000
+    }
+    internal class ThreadSamples { var samples = 0; var running = 0; val self = HashMap<String, Int>(); val engineSelf = HashMap<String, Int>(); val incl = HashMap<String, Int>(); val inclPos = HashMap<String, Long>() }
+
+    /** Open a session (null when off); close it with [end]. */
+    fun begin(what: String): Session? {
+        if (!enabled) return null
+        val s = Session(what)
+        sessions.add(s)
+        synchronized(lock) {
+            if (sampler == null) sampler = Thread({ loop() }, "palladium-profiler").also { it.isDaemon = true; it.priority = Thread.MAX_PRIORITY; it.start() }
+            lock.notifyAll()
+        }
+        return s
+    }
+
+    /** Close [s]; the report's lines (empty when [s] is null or took less than [minMs]). */
+    fun end(s: Session?, minMs: Long, counters: List<String> = emptyList()): List<String> {
+        s ?: return emptyList()
+        s.open = false; sessions.remove(s)
+        if (s.elapsedMs < minMs || reportsLeft <= 0) return emptyList()
+        reportsLeft--
+        return synchronized(s) { report(s, counters) }
+    }
+
+    private fun loop() {
+        while (true) {
+            synchronized(lock) { while (sessions.isEmpty()) lock.wait() }
+            val t0 = System.nanoTime()
+            for (ref in threads) {
+                val t = ref.get() ?: continue
+                if (!t.isAlive) continue
+                val st = t.stackTrace   // one thread suspended briefly; not getAllStackTraces, which stops them all
+                val running = t.state == Thread.State.RUNNABLE && st.isNotEmpty() && !waiting(st[0])
+                for (s in sessions) synchronized(s) {
+                    val ts = s.perThread.getOrPut(t.name) { ThreadSamples() }
+                    ts.samples++
+                    if (running) {
+                    ts.running++
+                    ts.self.merge(frame(st[0], true), 1, Int::plus)
+                    st.firstOrNull { it.className.startsWith(ENGINE) }?.let { ts.engineSelf.merge(frame(it, true), 1, Int::plus) }
+                    val seen = HashSet<String>()
+                    for (i in st.indices) { val f = st[i]; if (f.className.startsWith(ENGINE)) { val k = frame(f, false); if (seen.add(k)) { ts.incl.merge(k, 1, Int::plus); ts.inclPos.merge(k, i.toLong(), Long::plus) } } }
+                    }
+                }
+            }
+            for (s in sessions) synchronized(s) { s.ticks++ }
+            val spent = (System.nanoTime() - t0) / 1_000_000
+            try { Thread.sleep(maxOf(1L, intervalMs - spent)) } catch (e: InterruptedException) { return }
+        }
+    }
+
+    /** Native or parked: a RUNNABLE state that is really waiting (socket reads, Object.wait on some runtimes). */
+    private fun waiting(f: StackTraceElement) = f.methodName.let { it == "park" || it == "wait" || it == "sleep" || it == "socketRead0" || it == "read" && f.className.contains("Socket") || it == "accept" || it == "epollWait" }
+
+    private const val ENGINE = "app.palladium."
+    private fun frame(f: StackTraceElement, line: Boolean): String {
+        val c = f.className.substringAfterLast('.').let { if (line) it else it.substringBefore('$') }
+        return if (line) "$c.${f.methodName}:${f.lineNumber}" else "$c.${f.methodName}"
+    }
+
+    /**
+     * The report, compact: a header (time, samples, device, heap, GC count and time with its share of the session, bytes allocated),
+     * the [counters], then per thread three lines: top frames, top engine frames, and the inclusive engine frames, where synthetic
+     * frames (lambdas, invoke) are left out and frames with the same share are one call chain ("A < B < C"), as they nearly always are.
+     */
+    private fun report(s: Session, counters: List<String>): List<String> {
+        val out = ArrayList<String>()
+        val gc1 = gcStats(); val gc0 = s.gc0
+        val ms = s.elapsedMs
+        val gc = if (gc0 != null && gc1 != null) {
+            val t = gc1[1] - gc0[1]
+            ", ${gc1[0] - gc0[0]} GCs $t ms (${t * 100 / maxOf(1L, ms)}% of it)" + if (gc1.size >= 4 && gc0.size >= 4) ", ${gc1[2] - gc0[2]} blocking ${gc1[3] - gc0[3]} ms" else ""
+        } else ""
+        val a1 = allocatedBytes()
+        val alloc = if (a1 >= 0 && s.alloc0 >= 0) ", ${(a1 - s.alloc0) shr 20} MB allocated" else ""
+        val rt = Runtime.getRuntime()
+        out.add("profile: ${s.what} $ms ms, ${s.ticks} samples every $intervalMs ms; ${describeRuntime()}, ${rt.availableProcessors()} cores, heap ${(rt.totalMemory() - rt.freeMemory()) shr 20}/${rt.maxMemory() shr 20} MB$gc$alloc")
+        for (c in counters) out.add("profile: $c")
+        for ((name, ts) in s.perThread.entries.sortedByDescending { it.value.running }) {
+            if (ts.running == 0) continue
+            fun pct(v: Int) = v * 100 / ts.running
+            fun top(m: Map<String, Int>, n: Int) = m.entries.sortedByDescending { it.value }.take(n).filter { pct(it.value) > 0 }.joinToString(" | ") { "${pct(it.value)}% ${it.key}" }
+            out.add("profile: $name ${ts.running}/${ts.samples} samples running (${ts.running * 100 / maxOf(1, ts.samples)}%); self: " + top(ts.self, 8))
+            out.add("profile: $name self in engine: " + top(ts.engineSelf, 8))
+            // inclusive: chains of frames with one share, outermost first (by average stack position)
+            val groups = ts.incl.entries.filter { !synthetic(it.key) && pct(it.value) >= 2 }.groupBy { it.value }.entries.sortedByDescending { it.key }.take(12)   // exactly the same count: one call chain
+            out.add("profile: $name inclusive: " + groups.joinToString(" | ") { (n, l) -> "${pct(n)}% " + l.sortedByDescending { (ts.inclPos[it.key] ?: 0L).toDouble() / it.value }.joinToString(" < ") { it.key }.let { c -> if (c.length > 160) c.take(157) + "..." else c } })
+        }
+        return out
+    }
+    private fun synthetic(k: String) = k.contains("\$r8\$") || k.contains("lambda") || k.endsWith(".invoke")
+
+    private const val TOP = 15
+}

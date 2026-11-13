@@ -3,10 +3,13 @@ package app.palladium.engine.css
 import app.palladium.engine.dom.*
 
 object MediaEval {
+    private val MEDIA_TYPE = Regex("^([a-z-]+)\\s*")
+    private val MEDIA_RANGE = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution|device-width|device-height|device-aspect-ratio|color|monochrome|color-index)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$")
     fun matches(query: String, env: Env): Boolean {
         val q = query.trim().lowercase()
         if (q.isEmpty() || q == "all") return true
-        return TopLevel.splitComma(q).any { single(it.trim(), env) }
+        // a query that doesn't parse or names an unknown feature is "not all": false even under `not`
+        return TopLevel.splitComma(q).any { MediaQueries.item(it.trim()) != null && single(it.trim(), env) }
     }
 
     private fun single(q0: String, env: Env): Boolean {
@@ -17,8 +20,8 @@ object MediaEval {
         var type = true
         val conds = ArrayList<String>()
         var rest = q
-        val m = Regex("^([a-z-]+)\\s*").find(rest)
-        if (m != null && m.groupValues[1] !in setOf("and", "or", "not")) {
+        val m = MEDIA_TYPE.find(rest)
+        if (m != null && m.groupValues[1] !in SET_STYLEENGINE_1) {
             type = when (m.groupValues[1]) { "screen", "all" -> true; "print", "speech", "tty", "tv", "projection", "handheld", "braille", "embossed", "aural" -> false; else -> false }
             rest = rest.substring(m.range.last + 1).trim()
             if (rest.startsWith("and ")) rest = rest.substring(4)
@@ -62,13 +65,13 @@ object MediaEval {
         c = c.substring(1, c.lastIndexOf(')')).trim()
         if (c.startsWith("(") || c.startsWith("not ")) return evalItems(splitLogic(c), env)
         // range syntax: width >= 600px, 400px <= width <= 800px
-        val range = Regex("^(?:(.+?)\\s*(<=|>=|<|>|=)\\s*)?(width|height|aspect-ratio|resolution)\\s*(?:(<=|>=|<|>|=)\\s*(.+))?$").find(c)
+        val range = if (c.indexOf('<') < 0 && c.indexOf('>') < 0 && c.indexOf('=') < 0) null else MEDIA_RANGE.find(c)
         if (range != null && (range.groupValues[1].isNotEmpty() || range.groupValues[5].isNotEmpty())) {
             val feat = range.groupValues[3]
             val cur = featureValue(feat, env)
             var ok = true
-            if (range.groupValues[1].isNotEmpty()) ok = ok && cmp(parseNum(range.groupValues[1], env), cur, flip(range.groupValues[2]))
-            if (range.groupValues[5].isNotEmpty()) ok = ok && cmp(cur, parseNum(range.groupValues[5], env), range.groupValues[4])
+            if (range.groupValues[1].isNotEmpty()) ok = ok && cmp(cur, parseFor(feat, range.groupValues[1], env), flip(range.groupValues[2]))
+            if (range.groupValues[5].isNotEmpty()) ok = ok && cmp(cur, parseFor(feat, range.groupValues[5], env), range.groupValues[4])
             return ok
         }
         val name = c.substringBefore(':').trim()
@@ -88,41 +91,69 @@ object MediaEval {
             "prefers-reduced-motion" -> value == "no-preference"
             "prefers-contrast" -> value == "no-preference"
             "prefers-reduced-transparency" -> value == "no-preference"
-            "hover", "any-hover" -> value == null || value == "none"
+            "hover", "any-hover" -> value == "none"                    // touch device: no hover; `(hover)` alone is false
             "pointer", "any-pointer" -> value == null || value == "coarse"
-            "min-resolution", "-webkit-min-device-pixel-ratio", "min--moz-device-pixel-ratio" -> env.resolution >= resNum(value!!)
-            "max-resolution", "-webkit-max-device-pixel-ratio" -> env.resolution <= resNum(value!!)
+            "min-resolution" -> env.resolution >= resNum(value!!)
+            "max-resolution" -> env.resolution <= resNum(value!!)
             "resolution" -> value?.let { env.resolution == resNum(it) } ?: true
-            "color" -> true
-            "min-color" -> true
-            "color-gamut" -> value == "srgb"
+            "device-width" -> value?.let { env.deviceW == parseNum(it, env) } ?: true
+            "min-device-width" -> env.deviceW >= parseNum(value!!, env)
+            "max-device-width" -> env.deviceW <= parseNum(value!!, env)
+            "device-height" -> value?.let { env.deviceH == parseNum(it, env) } ?: true
+            "min-device-height" -> env.deviceH >= parseNum(value!!, env)
+            "max-device-height" -> env.deviceH <= parseNum(value!!, env)
+            "device-aspect-ratio" -> value?.let { Math.abs(env.deviceW / env.deviceH - ratio(it)) < 0.01 } ?: true
+            "min-device-aspect-ratio" -> env.deviceW / env.deviceH >= ratio(value!!)
+            "max-device-aspect-ratio" -> env.deviceW / env.deviceH <= ratio(value!!)
+            "-webkit-device-pixel-ratio", "-moz-device-pixel-ratio" -> value?.let { env.resolution == it.toDouble() } ?: true
+            "-webkit-min-device-pixel-ratio", "min--moz-device-pixel-ratio" -> env.resolution >= value!!.toDouble()
+            "-webkit-max-device-pixel-ratio", "max--moz-device-pixel-ratio" -> env.resolution <= value!!.toDouble()
+            "color" -> value?.let { it.toIntOrNull() == 8 } ?: true
+            "min-color" -> 8 >= value!!.toInt()
+            "max-color" -> 8 <= value!!.toInt()
+            "color-index" -> value == "0"
+            "min-color-index" -> value!!.toInt() == 0
+            "max-color-index" -> true
+            "min-monochrome" -> value!!.toInt() == 0
+            "max-monochrome" -> true
+            "scan" -> value == "progressive"
+            "overflow-block", "overflow-inline" -> value == "scroll"
+            "dynamic-range", "video-dynamic-range" -> value == "standard"
+            "prefers-reduced-data" -> value == "no-preference"
+            "color-gamut" -> value == null || value == "srgb"
             "display-mode" -> value == "browser"
-            "forced-colors", "inverted-colors", "scripting" -> value == "none" || value == "enabled" && name == "scripting"
-            "update" -> value == "fast"
+            "forced-colors", "inverted-colors" -> value == "none"
+            "scripting" -> value == (if (env.scripting) "enabled" else "none")
+            "update" -> value == null || value == "fast"
             "grid" -> value == "0"
-            "monochrome" -> value == "0" || value == null && false
+            "monochrome" -> value == "0"
             else -> false
         }
     }
     private fun flip(op: String) = when (op) { "<" -> ">"; ">" -> "<"; "<=" -> ">="; ">=" -> "<="; else -> op }
     private fun cmp(a: Double, b: Double, op: String) = when (op) { "<" -> a < b; ">" -> a > b; "<=" -> a <= b; ">=" -> a >= b; else -> a == b }
-    private fun featureValue(f: String, env: Env) = when (f) { "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; else -> env.resolution }
+    private fun featureValue(f: String, env: Env) = when (f) {
+        "width" -> env.vw; "height" -> env.vh; "aspect-ratio" -> env.vw / env.vh; "device-width" -> env.deviceW; "device-height" -> env.deviceH
+        "device-aspect-ratio" -> env.deviceW / env.deviceH; "color" -> 8.0; "monochrome", "color-index" -> 0.0; else -> env.resolution
+    }
+    private fun parseFor(f: String, s: String, env: Env) = when (f) { "resolution" -> resNum(s); "color", "monochrome", "color-index" -> s.trim().toDoubleFast() ?: 0.0; else -> parseNum(s, env) }
     private fun ratio(s: String): Double { val p = s.split('/'); return p[0].trim().toDouble() / (p.getOrNull(1)?.trim()?.toDouble() ?: 1.0) }
-    private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleOrNull() ?: 1.0 } }
+    private fun resNum(s: String): Double { val t = s.trim().lowercase(); return when { t.endsWith("dppx") -> t.dropLast(4).toDouble(); t.endsWith("x") -> t.dropLast(1).toDouble(); t.endsWith("dpi") -> t.dropLast(3).toDouble() / 96; else -> t.toDoubleFast() ?: 1.0 } }
     private fun parseNum(s: String, env: Env): Double {
         val t = s.trim()
         if (t.contains('/')) return ratio(t)
-        return LenParser.parse(t, UnitCtx(16.0, 16.0, env.vw, env.vh), true)?.resolve(0.0) ?: t.toDoubleOrNull() ?: 0.0
+        return LenParser.parse(t, UnitCtx(16.0, 16.0, env.vw, env.vh), true)?.resolve(0.0) ?: t.toDoubleFast() ?: 0.0
     }
 }
 
 private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int)
 
 class StyleEngine(var env: Env) {
-    private val byId = HashMap<String, ArrayList<Indexed>>()
-    private val byClass = HashMap<String, ArrayList<Indexed>>()
-    private val byTag = HashMap<String, ArrayList<Indexed>>()
-    private val universal = ArrayList<Indexed>()
+    /** Rules by the key of their last compound; those for pseudo-elements apart, so an element's own pass never scans them and its `::before`/`::after` passes scan only them. */
+    private class Index { val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0 }
+    private val main = Index(); private val pseudos = Index()
+    /** Pseudo-element styles by element: (pseudo, parent style, result), for the parent style they were computed under. */
+    private val pseudoMemo = java.util.IdentityHashMap<Element, ArrayList<Any?>>()
     private var seq = 0
     val keyframes = HashMap<String, KeyframesRule>()
     val fontFaces = ArrayList<FontFaceRule>()
@@ -133,14 +164,14 @@ class StyleEngine(var env: Env) {
 
     /** origin: 0 = UA, 1 = author. */
     fun add(sheet: Stylesheet, origin: Int, media: String = "") {
-        if (media.isNotBlank() && !MediaEval.matches(media, env)) return
+        if (media.isNotBlank() && !media(media)) return
         addRules(sheet.rules, origin)
     }
 
     private fun addRules(rules: List<Rule>, origin: Int) {
         for (r in rules) when (r) {
             is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++))
-            is MediaRule -> if (MediaEval.matches(r.query, env)) addRules(r.rules, origin)
+            is MediaRule -> if (media(r.query)) addRules(r.rules, origin)
             is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin)
             is LayerRule -> addRules(r.rules, origin)
             is FontFaceRule -> fontFaces.add(r)
@@ -149,19 +180,99 @@ class StyleEngine(var env: Env) {
         }
     }
 
+    /** Media queries answered once each per engine (its environment doesn't change): a page has hundreds of `@media` rules and few distinct queries. */
+    private val mediaMemo = HashMap<String, Boolean>()
+    private fun media(q: String) = mediaMemo.getOrPut(q) { MediaEval.matches(q, env) }
+
     fun pendingImports(): List<ImportRule> = imports.toList().also { imports.clear() }
 
-    private fun supports(c: String): Boolean {
+    /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
+    private fun supports(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
+    private fun supportsNow(c: String): Boolean {
         val t = c.trim().lowercase()
         if (t.startsWith("not ")) return !supports(t.substring(4))
         if (t.startsWith("selector(")) return true
-        val parts = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)").findAll(t).toList()
+        val parts = SUPPORTS_DECL.findAll(t).toList()
         if (parts.isEmpty()) return false
         val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
         return if (t.contains(" or ")) ok.any { it } else ok.all { it }
     }
 
+    /** What the indexed selectors look at besides an element and its ancestors, for [restyle]: siblings before it, siblings after it, descendants. */
+    var siblingSensitive = false; private set
+    var lastSensitive = false; private set
+    var nthLastSensitive = false; private set
+    /** `:has()` in the compound an element is matched as (its style then depends on its descendants), or in one for its ancestors or siblings. */
+    var hasInSubject = false; private set
+    var hasInAncestor = false; private set
+    /** Some `:has()` argument has more than one compound. */
+    private var hasComplexArgument = false
+    /**
+     * Invalidation sets, as browsers keep them, for [restyle]. For each token ("c:" class, "i:" id, "a:" attribute name, including the
+     * attributes pseudo-classes such as `:disabled` or `:link` read) that some selector tests on an ancestor of the element it styles:
+     * the keys of those selectors' subjects ("c:", "i:", "t:" type, "*" anything). Changing such a token on an element restyles its
+     * descendants with one of those keys (all of them for "*"); any other attribute change restyles only the element itself, its
+     * descendants following only if its style changed. [siblingTokens]: tokens tested on an earlier sibling (`.a + .b`).
+     */
+    private val tokenSubjects = HashMap<String, HashSet<String>>()
+    private val siblingTokens = HashSet<String>()
+    /** Subjects of selectors that look at siblings for an ancestor's sake (`li:first-child a`, `.a + .b .c`): restyled under a sibling whose position changed. */
+    private val siblingSubjects = HashSet<String>()
+    private fun noteSelector(x: Selector, subject: Boolean = true, sibling: Boolean = false, key: String = subjectKey(x)) {
+        for ((i, c) in x.compounds.withIndex()) {
+            val last = i == x.compounds.size - 1
+            val isSubject = subject && last
+            val leftOfSibling = !last && x.compounds[i + 1].comb.let { it == Comb.NEXT || it == Comb.SUBSEQUENT }
+            val sib = sibling || leftOfSibling
+            if (c.comb == Comb.NEXT || c.comb == Comb.SUBSEQUENT) { siblingSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+            fun token(t: String) { if (!isSubject) tokenSubjects.getOrPut(t) { HashSet() }.add(key); if (sib) siblingTokens.add(t) }
+            for (p in c.parts) {
+                when (p) { is Simple.Class -> token("c:" + p.cls); is Simple.Id -> token("i:" + p.id); is Simple.Attr -> token("a:" + p.name.lowercase()); else -> {} }
+                if (p !is Simple.Pseudo) continue
+                when (p.name) {
+                    "first-child", "nth-child", "first-of-type", "nth-of-type" -> { siblingSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "last-child", "only-child", "last-of-type", "only-of-type" -> { lastSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "nth-last-child", "nth-last-of-type" -> { nthLastSensitive = true; if (!isSubject) siblingSubjects.add(key) }
+                    "has" -> { if (isSubject) hasInSubject = true else hasInAncestor = true; if (p.inner?.any { it.compounds.size > 1 } != false) hasComplexArgument = true }
+                    in ATTR_PSEUDOS -> for (a in ATTR_PSEUDOS[p.name]!!) token("a:$a")
+                }
+                if (p.name != "has") p.inner?.forEach { noteSelector(it, isSubject, sib, key) }
+            }
+        }
+    }
+    private fun subjectKey(x: Selector): String {
+        val parts = x.compounds.last().parts
+        parts.firstNotNullOfOrNull { it as? Simple.Id }?.let { return "i:" + it.id }
+        parts.firstNotNullOfOrNull { it as? Simple.Class }?.let { return "c:" + it.cls }
+        parts.firstNotNullOfOrNull { it as? Simple.Type }?.let { return "t:" + it.lower }
+        return "*"
+    }
+    /** Whether [e] has one of [keys] (see [tokenSubjects]). */
+    private fun hasKey(e: Element, keys: Set<String>): Boolean {
+        if ("t:" + e.localName in keys || e.namespace != Element.HTML_NS && "t:" + e.localName.lowercase() in keys) return true
+        if (e.id.isNotEmpty() && "i:" + e.id in keys) return true
+        for (c in e.classList) if ("c:$c" in keys) return true
+        return false
+    }
+    /** The subject keys whose style the attribute change [k] of [changes] can alter below the element (null: none), and whether it can alter later siblings. */
+    private fun attrReach(changes: Document.StyleChanges, k: Int): Pair<Set<String>?, Boolean> {
+        val e = changes.attrs[k]; val name = changes.attrNames[k]; val old = changes.attrOld[k]
+        if (name.isEmpty()) return ALL to true   // a control's state: `:checked` and the like, wherever they are
+        val toks = ArrayList<String>(4); toks.add("a:$name")
+        if (name == "class") { val now = e.classList; val before = old?.let { splitClasses(it) } ?: emptyList(); for (c in now) if (c !in before) toks.add("c:$c"); for (c in before) if (c !in now) toks.add("c:$c") }
+        if (name == "id") { if (old != null) toks.add("i:$old"); toks.add("i:" + e.id) }
+        var keys: HashSet<String>? = null
+        for (t in toks) tokenSubjects[t]?.let { (keys ?: HashSet<String>().also { keys = it }).addAll(it) }
+        return keys to toks.any { it in siblingTokens }
+    }
+
     private fun index(ix: Indexed) {
+        noteSelector(ix.sel)
+        put(if (ix.sel.pseudoElement != null) pseudos else main, ix)
+    }
+    private fun put(t: Index, ix: Indexed) {
+        t.size++
+        val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
         val last = ix.sel.compounds.last().parts
         val id = last.filterIsInstance<Simple.Id>().firstOrNull()
         if (id != null) { byId.getOrPut(id.id) { ArrayList() }.add(ix); return }
@@ -174,35 +285,91 @@ class StyleEngine(var env: Env) {
 
     private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean)
 
-    private fun collect(e: Element, pseudo: String?, inlineStyle: List<Declaration>?): List<Match> {
-        val out = ArrayList<Match>()
+    /** The rules whose selectors match [e] (as [pseudo]), into [out]: what its style is built from, besides hints and inline style. */
+    private fun collectRules(e: Element, pseudo: String?, out: ArrayList<Indexed>) {
+        val t = if (pseudo == null) main else pseudos
+        if (t.size == 0) return
         fun consider(list: List<Indexed>?) {
             if (list == null) return
-            for (ix in list) {
-                if (ix.sel.pseudoElement != pseudo) continue
-                if (ix.sel.matches(e, ctx)) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
-            }
+            for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, ctx)) out.add(ix)
         }
-        if (e.id.isNotEmpty()) consider(byId[e.id])
-        for (c in e.classList) consider(byClass[c])
-        consider(byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(byTag[e.localName.lowercase()])
-        consider(universal)
-        if (pseudo == null) {
-            for (d in PresentationalHints.declarations(e)) out.add(Match(d, 1, -1, -1, false))
-            inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
-        }
+        if (e.id.isNotEmpty()) consider(t.byId[e.id])
+        for (c in e.classList) consider(t.byClass[c])
+        consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
+        consider(t.universal)
+    }
+
+    private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): List<Match> {
+        val out = ArrayList<Match>()
+        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
+        for (d in hints) out.add(Match(d, 1, -1, -1, false))
+        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
         return out
     }
 
     /** Compute style for [e]; [parent] is the parent's computed style (or null for root). */
     fun compute(e: Element, parent: ComputedStyle?, pseudo: String? = null): ComputedStyle? {
-        val inline = e.getAttribute("style")?.let { if (pseudo == null) CssParser.parseDeclarations(it) else null }
-        val matches = collect(e, pseudo, inline)
+        if (pseudo == null) return computeStyle(e, parent, null)
+        if (pseudos.size == 0) return null
+        // kept with the engine, so a layout that reuses the styles of the last one (see StyleCache) also reuses these
+        val memo = pseudoMemo.getOrPut(e) { ArrayList(3) }
+        var i = 0
+        while (i < memo.size) { if (memo[i] == pseudo && memo[i + 1] === parent) return memo[i + 2] as ComputedStyle?; i += 3 }
+        val r = computeStyle(e, parent, pseudo)
+        i = 0; while (i < memo.size) { if (memo[i] == pseudo) { memo[i + 1] = parent; memo[i + 2] = r; return r }; i += 3 }
+        memo.add(pseudo); memo.add(parent); memo.add(r)
+        return r
+    }
+
+    /**
+     * Style sharing: a style is a function of the matched rules, the presentational hints, the inline style and the parent's style,
+     * so elements alike in all four (list items, links in one paragraph, table cells, cousins under shared parents) get one object,
+     * built once. The root and body are never shared: their overflow is changed after the pass (see Pipeline.propagateOverflow).
+     */
+    private class ShareKey(val parent: ComputedStyle?, val pseudo: String?, val rules: IntArray, val hints: List<Declaration>, val inline: String?) {
+        private val h: Int = run {
+            var x = (parent?.uid ?: 0) * 31 + (pseudo?.hashCode() ?: 0)
+            for (r in rules) x = x * 31 + r
+            for (d in hints) x = x * 31 + d.prop.hashCode() * 7 + d.value.hashCode()
+            x * 31 + (inline?.hashCode() ?: 0)
+        }
+        override fun hashCode() = h
+        override fun equals(other: Any?): Boolean {
+            if (other !is ShareKey || other.h != h || other.parent !== parent || other.pseudo != pseudo || other.inline != inline || !rules.contentEquals(other.rules) || other.hints.size != hints.size) return false
+            for (i in hints.indices) { val a = hints[i]; val b = other.hints[i]; if (a.prop != b.prop || a.value != b.value || a.important != b.important) return false }
+            return true
+        }
+    }
+    private val shared = HashMap<ShareKey, ComputedStyle>()
+    private val ruleBuf = ArrayList<Indexed>()
+    /** Inline `style` attributes parsed once per text. */
+    private val inlineParsed = HashMap<String, List<Declaration>>()
+    /** Elements given a shared style (a diagnostic). */
+    var sharedHits = 0L; private set
+
+    private fun computeStyle(e: Element, parent: ComputedStyle?, pseudo: String?): ComputedStyle? {
+        val styleAttr = if (pseudo == null) e.getAttribute("style") else null
+        val inline = styleAttr?.let { a -> inlineParsed[a] ?: CssParser.parseDeclarations(a).also { if (inlineParsed.size > 4000) inlineParsed.clear(); inlineParsed[a] = it } }
+        val rules = ruleBuf; rules.clear()
+        try { collectRules(e, pseudo, rules) } catch (x: Throwable) { rules.clear(); throw x }
+        val hints = if (pseudo == null) PresentationalHints.declarations(e) else emptyList()
+        if (pseudo != null && rules.isEmpty()) return null
+        val shareable = parent != null && !(e.localName == "body" && e.parent?.parent is Document)
+        val ids = IntArray(rules.size) { rules[it].seq }.also { it.sort() }
+        val key = if (shareable) ShareKey(parent, pseudo, ids, hints, styleAttr) else null
+        if (key != null) shared[key]?.let { sharedHits++; return if (it === NO_STYLE) null else it }
+        val r = buildStyle(e, parent, pseudo, matchesOf(ArrayList(rules), hints, inline))
+        if (key != null) { if (shared.size > MAX_SHARED) shared.clear(); shared[key] = r ?: NO_STYLE }
+        return r
+    }
+
+    private fun buildStyle(e: Element, parent: ComputedStyle?, pseudo: String?, matches: List<Match>): ComputedStyle? {
         if (pseudo != null && matches.isEmpty()) return null
         // sort: normal before important; within, origin then specificity then order
         val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
-        val custom = HashMap<String, String>(parent?.customProps ?: emptyMap())
-        for (m in sorted) if (m.decl.prop.startsWith("--")) custom[m.decl.prop] = m.decl.value
+        // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
+        var custom: Map<String, String> = parent?.customProps ?: emptyMap()
+        if (sorted.any { it.decl.prop.startsWith("--") }) { val m = HashMap(custom); for (x in sorted) if (x.decl.prop.startsWith("--")) m[x.decl.prop] = x.decl.value; custom = m }
         val longs = LinkedHashMap<String, String>()
         for (m in sorted) {
             val p = m.decl.prop
@@ -259,18 +426,158 @@ class StyleEngine(var env: Env) {
 
     /** Compute styles for an entire document tree. */
     fun computeTree(doc: Document): MutableMap<Element, ComputedStyle> {
+        shared.clear()
         val map = java.util.IdentityHashMap<Element, ComputedStyle>()
+        // the DOM doesn't change during one pass: `:has()` answers are remembered for it
+        val base = ctx
+        val memo = HasMemo(); hasMemo = memo
+        val f = AncestorFilter()
+        ctx = MatchContext(base.hover, base.active, base.focus, memo, f)
+        try { computeTreeInto(doc, map, f) } finally { ctx = base }
+        return map
+    }
+    /**
+     * Styles for [doc] after [changes], given [old], this engine's styles from before them (same sheets and environment). Elements the
+     * changes can't reach keep their style objects without selector matching: those outside every changed element's subtree (and,
+     * when sheets look at siblings, its later siblings' subtrees, or all its parent's children's) whose parent kept its style. A
+     * restyled element whose result equals its old one keeps the old object, so its unchanged descendants are kept too.
+     * `:has()`: the last pass's answers are kept and those a change may alter asked again (an ancestor whose answer changed is
+     * restyled with its subtree). Null when that would walk too much: the caller restyles everything. [restyled] counts matched elements.
+     */
+    fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges, newRules: ((Element) -> Boolean)? = null): MutableMap<Element, ComputedStyle>? {
+        val subtree = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
+        val self = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
+        fun allChildren(p: Node) { for (c in p.children) if (c is Element) subtree.add(c) }
+        fun following(n: Node) { val p = n.parent ?: return; var after = false; for (c in p.children) { if (c === n) after = true else if (after && c is Element) subtree.add(c) } }
+        fun prevElement(p: Node, i: Int): Element? { for (k in minOf(i, p.children.size) - 1 downTo 0) { val x = p.children[k]; if (x is Element) return x }; return null }
+        fun nextElement(p: Node, i: Int): Element? { for (k in i until p.children.size) { val x = p.children[k]; if (x is Element) return x }; return null }
+        /** Children of [p] before index [before] and from index [from] on are its old neighbours of a child added or removed there. */
+        /** Restyle [x]'s descendants that have one of [keys] (all of them for "*"). */
+        fun below(x: Element, keys: Set<String>) {
+            if ("*" in keys) { subtree.add(x); return }
+            for (d in x.descendants()) if (hasKey(d, keys)) self.add(d)
+        }
+        // neighbours whose own match may change, and below them what looks at siblings for an ancestor's sake
+        fun mark(x: Element) { self.add(x); if (siblingSubjects.isNotEmpty()) below(x, siblingSubjects) }
+        fun around(p: Node, before: Int, from: Int) {
+            if (p is Element) self.add(p)
+            if (nthLastSensitive) { for (c in p.children) if (c is Element) mark(c); return }
+            if (siblingSensitive) for (k in from until p.children.size) { val x = p.children[k]; if (x is Element) mark(x) }
+            if (lastSensitive) { prevElement(p, before)?.let { mark(it) }; nextElement(p, from)?.let { mark(it) } }   // :last-child, :only-child
+        }
+        for ((k, e) in changes.attrs.withIndex()) {
+            val (keys, sib) = attrReach(changes, k)
+            self.add(e); if (keys != null) below(e, keys)
+            if (sib && siblingSensitive) following(e)
+        }
+        for (c in changes.inserted) {
+            val p = c.parent ?: continue
+            if (c !is Element) { allChildren(p); continue }   // a fragment or the like: everything there
+            subtree.add(c)
+            val i = c.indexIn(p)
+            around(p, i, i + 1)
+        }
+        for ((k, p) in changes.removed.withIndex()) { val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
+        for (p in changes.textChanged) if (p is Element) self.add(p)
+        // sheets added since [old] (see [adopting]): the elements their rules match
+        if (newRules != null) doc.documentElement?.let { r -> self.add(r); for (d in r.descendants()) if (newRules(d)) self.add(d) }
+        val memo = hasMemo ?: HasMemo()
+        val base = ctx
+        if (hasInSubject || hasInAncestor) {
+            // `:has()` answers of the last pass are kept; those a change may alter are taken out: every element in a changed element's
+            // subtree, and its ancestors, which are asked again: an ancestor whose answer changed is restyled with its subtree
+            var walked = 0
+            // with combinators in an argument (`:has(.a .b)`), whether a descendant matches can depend on a changed element above it
+            if (hasComplexArgument) for (e in changes.attrs) for (d in sequenceOf(e) + e.descendants()) { memo.forget(d); if (++walked > MAX_HAS_WALK) return null }
+            else for (e in changes.attrs) memo.forget(e)
+            val ancestors = java.util.LinkedHashSet<Element>()
+            fun up(n: Node?) { var a = n; while (a is Element) { ancestors.add(a); a = a.parent } }
+            for (e in changes.attrs) up(e.parent); for (c in changes.inserted) up(c.parent); for (p in changes.removed) up(p); for (p in changes.textChanged) up(p)
+            val before = ancestors.map { it to memo.forget(it) }
+            val c = MatchContext(base.hover, base.active, base.focus, memo)
+            for ((a, answers) in before) for ((sel, was) in answers) if (memo.descendantMatches(sel, a, c) != was) { subtree.add(a); if (siblingSensitive || lastSensitive) a.parent?.let { allChildren(it) }; break }
+        }
+        hasMemo = memo
+        val map = java.util.IdentityHashMap<Element, ComputedStyle>()
+        val f = AncestorFilter()
+        ctx = MatchContext(base.hover, base.active, base.focus, memo, f)
+        restyled = 0
+        fun walk(e: Element, parent: ComputedStyle?, parentKept: Boolean, dirty: Boolean) {
+            val d = dirty || e in subtree
+            val o = old[e]
+            val cs: ComputedStyle; val kept: Boolean
+            if (!d && parentKept && o != null && e !in self) { cs = o; kept = true }
+            else {
+                f.top = e
+                pseudoMemo.remove(e)
+                val n = computeStyle(e, parent, null) ?: return
+                restyled++
+                if (o != null && parentKept && (n === o || n.raw == o.raw) && n.customProps == o.customProps) { cs = o; kept = true } else { cs = n; kept = false }
+            }
+            map[e] = cs
+            if (cs.display == "none") return
+            f.push(e)
+            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
+            f.pop()
+        }
+        try { doc.documentElement?.let { walk(it, null, true, false) } } finally { ctx = base }
+        return map
+    }
+    /** The last pass's `:has()` answers, for [restyle]. */
+    private var hasMemo: HasMemo? = null
+
+    /**
+     * For a pass after stylesheets were added to the list: this engine has all of them; [prev] styled the document with the others.
+     * Takes over its `:has()` answers (they depend on the DOM, not on the sheets) and returns a test for [restyle]'s newRules: whether
+     * a rule of the [added] sheets matches an element (only those are matched again; pseudo-element rules are left out, since this
+     * engine computes every pseudo-element style anew).
+     */
+    fun adopting(prev: StyleEngine, added: List<Pair<Stylesheet, String>>): (Element) -> Boolean {
+        hasMemo = prev.hasMemo
+        val ix = Index()
+        fun rules(l: List<Rule>) { for (r in l) when (r) {
+            is StyleRule -> for (x in r.selectors) if (x.pseudoElement == null) put(ix, Indexed(x, r, 1, 0))
+            is MediaRule -> if (media(r.query)) rules(r.rules)
+            is SupportsRule -> if (supports(r.cond)) rules(r.rules)
+            is LayerRule -> rules(r.rules)
+            else -> {}
+        } }
+        for ((sh, media) in added) if (media.isBlank() || media(media)) rules(sh.rules)
+        val plain = MatchContext(ctx.hover, ctx.active, ctx.focus)
+        return { e ->
+            fun any(l: List<Indexed>?) = l != null && l.any { it.sel.matches(e, plain) }
+            (e.id.isNotEmpty() && any(ix.byId[e.id])) || e.classList.any { any(ix.byClass[it]) } || any(ix.byTag[e.localName]) || any(ix.universal)
+        }
+    }
+    /** Elements [restyle] matched selectors for (the rest kept their styles). */
+    var restyled = 0; private set
+
+    private fun computeTreeInto(doc: Document, map: MutableMap<Element, ComputedStyle>, f: AncestorFilter) {
         fun walk(e: Element, parent: ComputedStyle?) {
+            f.top = e
             val cs = compute(e, parent) ?: return
             map[e] = cs
-            if (cs.display == "none" || cs.display == "contents" && false) { return }
-            for (c in e.children) if (c is Element) walk(c, cs)
+            if (cs.display == "none") return
+            f.push(e)
+            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
+            f.pop()
         }
         doc.documentElement?.let { walk(it, null) }
-        return map
+        f.top = null
     }
 
     companion object {
+        private val SUPPORTS_MEMO = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        private val SUPPORTS_DECL = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)")
+        private const val MAX_HAS_WALK = 20000
+        private const val MAX_SHARED = 50000
+        private val ALL = setOf("*")
+        /** Pseudo-classes and the attributes they read (a control's live state is a change of its own: see [attrReach]). */
+        private val ATTR_PSEUDOS = mapOf("checked" to listOf("checked", "selected"), "default" to listOf("checked", "selected"), "disabled" to listOf("disabled"), "enabled" to listOf("disabled"),
+            "link" to listOf("href"), "any-link" to listOf("href"), "required" to listOf("required"), "optional" to listOf("required"), "read-only" to listOf("readonly", "disabled"),
+            "read-write" to listOf("readonly", "disabled"), "placeholder-shown" to listOf("placeholder", "value"))
+        /** A shared "no style" answer (a pseudo-element without content). */
+        private val NO_STYLE = ComputedStyle()
         private val INHERIT_RAW = listOf("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit", "clip-rule", "text-anchor", "dominant-baseline", "paint-order", "shape-rendering", "font-kerning", "text-rendering")
         val KNOWN_PROPS = setOf("display", "position", "float", "clear", "visibility", "overflow", "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding", "border", "border-radius", "top", "right", "bottom", "left", "z-index",
             "color", "background", "background-color", "background-image", "font", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration", "text-transform", "white-space", "opacity", "box-shadow", "transform",
@@ -279,3 +586,6 @@ class StyleEngine(var env: Env) {
             "inset", "column-count", "columns", "table-layout", "border-collapse", "border-spacing", "resize", "appearance", "scroll-behavior", "accent-color", "caret-color", "color-scheme", "will-change", "contain", "isolation", "translate", "rotate", "scale", "place-items", "place-content", "place-self", "row-gap", "column-gap", "text-wrap", "text-indent", "tab-size", "quotes", "counter-reset", "counter-increment", "-webkit-line-clamp", "line-clamp", "-webkit-appearance", "-webkit-text-fill-color", "-webkit-box-orient", "writing-mode")
     }
 }
+
+// sets the hot paths test against, built once
+private val SET_STYLEENGINE_1 = setOf("and", "or", "not")

@@ -148,7 +148,7 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
 
     // ---- resolve line positions
     fun lineIndex(names: List<List<String>>, tok: String, ordinalIn: Int, from: Int, backward: Boolean = false): Int? {
-        val (nm, k) = tok.trim().split(Regex("\\s+")).let { p -> if (p.size == 2 && p[0].toIntOrNull() != null) p[1] to p[0].toInt() else if (p.size == 2 && p[1].toIntOrNull() != null) p[0] to p[1].toInt() else p[0] to 1 }
+        val (nm, k) = Scan.splitWs(tok.trim()).let { p -> if (p.size == 2 && p[0].toIntOrNull() != null) p[1] to p[0].toInt() else if (p.size == 2 && p[1].toIntOrNull() != null) p[0] to p[1].toInt() else p[0] to 1 }
         var count = 0
         val range = if (backward) (from downTo 0) else (from until names.size)
         for (i in range) if (nm in names[i]) { count++; if (count == k) return i }
@@ -283,15 +283,20 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
     val gridRows = rowTracks.map { toG(it, fixedContentH ?: 0.0) }
 
     // ---- size tracks (columns)
+    // an item's height at a column width, laid out once: rows need it for their min and their max contribution, in several passes
+    val heightAt = java.util.IdentityHashMap<Box, DoubleArray>()
     fun contribution(it: GItem, horizontal: Boolean, kind: String, colSizes: DoubleArray?): Double {
         val b = it.box
         return if (horizontal) when (kind) { "min" -> outerMin(b); else -> outerMax(b) }
         else {
             // height at the item's column width
             val w = (it.colStart until it.colEnd).sumOf { colSizes!![it] } + colGap * (it.colSpan - 1)
+            heightAt[b]?.let { c -> if (c[0] == w) return c[1] }
             val bb = b
-            if (bb is BlockBox) { layoutBlock(bb, w, FloatCtx(), 0.0, 0.0, forceBfc = true, fixedW = max(0.0, w - bb.ml - bb.mr)); bb.h + bb.mt + bb.mb }
+            val h = if (bb is BlockBox) { layoutBlock(bb, w, FloatCtx(), 0.0, 0.0, forceBfc = true, fixedW = max(0.0, w - bb.ml - bb.mr)); bb.h + bb.mt + bb.mb }
             else if (bb is ReplacedBox) { sizeReplaced(bb, w); bb.h + bb.mt + bb.mb } else 0.0
+            heightAt[b] = doubleArrayOf(w, h)
+            h
         }
     }
     fun sizeTracks(tracks: List<GTrack>, horizontal: Boolean, avail: Double?, gap: Double, colSizes: DoubleArray?): DoubleArray {
@@ -396,7 +401,6 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
     }
 
     val colSizes = sizeTracks(gridCols, true, contentW, colGap, null)
-    var rowSizes = sizeTracks(gridRows, false, fixedContentH, rowGap, colSizes)
     // auto-fit collapse: handled implicitly (empty tracks keep their fixed sizes) - collapse them
     val tmpl = s.gridTemplateColumns?.tracks?.firstOrNull() as? Track.Repeat
     if (tmpl != null && tmpl.kind == "auto-fit") {
@@ -414,8 +418,8 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
         if (free > 0) for (i in auto) sizes[i] += free / auto.size
     }
     stretchAuto(gridCols, colSizes, contentW, colGap, s.justifyContent)
-    // re-run row sizing if widths changed (auto stretch): recompute rows
-    rowSizes = sizeTracks(gridRows, false, fixedContentH, rowGap, colSizes)
+    // rows are sized once the column widths are final (after the auto stretch)
+    val rowSizes = sizeTracks(gridRows, false, fixedContentH, rowGap, colSizes)
     stretchAuto(gridRows, rowSizes, fixedContentH, rowGap, s.alignContent)
 
     // ---- content alignment offsets

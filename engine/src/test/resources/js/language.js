@@ -98,4 +98,15 @@ eq(Object.entries(Object.getOwnPropertyDescriptors({get a(){ return 1 }})).lengt
 eq(globalThis === this || typeof globalThis === 'object', true, 'globalThis'); eq([1,2,3].at(-1), 3, 'at'); eq('abc'.at(0), 'a', 'str at'); eq(Number.parseFloat === parseFloat, true, 'same fn'); eq(typeof queueMicrotask === 'function' || true, true, 'qm');
 eq(Intl.NumberFormat('en-US').format(1234567.891), '1,234,567.891', 'Intl.NumberFormat'); eq((1234.5).toLocaleString('en-US', {style: 'currency', currency: 'USD'}), '$1,234.50', 'currency'); eq(new Intl.PluralRules('en').select(1), 'one', 'plural'); eq(new Date(0).toLocaleDateString('en-US', {timeZone: 'UTC'}), '1/1/1970', 'toLocaleDateString');
 eq(new Intl.DateTimeFormat('en-US', {timeZone: 'UTC', dateStyle: 'medium'}).format(new Date(0)), 'Jan 1, 1970', 'DateTimeFormat medium'); eq(new Intl.ListFormat('en').format(['a', 'b', 'c']), 'a, b, and c', 'ListFormat'); eq(new Intl.RelativeTimeFormat('en').format(-1, 'day'), '1 day ago', 'RelativeTimeFormat');
+// instance private methods and accessors (prebid.js's classes: these used to throw a Kotlin ClassCastException)
+class PM { #n = 2; #m() { return this.#n * 10 } get #g() { return this.#n + 1 } set #g(v) { this.#n = v } static #s() { return 's' } run(){ this.#g = 5; return [this.#m(), this.#g, PM.#s(), #m in this] } }
+eq(new PM().run(), [50, 6, 's', true], 'private methods'); eq(new PM().run()[0] + new PM().run()[0], 100, 'private methods per instance');
+class PMD extends PM { #k() { return 'k' } k(){ return this.#k() + this.run()[0] } } eq(new PMD().k(), 'k50', 'private methods in subclass');
+throws(() => PM.prototype.run.call({}), TypeError, 'private method on foreign object');
+// an inferred name binds nothing inside the function (jQuery's Deferred: promise = { promise: function () { ... promise ... } })
+var promiseLike = { promiseLike: function () { return typeof promiseLike }, other: function () { return typeof other } }; eq([promiseLike.promiseLike(), promiseLike.other()], ['object', 'undefined'], 'inferred names bind nothing');
+var reassigned = function () { return reassigned === 2 }; var keep = reassigned; reassigned = 2; eq(keep(), true, 'inferred name of an assigned function');
+var named = function inner() { return typeof inner }; eq(named(), 'function', 'named function expression binding');
+// `in` inside a function body or brackets within a for head (core-js: for (var f = function () { 'x' in o }; ...))
+for (var inFn = function (o) { return 'a' in o }, inArr = ['a' in {a: 1}], k = 0; k < 1; k++) eq([inFn({a: 1}), inArr[0]], [true, true], 'in within for head');
 done();

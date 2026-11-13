@@ -73,7 +73,7 @@ class CookieJar {
     }
 
     private fun parseDate(s: String): Long? = try {
-        java.time.ZonedDateTime.parse(s.replace('-', ' ').replace(Regex("\\s+"), " ").let { it }, java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)).toInstant().toEpochMilli()
+        java.time.ZonedDateTime.parse(s.replace('-', ' ').replace(WS_RUN, " ").let { it }, java.time.format.DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)).toInstant().toEpochMilli()
     } catch (e: Exception) { try { java.time.ZonedDateTime.parse(s, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() } catch (e2: Exception) { null } }
 }
 
@@ -87,7 +87,7 @@ object Charsets {
         if (name.isEmpty() && (contentType.contains("html") || contentType.isEmpty())) {
             // sniff <meta charset>
             val head = String(body, 0, minOf(body.size, 4096), kotlin.text.Charsets.ISO_8859_1).lowercase()
-            val m = Regex("<meta[^>]+charset\\s*=\\s*[\"']?([a-z0-9_\\-]+)").find(head)
+            val m = META_CHARSET.find(head)
             if (m != null) name = m.groupValues[1]
         }
         if (name.isEmpty()) name = if (looksUtf8(body)) "utf-8" else "windows-1252"
@@ -106,21 +106,51 @@ object Charsets {
     }
 }
 
-/** Blocking HTTP client with redirects, cookies, decompression and a small memory cache. */
+/**
+ * Blocking HTTP/1.1 client (the platform's HttpURLConnection) with redirects, cookies, decompression and an HTTP cache
+ * ([HttpCache]: memory, plus disk when given a directory). Connections are kept alive between requests: every body is read to
+ * its end and closed, never `disconnect()`ed, which on the JDK closes the socket and on Android cancels the pooled connection.
+ * GETs of the same URL made while one is on its way share that response.
+ */
 class HttpClient(val cookies: CookieJar = CookieJar()) {
     var userAgent = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Mobile Safari/537.36"
     var acceptLanguage = "en-US,en;q=0.9"
     var timeoutMs = 20000
     var maxBytes = 40 * 1024 * 1024
-    private val cache = ConcurrentHashMap<String, Response>()
+    val cache = HttpCache()
+    /** Off for private tabs: nothing is kept, in memory or on disk, and no response is shared. */
     var cacheEnabled = true
+    private val inflight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Response>>()
+    /** Requests that went to the network (diagnostics, tests). */
+    val networkRequests = java.util.concurrent.atomic.AtomicInteger()
 
-    fun fetch(req: Request): Response {
+    /** Diagnostics only (desktop harnesses): sees every response and may replace it, to save a page's files or patch a script. */
+    @Volatile var rewrite: ((Response) -> Response)? = null
+
+    fun fetch(req: Request): Response = fetchRaw(req).let { r -> rewrite?.invoke(r) ?: r }
+
+    private fun fetchRaw(req: Request): Response {
         val scheme = req.url.substringBefore(':').lowercase()
         if (scheme == "data") return DataUrl.decode(req.url)
         if (scheme == "about") return Response(req.url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), "<!doctype html><html><head><title></title></head><body></body></html>".toByteArray())
         if (scheme != "http" && scheme != "https") throw java.io.IOException("Unsupported scheme: $scheme")
-        if (req.method == "GET" && cacheEnabled) cache[req.url]?.let { return it }
+        if (req.method != "GET" || req.body != null || !cacheEnabled || req.headers.keys.any { it.equals("cache-control", true) || it.equals("range", true) }) return network(req, null)
+        val stale = cache.get(req.url)
+        if (stale != null && stale.isFresh(System.currentTimeMillis())) return stale.response()
+        val mine = java.util.concurrent.CompletableFuture<Response>()
+        val other = inflight.putIfAbsent(req.url, mine)
+        if (other != null) return try { other.get() } catch (e: java.util.concurrent.ExecutionException) {
+            // the request we joined was cancelled (its page closed), not ours: ask again ourselves rather than fail with its interruption
+            if ((e.cause is java.io.InterruptedIOException || e.cause is InterruptedException || e.cause is java.nio.channels.ClosedByInterruptException) && !Thread.currentThread().isInterrupted) return fetchRaw(req)
+            throw (e.cause as? java.io.IOException) ?: java.io.IOException(e.cause)
+        }
+        try { return network(req, stale).also { mine.complete(it) } }
+        catch (e: Throwable) { mine.completeExceptionally(e); throw e }
+        finally { inflight.remove(req.url, mine) }
+    }
+
+    /** Ask the network; with [stale] (a cached copy past its freshness) as a conditional request that a 304 answers. */
+    private fun network(req: Request, stale: HttpCache.Entry?): Response {
         var url = req.url; var method = req.method; var body = req.body
         var redirects = 0
         while (true) {
@@ -134,44 +164,63 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             if (!req.headers.keys.any { it.equals("accept", true) }) conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
             req.referrer?.let { conn.setRequestProperty("Referer", it) }
             for ((k, v) in req.headers) conn.setRequestProperty(k, v)
+            if (stale != null && redirects == 0) { stale.etag?.let { conn.setRequestProperty("If-None-Match", it) }; stale.lastModified?.let { conn.setRequestProperty("If-Modified-Since", it) } }
             if (req.credentials) cookies.header(url)?.let { conn.setRequestProperty("Cookie", it) }
-            if (body != null && method != "GET" && method != "HEAD") { conn.doOutput = true; conn.outputStream.use { it.write(body) } }
-            val status = try { conn.responseCode } catch (e: java.io.IOException) { throw e }
-            val headers = conn.headerFields.filterKeys { it != null }
-            if (req.credentials) headers.entries.filter { it.key.equals("set-cookie", true) }.forEach { e -> e.value.forEach { cookies.set(url, it) } }
-            if (status in setOf(301, 302, 303, 307, 308) && redirects < 20) {
-                val loc = conn.getHeaderField("Location") ?: break
-                url = URI(url).resolve(loc.replace(" ", "%20")).toString()
-                if (status == 303 || (status in setOf(301, 302) && method == "POST")) { method = "GET"; body = null }
-                redirects++
-                conn.disconnect()
-                continue
-            }
-            val stream: InputStream? = try { conn.inputStream } catch (e: java.io.IOException) { conn.errorStream }
-            val enc = conn.contentEncoding?.lowercase()
-            val bytes = stream?.let { s -> val wrapped = when (enc) { "gzip" -> GZIPInputStream(s); "deflate" -> InflaterInputStream(s); else -> s }; readAll(wrapped) } ?: ByteArray(0)
-            conn.disconnect()
-            val resp = Response(url, status, headers, bytes)
-            if (method == "GET" && status == 200 && cacheEnabled && cacheable(resp)) cache[req.url] = resp
-            return resp
+            networkRequests.incrementAndGet()
+            try {
+                if (body != null && method != "GET" && method != "HEAD") { conn.doOutput = true; conn.outputStream.use { it.write(body) } }
+                val status = conn.responseCode
+                val headers = conn.headerFields.filterKeys { it != null }
+                if (req.credentials) headers.entries.filter { it.key.equals("set-cookie", true) }.forEach { e -> e.value.forEach { cookies.set(url, it) } }
+                if (status in REDIRECTS && redirects < 20) {
+                    val loc = conn.getHeaderField("Location")
+                    if (loc != null) {
+                        drain(conn)   // the connection goes back to the pool for the next hop
+                        url = URI(url).resolve(loc.replace(" ", "%20")).toString()
+                        if (status == 303 || (status in setOf(301, 302) && method == "POST")) { method = "GET"; body = null }
+                        redirects++
+                        continue
+                    }
+                }
+                if (status == 304 && stale != null && redirects == 0) {
+                    drain(conn)
+                    return cache.revalidated(req.url, stale, headers, System.currentTimeMillis()).response()
+                }
+                val stream: InputStream? = try { conn.inputStream } catch (e: java.io.IOException) { conn.errorStream }
+                val bytes = stream?.let { s -> readAll(conn, if (status == 204 || method == "HEAD") s else when (conn.contentEncoding?.lowercase()) { "gzip", "x-gzip" -> GZIPInputStream(s); "deflate" -> InflaterInputStream(s); else -> s }) } ?: ByteArray(0)
+                // a body that ended before its Content-Length is a cut connection, never a response to cache or decode
+                if (method == "GET" && status == 200 && conn.contentEncoding == null && conn.contentLengthLong >= 0 && bytes.size < conn.contentLengthLong) throw java.io.IOException("Truncated body: ${bytes.size} of ${conn.contentLengthLong} bytes")
+                val resp = Response(url, status, headers, bytes)
+                if (method == "GET" && status == 200 && cacheEnabled) cache.put(req.url, resp, System.currentTimeMillis())
+                return resp
+            } catch (e: Throwable) { conn.disconnect(); throw e }   // a broken exchange must not go back to the pool
         }
-        throw java.io.IOException("Too many redirects")
-    }
-
-    private fun cacheable(r: Response): Boolean {
-        val cc = r.header("cache-control")?.lowercase() ?: ""
-        if (cc.contains("no-store")) return false
-        val mt = r.mimeType
-        return mt.startsWith("image/") || mt.contains("css") || mt.contains("javascript") || mt.contains("font")
     }
 
     fun clearCache() = cache.clear()
 
-    private fun readAll(s: InputStream): ByteArray {
-        val out = ByteArrayOutputStream()
+    /** Read a redirect's or 304's (short) body to its end, so the connection can be reused. */
+    private fun drain(conn: HttpURLConnection) {
+        val s = try { conn.inputStream } catch (e: java.io.IOException) { conn.errorStream } ?: return
+        val buf = ByteArray(8192); var total = 0
+        s.use { while (true) { val n = it.read(buf); if (n < 0) break; total += n; if (total > 65536) { conn.disconnect(); break } } }
+    }
+
+    private fun readAll(conn: HttpURLConnection, s: InputStream): ByteArray {
+        val len = conn.contentLengthLong
+        val out = ByteArrayOutputStream(if (len in 1..maxBytes.toLong()) len.toInt() else 16384)
         val buf = ByteArray(16384)
-        s.use { while (true) { val n = it.read(buf); if (n < 0) break; out.write(buf, 0, n); if (out.size() > maxBytes) break } }
+        s.use { while (true) { val n = it.read(buf); if (n < 0) break; out.write(buf, 0, n); if (out.size() > maxBytes) { conn.disconnect(); break } } }
         return out.toByteArray()
+    }
+
+    private companion object {
+        val REDIRECTS = setOf(301, 302, 303, 307, 308)
+        init {
+            // idle connections the platform keeps for reuse: 5 by default (per host on the JDK, in all on Android), fewer than a page
+            // fetches in parallel, so connections were closed and handshaken again. Read when the platform's HTTP classes load.
+            if (System.getProperty("http.maxConnections") == null) System.setProperty("http.maxConnections", "16")
+        }
     }
 }
 
@@ -182,7 +231,7 @@ object DataUrl {
         val data = if (comma < 0) "" else url.substring(comma + 1)
         val b64 = meta.endsWith(";base64")
         val mime = meta.removeSuffix(";base64").ifEmpty { "text/plain;charset=US-ASCII" }
-        val bytes = if (b64) java.util.Base64.getMimeDecoder().decode(percentDecode(data).toString(kotlin.text.Charsets.ISO_8859_1).replace(Regex("\\s"), "")) else percentDecode(data)
+        val bytes = if (b64) java.util.Base64.getMimeDecoder().decode(percentDecode(data).toString(kotlin.text.Charsets.ISO_8859_1).replace(WS_ONE, "")) else percentDecode(data)
         return Response(url, 200, mapOf("content-type" to listOf(mime)), bytes)
     }
     fun percentDecode(s: String): ByteArray {
@@ -199,3 +248,7 @@ object DataUrl {
         return out.toByteArray()
     }
 }
+
+private val WS_RUN = Regex("\\s+")
+private val WS_ONE = Regex("\\s")
+private val META_CHARSET = Regex("<meta[^>]+charset\\s*=\\s*[\"']?([a-z0-9_\\-]+)")

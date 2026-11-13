@@ -5,7 +5,7 @@ import app.palladium.engine.dom.Element
 enum class Comb { NONE, DESCENDANT, CHILD, NEXT, SUBSEQUENT }
 
 sealed class Simple {
-    data class Type(val name: String) : Simple()
+    data class Type(val name: String) : Simple() { val lower = name.lowercase() }
     object Universal : Simple()
     data class Id(val id: String) : Simple()
     data class Class(val cls: String) : Simple()
@@ -38,7 +38,29 @@ class Selector(val compounds: List<Compound>) {
         (a shl 20) or (b shl 10) or c
     }
 
-    fun matches(e: Element, ctx: MatchContext = MatchContext.NONE): Boolean = matchFrom(compounds.size - 1, e, ctx)
+    /**
+     * Keys ([AncestorFilter.key]) of the ids, classes and type names in the compounds that must match ancestors of the subject (those
+     * reached from it through descendant and child combinators only): one missing from the [AncestorFilter] of a style pass rejects
+     * the selector without walking up the tree.
+     */
+    private val ancestorKeys: IntArray = run {
+        val out = ArrayList<Int>()
+        for (i in compounds.size - 2 downTo 0) {
+            val comb = compounds[i + 1].comb
+            if (comb != Comb.DESCENDANT && comb != Comb.CHILD) break
+            for (p in compounds[i].parts) when (p) {
+                is Simple.Id -> out.add(AncestorFilter.key(p.id, 1)); is Simple.Class -> out.add(AncestorFilter.key(p.cls, 2)); is Simple.Type -> out.add(AncestorFilter.key(p.lower, 3))
+                else -> {}
+            }
+        }
+        out.toIntArray()
+    }
+
+    fun matches(e: Element, ctx: MatchContext = MatchContext.NONE): Boolean {
+        val f = ctx.ancestors
+        if (f != null && f.top === e) for (k in ancestorKeys.indices) if (!f.mayContain(ancestorKeys[k])) return false
+        return matchFrom(compounds.size - 1, e, ctx)
+    }
 
     private fun matchFrom(i: Int, e: Element, ctx: MatchContext): Boolean {
         val c = compounds[i]
@@ -56,22 +78,33 @@ class Selector(val compounds: List<Compound>) {
     companion object {
         fun prevElement(e: Element): Element? {
             val p = e.parent ?: return null
-            val i = p.children.indexOf(e)
-            for (k in i - 1 downTo 0) (p.children[k] as? Element)?.let { return it }
+            val ch = p.children
+            for (k in e.indexIn(p) - 1 downTo 0) { val x = ch[k]; if (x is Element) { x.indexHint = k; return x } }
             return null
         }
         fun nextElement(e: Element): Element? {
             val p = e.parent ?: return null
-            val i = p.children.indexOf(e)
-            for (k in i + 1 until p.children.size) (p.children[k] as? Element)?.let { return it }
+            val ch = p.children
+            for (k in e.indexIn(p) + 1 until ch.size) { val x = ch[k]; if (x is Element) { x.indexHint = k; return x } }
             return null
+        }
+        /** 1-based position of [e] among its element siblings (of its type if [ofType]), counted from the end if [fromEnd]; and how many there are. */
+        private fun position(e: Element, ofType: Boolean, fromEnd: Boolean): Int {
+            val p = e.parent ?: return 1
+            val ch = p.children; val i = e.indexIn(p)
+            var n = 1
+            if (!fromEnd) { for (k in i - 1 downTo 0) { val x = ch[k]; if (x is Element && (!ofType || x.localName == e.localName)) n++ } }
+            else for (k in i + 1 until ch.size) { val x = ch[k]; if (x is Element && (!ofType || x.localName == e.localName)) n++ }
+            return n
         }
 
         fun matchCompound(parts: List<Simple>, e: Element, ctx: MatchContext): Boolean {
-            for (p in parts) {
+            for (pi in parts.indices) {   // indices, not an iterator: this runs for every selector tried on every element
+                val p = parts[pi]
                 val ok = when (p) {
-                    is Simple.Type -> e.localName.equals(p.name, ignoreCase = e.namespace == Element.HTML_NS)
-                    Simple.Universal -> true
+                    // HTML names are lower case already: the case-insensitive compare only for one of the same length
+                    is Simple.Type -> if (e.namespace == Element.HTML_NS) e.localName == p.lower || e.localName.length == p.name.length && e.localName.equals(p.name, ignoreCase = true) else e.localName == p.name
+                    is Simple.Universal -> true   // `is`: an equality test here would call the data classes' equals for every part
                     is Simple.Id -> e.id == p.id
                     is Simple.Class -> p.cls in e.classList
                     is Simple.Attr -> matchAttr(p, e)
@@ -83,6 +116,18 @@ class Selector(val compounds: List<Compound>) {
             return true
         }
 
+        /** Whether the space-separated [v] has the word [t] (what `v.split(' ', '\t', '\n').contains(t)` said, without the list). */
+        private fun hasToken(v: String, t: String): Boolean {
+            for (c in t) if (c == ' ' || c == '\t' || c == '\n') return false
+            var from = 0
+            while (true) {
+                val i = v.indexOf(t, from); if (i < 0) return false
+                val e = i + t.length
+                if ((i == 0 || v[i - 1].let { it == ' ' || it == '\t' || it == '\n' }) && (e == v.length || v[e].let { it == ' ' || it == '\t' || it == '\n' })) return true
+                from = i + 1
+            }
+        }
+
         private fun matchAttr(p: Simple.Attr, e: Element): Boolean {
             val v0 = e.getAttribute(p.name) ?: return false
             val op = p.op ?: return true
@@ -90,7 +135,7 @@ class Selector(val compounds: List<Compound>) {
             if (p.ci) { v = v.lowercase(); t = t.lowercase() }
             return when (op) {
                 "=" -> v == t
-                "~=" -> t.isNotEmpty() && v.split(' ', '\t', '\n').contains(t)
+                "~=" -> t.isNotEmpty() && hasToken(v, t)
                 "|=" -> v == t || v.startsWith("$t-")
                 "^=" -> t.isNotEmpty() && v.startsWith(t)
                 "$=" -> t.isNotEmpty() && v.endsWith(t)
@@ -104,17 +149,17 @@ class Selector(val compounds: List<Compound>) {
             "first-child" -> prevElement(e) == null
             "last-child" -> nextElement(e) == null
             "only-child" -> prevElement(e) == null && nextElement(e) == null
-            "first-of-type" -> siblings(e).takeWhile { it !== e }.none { it.localName == e.localName }
-            "last-of-type" -> siblings(e).dropWhile { it !== e }.drop(1).none { it.localName == e.localName }
-            "only-of-type" -> siblings(e).count { it.localName == e.localName } == 1
-            "nth-child" -> nth(p, siblings(e).indexOf(e) + 1)
-            "nth-last-child" -> nth(p, siblings(e).let { it.size - it.indexOf(e) })
-            "nth-of-type" -> nth(p, siblings(e).filter { it.localName == e.localName }.indexOf(e) + 1)
-            "nth-last-of-type" -> nth(p, siblings(e).filter { it.localName == e.localName }.let { it.size - it.indexOf(e) })
-            "empty" -> e.children.none { it is Element || (it is app.palladium.engine.dom.Text && it.data.isNotEmpty()) }
-            "not" -> p.inner?.none { it.matches(e, ctx) } ?: true
-            "is", "where", "matches", "-webkit-any", "-moz-any" -> p.inner?.any { it.matches(e, ctx) } ?: false
-            "has" -> p.inner?.any { s -> e.descendants().any { s.matches(it, ctx) } } ?: false
+            "first-of-type" -> position(e, true, false) == 1
+            "last-of-type" -> position(e, true, true) == 1
+            "only-of-type" -> position(e, true, false) == 1 && position(e, true, true) == 1
+            "nth-child" -> nth(p, position(e, false, false))
+            "nth-last-child" -> nth(p, position(e, false, true))
+            "nth-of-type" -> nth(p, position(e, true, false))
+            "nth-last-of-type" -> nth(p, position(e, true, true))
+            "empty" -> { var empty = true; val ch = e.children; for (k in ch.indices) { val c = ch[k]; if (c is Element || (c is app.palladium.engine.dom.Text && c.data.isNotEmpty())) { empty = false; break } }; empty }
+            "not" -> p.inner?.let { l -> var none = true; for (k in l.indices) if (l[k].matches(e, ctx)) { none = false; break }; none } ?: true
+            "is", "where", "matches", "-webkit-any", "-moz-any" -> p.inner?.let { l -> var any = false; for (k in l.indices) if (l[k].matches(e, ctx)) { any = true; break }; any } ?: false
+            "has" -> p.inner?.any { s -> val c = ctx.withoutAncestors(); c.has?.let { m -> m.descendantMatches(s, e, c) } ?: e.descendants().any { s.matches(it, c) } } ?: false
             "link", "any-link" -> e.isHtml("a", "area") && e.hasAttribute("href")
             "checked" -> e.isHtml("input") && (e.checked ?: e.hasAttribute("checked")) || e.isHtml("option") && e.hasAttribute("selected")
             "disabled" -> e.isHtml("input", "button", "select", "textarea", "fieldset") && e.hasAttribute("disabled")
@@ -134,7 +179,6 @@ class Selector(val compounds: List<Compound>) {
             "dir", "lang" -> true
             else -> false
         }
-        private fun siblings(e: Element): List<Element> = (e.parent?.children?.filterIsInstance<Element>()) ?: listOf(e)
         private fun nth(p: Simple.Pseudo, idx: Int): Boolean {
             val a = p.a; val b = p.b
             val ok = if (a == 0) idx == b else { val n = (idx - b); n % a == 0 && n / a >= 0 }
@@ -143,7 +187,61 @@ class Selector(val compounds: List<Compound>) {
     }
 }
 
-/** Dynamic state that influences selector matching. */
-class MatchContext(val hover: Element? = null, val active: Element? = null, val focus: Element? = null) {
+/**
+ * Dynamic state that influences selector matching; [has] remembers `:has()` answers while the DOM stays the same (one style pass);
+ * [ancestors] holds the ancestors of the element a style pass is at (used only for that element: see [AncestorFilter.top]).
+ */
+class MatchContext(val hover: Element? = null, val active: Element? = null, val focus: Element? = null, val has: HasMemo? = null, val ancestors: AncestorFilter? = null) {
+    private var plain: MatchContext? = null
+    fun withoutAncestors(): MatchContext = if (ancestors == null) this else plain ?: MatchContext(hover, active, focus, has).also { plain = it }
     companion object { val NONE = MatchContext() }
+}
+
+/**
+ * The ids, classes and type names of the ancestors of the element a style pass is styling, as counts in a small hash table (a counting
+ * Bloom filter, as browsers keep): a selector whose ancestor compounds name one that isn't there can't match ([Selector.matches]).
+ * Answers only for [top], the element whose ancestors were pushed; matching anything else (`:has()` arguments) ignores it.
+ */
+class AncestorFilter {
+    private val counts = IntArray(SIZE)
+    private val keys = ArrayList<IntArray>()
+    /** The element being styled: its ancestors are in the filter. */
+    @JvmField var top: Element? = null
+    fun mayContain(k: Int) = counts[k and MASK] > 0
+    fun push(e: Element) {
+        val cl = e.classList
+        val ks = IntArray(cl.size + (if (e.id.isNotEmpty()) 1 else 0) + 2)
+        var n = 0
+        ks[n++] = key(e.localName, 3); ks[n++] = if (e.namespace == Element.HTML_NS) ks[0] else key(e.localName.lowercase(), 3)
+        if (e.id.isNotEmpty()) ks[n++] = key(e.id, 1)
+        for (c in cl) ks[n++] = key(c, 2)
+        for (k in ks) counts[k and MASK]++
+        keys.add(ks)
+    }
+    fun pop() { for (k in keys.removeAt(keys.size - 1)) counts[k and MASK]-- }
+    companion object {
+        private const val SIZE = 1 shl 12; private const val MASK = SIZE - 1
+        /** [kind]: 1 id, 2 class, 3 type name. */
+        fun key(s: String, kind: Int): Int { var h = s.hashCode() * 31 + kind; h = h xor (h ushr 16); h *= 0x45d9f3b; return h xor (h ushr 16) }
+    }
+}
+
+/** For each `:has()` argument, whether some descendant of an element matches it: each subtree is searched once per pass, not once per ancestor tested. */
+class HasMemo {
+    private val memo = java.util.IdentityHashMap<Selector, java.util.IdentityHashMap<Element, Boolean>>()
+    fun descendantMatches(s: Selector, e: Element, ctx: MatchContext): Boolean {
+        val m = memo.getOrPut(s) { java.util.IdentityHashMap() }
+        m[e]?.let { return it }
+        var r = false
+        for (c in e.children) if (c is Element && (s.matches(c, ctx) || descendantMatches(s, c, ctx))) { r = true; break }
+        m[e] = r
+        return r
+    }
+    /** Take out [e]'s answers (they may change), returning them as (argument, answer) pairs. */
+    fun forget(e: Element): List<Pair<Selector, Boolean>> {
+        var out: ArrayList<Pair<Selector, Boolean>>? = null
+        for ((s, m) in memo) m.remove(e)?.let { (out ?: ArrayList<Pair<Selector, Boolean>>().also { out = it }).add(s to it) }
+        return out ?: emptyList()
+    }
+    val isEmpty get() = memo.isEmpty()
 }

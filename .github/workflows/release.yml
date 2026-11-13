@@ -18,31 +18,40 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Build debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Use the repository's debug key, if it has one
+        # Optional secret DEBUG_KEYSTORE_BASE64 (a debug.keystore, base64): every run then signs with the same key, so a new APK
+        # installs over the last one. Without it each run makes a new debug key and the app must be uninstalled first.
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then mkdir -p ~/.android && echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore; fi
+      - name: Build debug and preview APKs
+        run: ./gradlew --no-daemon :app:assembleDebug :app:assemblePreview
       - name: Name the APK
         id: apk
         run: |
           short=$(git rev-parse --short HEAD)
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then name="palladium-${GITHUB_REF_NAME}-debug.apk"; else name="palladium-latest-${short}-debug.apk"; fi
-          cp app/build/outputs/apk/debug/app-debug.apk "$name"
-          echo "file=$name" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then base="palladium-${GITHUB_REF_NAME}"; else base="palladium-latest-${short}"; fi
+          cp app/build/outputs/apk/debug/app-debug.apk "$base-debug.apk"
+          cp app/build/outputs/apk/preview/app-preview.apk "$base-preview.apk"
+          echo "file=$base-debug.apk" >> "$GITHUB_OUTPUT"
+          echo "preview=$base-preview.apk" >> "$GITHUB_OUTPUT"
           echo "short=$short" >> "$GITHUB_OUTPUT"
       - name: Publish tagged release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "${{ steps.apk.outputs.file }}" \
+          gh release create "$GITHUB_REF_NAME" "${{ steps.apk.outputs.file }}" "${{ steps.apk.outputs.preview }}" \
             --title "Palladium $GITHUB_REF_NAME (debug)" \
-            --notes "Debug build from $GITHUB_SHA. Debug-signed. JavaScript is experimental and off by default (menu > JavaScript)." --prerelease
+            --notes "Debug build from $GITHUB_SHA. Debug-signed; the -preview APK is the same build without the debuggable flag (faster: use it to judge speed). JavaScript is experimental and off by default (menu > JavaScript)." --prerelease
       - name: Update rolling latest release
         if: github.ref_type != 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest --cleanup-tag --yes || true
-          gh release create latest "${{ steps.apk.outputs.file }}" \
+          gh release create latest "${{ steps.apk.outputs.file }}" "${{ steps.apk.outputs.preview }}" \
             --target "$GITHUB_SHA" --prerelease \
             --title "Latest debug build (${{ steps.apk.outputs.short }})" \
-            --notes "Rolling debug build from $GITHUB_SHA. Debug-signed. JavaScript is experimental and off by default (menu > JavaScript)."
+            --notes "Rolling debug build from $GITHUB_SHA. Debug-signed; the -preview APK is the same build without the debuggable flag (faster: use it to judge speed). JavaScript is experimental and off by default (menu > JavaScript)."

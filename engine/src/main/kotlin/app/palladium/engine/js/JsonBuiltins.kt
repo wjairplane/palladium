@@ -147,11 +147,13 @@ object JsonBuiltins {
                     if (v.isCallable) return null
                     if (v.getOwnProperty("rawJSON") != null && !v.isExtensible() && v.proto == null) return JS.toString(v.get("rawJSON", v))
                     if (stack.containsKey(v)) throw r.typeError("Converting circular structure to JSON")
+                    if (stack.size >= 5000) throw r.rangeError("Maximum call stack size exceeded")   // like engines with a real stack; also keeps the nested string building from going quadratic
                     stack[v] = true
                     val stepback = indent; val ind = indent + gap
                     val res = if (ArrayBuiltins.isArray(v)) {
                         val len = r.lengthOf(v)
-                        val parts = (0 until len).map { ser(v, it.toString(), v.get(it.toString(), v), ind) ?: "null" }
+                        val parts = ArrayList<String>()
+                        for (i in 0 until len) { r.poll(); parts.add(ser(v, i.toString(), v.get(i.toString(), v), ind) ?: "null") }
                         if (parts.isEmpty()) "[]" else if (gap.isEmpty()) "[" + parts.joinToString(",") + "]" else "[\n$ind" + parts.joinToString(",\n$ind") + "\n$stepback]"
                     } else {
                         val keys = propList ?: v.ownKeys().filterIsInstance<String>().filter { v.getOwnProperty(it)?.enumerable == true }

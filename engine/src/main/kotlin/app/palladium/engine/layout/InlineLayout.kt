@@ -84,10 +84,12 @@ internal fun LayoutEngine.tokenize(box: BlockBox, contentW: Double, layoutAtomic
         }
     }
     for (c in box.children) visit(c, null)
+    nToks += out.size
     return out
 }
 
 internal fun LayoutEngine.inlineIntrinsic(box: BlockBox, min: Boolean): Double {
+    nIntrinsic++
     val toks = tokenizeForIntrinsic(box)
     var best = 0.0; var cur = 0.0
     var firstLine = true
@@ -127,6 +129,7 @@ private fun LayoutEngine.outerMaxOrMin(b: Box): Double = outerMax(b)
 
 internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, bfc: FloatCtx, bfcX: Double, bfcY: Double, ownBfc: Boolean): Double {
     val s = box.style
+    nInline++
     val toks = tokenize(box, contentW, true)
     for (t in toks) if (t.kind == T_OPEN && t.box!!.style.isPositioned) inlineContainer[t.box as InlineBox] = box
     val lines = ArrayList<LineBox>()
@@ -261,7 +264,7 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
             if (dropCount > 0) {
                 // move j back: need token indices; map lineToks back to toks by identity
                 val lastKept = lineToks[keep - 1]
-                val idx = toks.indexOfLast { it === lastKept }
+                var idx = j - 1; while (idx >= 0 && toks[idx] !== lastKept) idx--   // on this line: not a search of the whole paragraph per line
                 endIdx = idx + 1
                 while (lineToks.size > keep) lineToks.removeAt(lineToks.size - 1)
             }
@@ -288,9 +291,12 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
             if (i >= n) break
             continue
         }
-        val isLast = i >= n || toks.drop(i).none { it.kind == T_WORD || it.kind == T_ATOMIC || it.kind == T_NEWLINE || it.kind == T_SPACE && !it.collapsible }
+        // from the end: copying the rest of the paragraph per line made long paragraphs quadratic
+        var lastVisible = toks.size - 1
+        while (lastVisible >= i && toks[lastVisible].let { !(it.kind == T_WORD || it.kind == T_ATOMIC || it.kind == T_NEWLINE || it.kind == T_SPACE && !it.collapsible) }) lastVisible--
+        val isLast = i >= n || lastVisible < i
         val line = finishLine(box, lineToks, openStack, y, left, right, startX, contentW, first, forced || isLast, strutAsc, strutDesc, strutHL, strutLH, rtl, insideMarkerW)
-        lines.add(line)
+        lines.add(line); nLines++
         if (firstBaseline == null) firstBaseline = line.y + line.baseline
         lastBaseline = line.y + line.baseline
         // floats that did not fit alongside must be below: nothing else
@@ -581,7 +587,7 @@ internal fun bidiOrder(toks: List<Tok>): List<Tok> {
     for (t in toks) {
         if (t.kind == T_OPEN || t.kind == T_CLOSE) { runs.add(mutableListOf(t)); curLtr = null; continue }
         val ltr = if (t.kind == T_SPACE) (curLtr ?: false) else isLtr(t)
-        if (curLtr == ltr && runs.isNotEmpty() && runs.last().first().kind !in setOf(T_OPEN, T_CLOSE)) runs.last().add(t) else { runs.add(mutableListOf(t)); curLtr = ltr }
+        if (curLtr == ltr && runs.isNotEmpty() && runs.last().first().kind !in SET_INLINELAYOUT_1) runs.last().add(t) else { runs.add(mutableListOf(t)); curLtr = ltr }
     }
     val out = ArrayList<Tok>()
     // reverse runs; keep LTR runs internal order, reverse RTL runs' tokens
@@ -593,3 +599,6 @@ internal fun bidiOrder(toks: List<Tok>): List<Tok> {
     // swap open/close semantic for rtl: leave as-is
     return out
 }
+
+// sets the hot paths test against, built once
+private val SET_INLINELAYOUT_1 = setOf(T_OPEN, T_CLOSE)

@@ -9,7 +9,12 @@ import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
-class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0, val method: String = "GET", val body: ByteArray? = null, val contentType: String? = null)
+class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0, val method: String = "GET", val body: ByteArray? = null, val contentType: String? = null) {
+    /** [Page.id] of the document this entry belongs to (0 = not known): moving between entries of the open document doesn't reload. */
+    var docId = 0
+    /** history.pushState/replaceState state, as JSON. */
+    var state: String? = null
+}
 
 /** Callbacks into the UI layer. Invoked on the loader thread unless stated; UI must post to its main thread. */
 interface TabListener {
@@ -23,21 +28,35 @@ interface TabListener {
     fun onFocusInput(tab: Tab, e: Element?) {}
     fun onSelectRequested(tab: Tab, e: Element) {}
     fun onScrollTo(tab: Tab, y: Double) {}
+    /** A script scrolled the page to (x, y); hosts that can scroll horizontally override this. */
+    fun onScrollTo(tab: Tab, x: Double, y: Double) = onScrollTo(tab, y)
+    /** The tab's URL changed without a load (history.pushState/replaceState, a fragment, back/forward within the page). Default: [onInvalidate], which also refreshes the address bar. */
+    fun onUrlChanged(tab: Tab) = onInvalidate(tab)
+    /**
+     * A page script asked the tab to do something (navigate, change its URL, go back). Called on the page's script thread, which
+     * must never wait for the tab: run [action] on the thread that drives the tab (the app posts it to the UI thread). Default: now.
+     */
+    fun onScriptAction(tab: Tab, action: () -> Unit) = action()
+    /** [Tab.progress] changed during a load (from the loader or the script thread). */
+    fun onProgress(tab: Tab) {}
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
-    var page: Page = newPage()
+    @Volatile var page: Page = newPage()
     val history = ArrayList<HistoryEntry>()
     var index = -1
-    var loading = false
-    var progress = 0
+    @Volatile var loading = false
+    @Volatile var progress = 0
+        set(v) { if (field != v) { field = v; listener?.onProgress(this) } }
     var private = false
     var searchTemplate = "https://html.duckduckgo.com/html/?q=%s"
     var deviceWidth = 400.0; var deviceHeight = 800.0
     var darkMode = false
     var javascriptEnabled = false
     @Volatile private var generation = 0
-    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true } }
+    /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
+    @Volatile private var loadingPage: Page? = null
+    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
@@ -45,14 +64,73 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     val canGoBack get() = index > 0
     val canGoForward get() = index < history.size - 1
 
-    private fun newPage() = Page(platform, http).also { p -> p.onInvalidate = { listener?.onInvalidate(this) } }
+    /**
+     * False while the tab is in the background or the app isn't on screen: its page's timers wait. Set from the UI thread without a
+     * lock: both this and the loader's page swap write their field and then read the other's (both volatile), so whichever runs
+     * second applies the current value to the new page.
+     */
+    @Volatile var visible = true
+        set(v) { field = v; page.setScriptsVisible(v) }
+    /** True while the page's scripts still have timers or animation frames pending. */
+    val scriptsBusy: Boolean get() = page.scriptsBusy
+    /** Stops the page's scripts (timers, animation frames, a runaway loop). The page stays as it is until reloaded. */
+    fun stopScripts() = page.stopScripts()
+
+    private fun newPage() = Page(platform, http).also { p ->
+        p.liveScripts = true
+        p.onInvalidate = { listener?.onInvalidate(this) }
+        p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts
+        p.onNavigate = { u, replace -> fromScript(p) { scriptLoad(p, u, replace) } }
+        p.onUrlChange = { u, replace, state, fragment -> fromScript(p) { urlChanged(p, u, replace, state, fragment) } }
+        p.onHistoryGo = { n -> fromScript(p) { go(n) } }
+    }
+
+    /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
+    private fun fromScript(p: Page, dropped: (() -> Unit)? = null, action: () -> Unit) {
+        val guarded: () -> Unit = { if (p === page || p === loadingPage) action() else if (dropped != null) dropped() }
+        val l = listener
+        if (l != null) l.onScriptAction(this, guarded) else guarded()
+    }
+
+    private fun scriptLoad(p: Page, u: String, replace: Boolean) {
+        if (replace && index >= 0) { history[index] = HistoryEntry(u, u); load(u, addHistory = false, referrer = p.url) }
+        else load(u, referrer = p.url)
+    }
+
+    /** pushState/replaceState or a script's fragment change: the entry's URL changes (or a new entry of the same document), no load. */
+    private fun urlChanged(p: Page, u: String, replace: Boolean, state: String?, fragment: Boolean) {
+        val cur = history.getOrNull(index)
+        if (cur != null && cur.docId == 0) cur.docId = p.id
+        if (replace && cur != null) { cur.url = u; cur.state = state }
+        else if (!replace) { cur?.scrollY = lastScrollY; truncateForward(); history.add(HistoryEntry(u, p.title.ifEmpty { u }).also { it.docId = p.id; it.state = state }); index = history.size - 1 }
+        if (fragment && p === page) u.substringAfter('#', "").let { f -> loader.submit { scrollToFragment(f) } }
+        listener?.onUrlChanged(this)
+    }
+
+    /** history.go(n) and the back/forward buttons: within the open document no reload, the page gets popstate instead. */
+    fun go(n: Int) { if (n == 0) reload() else traverse(index + n) }
+    private fun traverse(to: Int) {
+        val e = history.getOrNull(to) ?: return
+        val cur = history.getOrNull(index)
+        cur?.scrollY = lastScrollY
+        val p = page
+        if (!loading && e.docId != 0 && e.docId == p.id && cur?.docId == p.id) {
+            index = to
+            p.historyTraversed(e.url, e.state)
+            listener?.onUrlChanged(this)
+            val frag = e.url.substringAfter('#', "")
+            if (frag.isNotEmpty()) loader.submit { scrollToFragment(frag) } else listener?.onScrollTo(this, e.scrollY)
+            return
+        }
+        index = to; reloadCurrent()
+    }
 
     /** Turn URL-bar input into a URL. */
     fun resolveInput(input: String): String {
         val t = input.trim()
         if (t.isEmpty()) return "about:blank"
-        if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(t) && !t.contains(' ') && (t.startsWith("http:") || t.startsWith("https:") || t.startsWith("about:") || t.startsWith("data:") || t.startsWith("file:") || t.contains("://"))) return t
-        val looksLikeHost = !t.contains(' ') && (Regex("^[^\\s/]+\\.[a-zA-Z]{2,}(:\\d+)?(/.*)?$").matches(t) || t.startsWith("localhost") || Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+").containsMatchIn(t))
+        if (SCHEME.containsMatchIn(t) && !t.contains(' ') && (t.startsWith("http:") || t.startsWith("https:") || t.startsWith("about:") || t.startsWith("data:") || t.startsWith("file:") || t.contains("://"))) return t
+        val looksLikeHost = !t.contains(' ') && (HOSTISH.matches(t) || t.startsWith("localhost") || IPV4.containsMatchIn(t))
         if (looksLikeHost) return "https://$t"
         return searchTemplate.replace("%s", URLEncoder.encode(t, "UTF-8"))
     }
@@ -62,9 +140,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null) {
         // same-document fragment navigation
         val cur = history.getOrNull(index)?.url
-        if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory) {
-            if (addHistory) { truncateForward(); history.add(HistoryEntry(url, page.title)); index = history.size - 1 }
-            scrollToFragment(url.substringAfter('#'))
+        if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory && !loading) {
+            val p = page
+            history.getOrNull(index)?.let { if (it.docId == 0) it.docId = p.id; it.scrollY = lastScrollY }
+            truncateForward(); history.add(HistoryEntry(url, p.title).also { it.docId = p.id }); index = history.size - 1
+            p.fragmentNavigated(url)   // location and hashchange
+            listener?.onUrlChanged(this)
+            loader.submit { scrollToFragment(url.substringAfter('#')) }   // may need a layout, which waits while a page script runs: not on the caller's (UI) thread
             return
         }
         if (url.startsWith("javascript:")) return
@@ -73,13 +155,26 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         history.getOrNull(index)?.scrollY = lastScrollY
         if (addHistory) { truncateForward(); history.add(HistoryEntry(url, url, 0.0, method, body, contentType)); index = history.size - 1 }
         val gen = ++generation
+        val entry = history.getOrNull(index)   // the entry this load fills in
         current?.cancel(true)
         loading = true; progress = 10
         listener?.onLoadStarted(this, url)
         current = loader.submit {
+            var loaded: Page? = null
+            var prof: app.palladium.engine.page.Profiler.Session? = null
             try {
-                val p = newPage()
+                val t0 = System.nanoTime()
+                fun since() = (System.nanoTime() - t0) / 1_000_000
+                val p = newPage().also { loaded = it; loadingPage = it }
+                p.timing.startNanos = t0
+                // private tabs: their timing line only, no samples
+                p.profiling = !private
+                val measure0 = platform.measurer.stats?.snapshot()
+                prof = if (private) null else app.palladium.engine.page.Profiler.begin("load of").also { p.loadProfile = it }
                 p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
+                // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
+                p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
+                p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
                 val resp: Response
                 if (scheme == "file") {
                     val f = java.io.File(java.net.URI(url))
@@ -88,6 +183,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
                     resp = http.fetch(Request(url, method, headers, body, referrer ?: cur))
                 }
+                p.timing.netMs = since()
                 if (gen != generation) return@submit
                 val mt = resp.mimeType
                 val disp = resp.header("content-disposition")
@@ -100,39 +196,77 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     listener?.onLoadFinished(this)
                     return@submit
                 }
-                progress = 40
+                progress = 25
                 p.loadResponse(resp)
                 if (gen != generation) return@submit
-                history.getOrNull(index)?.let { it.url = resp.url; it.title = p.title.ifEmpty { resp.url } }
-                progress = 70
-                p.layout()
-                page.shutdown()
-                page = p
+                // the final URL (after redirects), unless the page's scripts already changed it (their pushState/replaceState edit the entries)
+                entry?.let { if (p.url == resp.url) it.url = resp.url; it.title = p.title.ifEmpty { resp.url }; it.docId = p.id }
+                progress = 85
+                val l0 = System.nanoTime()
+                if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
+                else p.layout()
+                p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
+                if (page !== p) page.shutdown()
+                page = p; loadingPage = null; p.setScriptsVisible(visible)
+                p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
-                p.prefetchCssImages(4000)
+                val c0 = System.nanoTime()
+                p.prefetchCssImages(4000)   // background images: the page is already shown, this only delays the end of the load
+                p.timing.imagesMs += (System.nanoTime() - c0) / 1_000_000
                 p.dirty = true
                 if (gen != generation) return@submit
                 loading = false; progress = 100
+                platform.log(p.timing.line(since(), p.url))
+                p.loadProfile = null
+                for (l in app.palladium.engine.page.Profiler.end(prof, PROFILE_LOAD_MS, listOfNotNull(measure0?.let { "text: " + platform.measurer.stats!!.since(it) }, "style and layout: " + p.layoutStats.summary()))) platform.log(l)
+                prof = null
                 listener?.onLoadFinished(this)
                 listener?.onInvalidate(this)
                 val frag = resp.url.substringAfter('#', "")
                 if (frag.isNotEmpty()) scrollToFragment(frag)
                 else history.getOrNull(index)?.let { if (it.scrollY > 0 && !addHistory) listener?.onScrollTo(this, it.scrollY) }
             } catch (e: InterruptedException) {
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e !is Exception && e !is OutOfMemoryError) throw e
                 if (gen != generation) return@submit
                 loading = false; progress = 100
-                val msg = e.message ?: e.javaClass.simpleName
+                if (e is OutOfMemoryError) { loaded?.let { app.palladium.engine.page.Memory.outOfMemory(it, "the load") }; app.palladium.engine.page.Memory.dropShared() }
+                val msg = if (e is OutOfMemoryError) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
                 val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight
                 p.loadHtml(errorPage(url, msg), url)
                 p.layout(); page = p
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
+            } finally {
+                app.palladium.engine.page.Profiler.end(prof, Long.MAX_VALUE); loaded?.loadProfile = null
+                if (loadingPage === loaded) loadingPage = null
+                loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
         }
     }
 
+    /**
+     * Live pages: show [p] (styled, before its scripts run) in place of the old page while its load goes on, so a page with slow
+     * scripts doesn't keep the old one on screen. Its scripts then run on the shown page; the load ends with a full layout as before.
+     */
+    private fun showEarly(p: Page): Boolean {
+        progress = 35
+        if (p.doc.body == null) return false
+        val t0 = System.nanoTime()
+        try { p.layout() } catch (e: Exception) { return false }
+        p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
+        val old = page
+        page = p; p.setScriptsVisible(visible)
+        if (old !== p) old.shutdown()
+        listener?.onInvalidate(this)
+        return true
+    }
+
+    /** Scroll position of the view, reported by the UI; the page forwards changes to its scripts (scrollY, `scroll` events). */
     var lastScrollY = 0.0
+        set(v) { field = v; page.scrollY = v }
+    var lastScrollX = 0.0
+        set(v) { field = v; page.scrollX = v }
 
     private fun truncateForward() { while (history.size > index + 1) history.removeAt(history.size - 1) }
 
@@ -140,8 +274,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 <style>body{font-family:sans-serif;margin:40px 24px;color:#333}h1{font-size:22px}code{background:#eee;padding:2px 4px;word-break:break-all}a{display:inline-block;margin-top:16px;padding:10px 18px;background:#1a73e8;color:#fff;text-decoration:none;border-radius:6px}</style></head>
 <body><h1>Couldn't load this page</h1><p><code>${page.escape(url)}</code></p><p>${page.escape(msg)}</p><a href="${page.escape(url)}">Try again</a></body></html>"""
 
-    fun back() { if (canGoBack) { history.getOrNull(index)?.scrollY = lastScrollY; index--; reloadCurrent() } }
-    fun forward() { if (canGoForward) { history.getOrNull(index)?.scrollY = lastScrollY; index++; reloadCurrent() } }
+    fun back() { if (canGoBack) traverse(index - 1) }
+    fun forward() { if (canGoForward) traverse(index + 1) }
     fun reload() = reloadCurrent()
     fun stop() { generation++; current?.cancel(true); loading = false; progress = 100; listener?.onLoadFinished(this) }
     private fun reloadCurrent() { val e = history.getOrNull(index) ?: return; load(e.url, e.method, e.body, e.contentType, addHistory = false) }
@@ -160,11 +294,55 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     // ------------------------------------------------------------------ interaction
     var focused: Element? = null
 
-    /** Handle a tap on [node]; returns true if handled (navigation, control interaction). */
-    fun click(node: Node?): Boolean {
-        val v = page.doc.version
-        if (page.dispatchClick(node)) { if (page.doc.version != v) relayout(); return true }
-        if (page.doc.version != v) relayout()
+    /**
+     * Handle a tap on [node] without waiting for page scripts: they get the click first, and its default action (follow a link,
+     * toggle a control, focus a field) runs when they answer, through [TabListener.onScriptAction] (the app's UI thread), unless
+     * a listener called preventDefault or the tab moved to another page meanwhile. [done] then gets true if the tap was handled.
+     */
+    fun click(node: Node?, at: String = "", done: ((Boolean) -> Unit)? = null) {
+        val p = page
+        val v = p.doc.renderVersion
+        val target = try { tapTarget(node) } catch (e: Exception) { "? ($e)" }
+        val handlers = java.util.concurrent.atomic.AtomicReference("?")
+        // one `tap:` line per tap: where it landed, what the page's handlers did, what the default action did
+        fun report(def: String) { platform.log("tap: " + (if (at.isEmpty()) "" else "$at ") + "→ $target | handlers: ${handlers.get()} | default: $def") }
+        p.dispatchClickAsync(node, { handlers.set(it) }) { prevented ->
+            fromScript(p, { report("dropped (page no longer shown)") }) {
+                try {
+                    if (p.doc.renderVersion != v) relayout()
+                    defaultNote = "nothing (no link or control)"
+                    val handled = if (prevented) { defaultNote = "none (preventDefault)"; true } else activate(node)
+                    report(defaultNote)
+                    done?.invoke(handled)
+                } catch (e: Exception) { platform.log("tap: default action failed: ${e.javaClass.simpleName}: ${e.message}"); throw e }
+            }
+        }
+    }
+
+    /** What the last [activate] did, in words for the `tap:` line. */
+    private var defaultNote = ""
+
+    /** The tapped element for the `tap:` line: tag, id, class and, for a link, where it goes; otherwise its position and size (an overlay shows up here). */
+    private fun tapTarget(node: Node?): String {
+        var e: Node? = node; while (e != null && e !is Element) e = e.parent
+        val el = e as? Element ?: return "no element"
+        var a: Node? = el; while (a != null && !(a is Element && a.isHtml("a", "area") && a.hasAttribute("href"))) a = a.parent
+        val sb = StringBuilder("<").append(el.localName)
+        el.getAttribute("id")?.takeIf { it.isNotEmpty() }?.let { sb.append(" id=").append(it.take(30)) }
+        el.getAttribute("class")?.takeIf { it.isNotEmpty() }?.let { sb.append(" class=").append(it.take(40).replace(' ', '.')) }
+        if (a is Element) { if (a !== el) sb.append("> in <a"); sb.append(" href=").append((a.getAttribute("href") ?: "").let { h -> if (h.startsWith("#")) h.take(60) else LogUrl.plain(h) }) }   // a fragment-only link shows its fragment (plain() cuts it off)
+        sb.append('>')
+        if (a == null) {
+            val t = page.tree
+            val st = t?.styles?.get(el); val b = t?.boxes?.get(el)
+            if (st != null) sb.append(' ').append(st.position)
+            if (b != null) sb.append(' ').append(b.w.toInt()).append('x').append(b.h.toInt())
+        }
+        return sb.toString()
+    }
+
+    /** The default action of a tap on [node]; true if it did something (navigation, control interaction). */
+    private fun activate(node: Node?): Boolean {
         var n: Node? = node
         var label: Element? = null
         while (n != null) {
@@ -172,27 +350,34 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 when {
                     n.isHtml("a", "area") && n.hasAttribute("href") -> {
                         val href = n.getAttribute("href")!!.trim()
-                        if (href.startsWith("javascript:") || href.isEmpty() && false) return false
+                        if (href.startsWith("javascript:")) { defaultNote = "none (javascript: link)"; return false }
                         val abs = UrlUtil.resolve(page.doc.url, href)
                         val target = n.getAttribute("target")
-                        if (n.hasAttribute("download")) { listener?.onDownload(this, abs, "", "attachment"); return true }
-                        if (target == "_blank") listener?.onOpenInNewTab(this, abs) else load(abs, referrer = page.url)
+                        if (n.hasAttribute("download")) { defaultNote = "download ${LogUrl.plain(abs)}"; listener?.onDownload(this, abs, "", "attachment"); return true }
+                        if (target == "_blank") { defaultNote = "open in new tab ${LogUrl.plain(abs)}"; listener?.onOpenInNewTab(this, abs) }
+                        else {
+                            val sameDoc = abs.contains('#') && abs.substringBefore('#') == url.substringBefore('#')
+                            defaultNote = (if (sameDoc) "fragment of this page " else "navigate ") + LogUrl.plain(abs) + (if (loading && !sameDoc) " (cancels the load in progress)" else "")
+                            load(abs, referrer = page.url)
+                        }
                         return true
                     }
                     n.isHtml("label") -> { label = n }
                     n.isHtml("input") -> return activateInput(n)
-                    n.isHtml("textarea") -> { focus(n); return true }
-                    n.isHtml("select") -> { if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
+                    n.isHtml("textarea") -> { defaultNote = "focus text area"; focus(n); return true }
+                    n.isHtml("select") -> { defaultNote = "select"; if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
                     n.isHtml("button") -> {
-                        if (n.hasAttribute("disabled")) return true
+                        defaultNote = "button"
+                        if (n.hasAttribute("disabled")) { defaultNote = "none (button disabled)"; return true }
                         val type = (n.getAttribute("type") ?: "submit").lowercase()
                         val form = Forms.formOf(n)
-                        if (type == "submit" && form != null) { submit(form, n); return true }
+                        if (type == "submit" && form != null) { defaultNote = "submit form"; submit(form, n); return true }
                         if (type == "reset" && form != null) { Forms.reset(form); invalidate(); return true }
                         return false
                     }
                     n.isHtml("summary") && (n.parent as? Element)?.isHtml("details") == true -> {
                         val d = n.parent as Element
+                        defaultNote = "toggle details"
                         if (d.hasAttribute("open")) d.removeAttribute("open") else d.setAttribute("open", "")
                         relayout(); return true
                     }
@@ -203,22 +388,23 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         label?.let { l ->
             val forId = l.getAttribute("for")
             val ctl = if (forId != null) page.doc.getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
-            if (ctl != null) return click(ctl)
+            if (ctl != null) { defaultNote = "label: tap its control"; click(ctl); return true }
         }
         if (focused != null) focus(null)
         return false
     }
 
     private fun activateInput(e: Element): Boolean {
-        if (e.hasAttribute("disabled")) return true
+        defaultNote = "input ${Forms.inputType(e)}"
+        if (e.hasAttribute("disabled")) { defaultNote = "none (input disabled)"; return true }
         when (Forms.inputType(e)) {
-            "checkbox" -> { e.checked = !Forms.isChecked(e); invalidate() }
+            "checkbox" -> { e.checked = !Forms.isChecked(e); relayout() }   // :checked rules restyle
             "radio" -> {
                 val name = e.getAttribute("name")
                 val form = Forms.formOf(e)
                 val group = (form?.let { Forms.controls(it) } ?: page.doc.documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
                 for (r in group) r.checked = false
-                e.checked = true; invalidate()
+                e.checked = true; relayout()
             }
             "submit", "image" -> Forms.formOf(e)?.let { submit(it, e) }
             "reset" -> Forms.formOf(e)?.let { Forms.reset(it); invalidate() }
@@ -256,4 +442,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
     fun close() { generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
 }
+
+private val SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
+private val HOSTISH = Regex("^[^\\s/]+\\.[a-zA-Z]{2,}(:\\d+)?(/.*)?$")
+private val IPV4 = Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+")
