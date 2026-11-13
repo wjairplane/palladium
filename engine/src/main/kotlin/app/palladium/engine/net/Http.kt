@@ -136,7 +136,10 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     /** Diagnostics only (desktop harnesses): sees every response and may replace it, to save a page's files or patch a script. */
     @Volatile var rewrite: ((Response) -> Response)? = null
 
-    fun fetch(req: Request): Response = fetchRaw(req).let { r -> rewrite?.invoke(r) ?: r }
+    /** Diagnostics only (desktop harnesses): answers a request from a saved copy instead of the network (null: go to the network), so two builds see the same page. */
+    @Volatile var replay: ((Request) -> Response?)? = null
+
+    fun fetch(req: Request): Response = (replay?.invoke(req) ?: fetchRaw(req)).let { r -> rewrite?.invoke(r) ?: r }
 
     private fun fetchRaw(req: Request): Response {
         val scheme = req.url.substringBefore(':').lowercase()

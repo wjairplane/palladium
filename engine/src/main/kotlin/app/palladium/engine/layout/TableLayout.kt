@@ -342,6 +342,9 @@ private fun LayoutEngine.collapseBorders(table: BlockBox, g: TGrid) {
     var maxTop = ts.borderTopWidth; var maxBottom = ts.borderBottomWidth; var maxLeft = ts.borderLeftWidth; var maxRight = ts.borderRightWidth
     for (c in g.cells) {
         val b = c.box
+        // a table laid out again must start from the cells' own borders, not from what the last layout collapsed them to (resolveBox
+        // would give the halved results back as the cells' widths, so every layout of the same table came out a little different)
+        b.collapseOverride = false
         resolveBox(b, 0.0)
         // collapse with neighbours: take max of own and table at the edges; between cells take max of shared edges
         if (c.col == 0) maxLeft = max(maxLeft, b.bl)
