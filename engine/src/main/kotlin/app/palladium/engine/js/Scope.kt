@@ -9,7 +9,11 @@ class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
 }
 
 /** Static scope. kinds: function, block, catch, class, global, module, eval, with, for */
-class ScopeInfo(val kind: String, val parent: ScopeInfo?, val fn: FuncNode?) {
+class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
+    /** The function this scope belongs to: parse tree, needed only while compiling; [detachTree] drops it (compiled code keeps its scopes). */
+    var fn: FuncNode? = fn; private set
+    /** Kind of that function ("derivedConstructor", ...), kept for the runtime after the tree is dropped. */
+    var fnKind: String? = fn?.kind
     val vars = LinkedHashMap<String, VarInfo>()
     /** Name-based (dynamic) access required: direct eval or with in scope. */
     var dynamic = false
@@ -28,6 +32,8 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, val fn: FuncNode?) {
         }
         val v = VarInfo(name, kind, this); vars[name] = v; return v
     }
+    /** Compiled code holds this scope for the rest of the page (and, in the shared script cache, the session): it must not hold the script's parse tree. */
+    fun detachTree() { fn = null; funcDecls.clear() }
     fun functionScope(): ScopeInfo { var s: ScopeInfo = this; while (!s.isFunctionScope && s.parent != null) s = s.parent!!; return s }
     fun names(): Array<String> { val a = arrayOfNulls<String>(size); for (v in vars.values) if (v.captured && v.slot >= 0 && v.slot < size) a[v.slot] = v.name; return Array(size) { a[it] ?: "" } }
 }
@@ -393,5 +399,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
     }
 
     private val allScopes: List<ScopeInfo> get() = collected
+    /** After compiling: the scopes (kept by the compiled code) no longer point into the parse tree, which can then be collected. */
+    fun detachTrees() { for (s in collected) s.detachTree() }
 
 }

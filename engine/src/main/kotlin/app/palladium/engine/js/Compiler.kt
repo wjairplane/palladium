@@ -76,7 +76,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         for (s in p.body) statement(s, resultReg)
         c.emit(Op.LOAD_REG, resultReg)
         c.emit(Op.RETURN)
-        return finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        val fc = finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        an.detachTrees()
+        return fc
     }
 
     private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
@@ -149,7 +151,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
         }
     }
-    private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fn?.kind == "derivedConstructor"
+    private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fnKind == "derivedConstructor"
 
     /** Store value on top of stack into binding (pops). */
     private fun storeBinding(name: String, scope: ScopeInfo?, init: Boolean = false, id: Ident? = null) {
@@ -342,7 +344,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         // body nodes were visited with the with-scope; find via any resolution from body idents is complex; recompute by scanning analyzer scopes
         return withScopes[w] ?: run {
             // create a matching runtime with-scope info
-            val ws = ScopeInfo("with", c.scope, c.scope.fn); ws.dynamic = true; ws.runtime = true; ws.strict = c.scope.strict
+            val ws = ScopeInfo("with", c.scope, null); ws.fnKind = c.scope.fnKind; ws.dynamic = true; ws.runtime = true; ws.strict = c.scope.strict
             withScopes[w] = ws; ws
         }
     }

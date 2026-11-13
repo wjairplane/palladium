@@ -113,7 +113,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
     fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, note, done) ?: run { note?.invoke("none (no scripts)"); done(false) } }
-    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
+    private val poolThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()
+    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true; poolThreads.add(it) } }
     private object MISSING
     /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
     internal fun <T> submitFetch(task: () -> T): Future<T> = pool.submit<T> { task() }
@@ -561,7 +562,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
-    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); flushCancelled() }
+    /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
+    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); for (t in poolThreads) http.abort(t); flushCancelled() }
 
     // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
     private val fetching = java.util.concurrent.atomic.AtomicInteger()
