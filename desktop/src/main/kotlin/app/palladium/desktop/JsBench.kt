@@ -14,6 +14,7 @@ object JsBench {
         "property access" to "var o = { a: 1, b: 2, c: 3, d: 4 }; var s = 0; for (var i = 0; i < 1000000; i++) { s += o.a + o.b + o.c + o.d; o.a = i & 7 }",
         "array loops" to "var a = []; for (var i = 0; i < 300000; i++) a.push(i); var s = 0; for (var i = 0; i < a.length; i++) s += a[i]; a.map(function (x) { return x * 2 }).filter(function (x) { return x % 3 == 0 }).reduce(function (p, c) { return p + c }, 0)",
         "string building" to "var s = ''; for (var i = 0; i < 20000; i++) s += 'x' + i; var p = []; for (var i = 0; i < 100000; i++) p.push('a' + i); p.join(',').length + s.length",
+        "numbers to strings" to "var t = 0; for (var i = 0; i < 200000; i++) t += String(i * 0.25).length + String(i / 7).length + (i * 1.1).toFixed(2).length + String(i * 3).length; t",
         "closures" to "function mk() { var n = 0; return function () { return ++n } } var f = mk(), t = 0; for (var i = 0; i < 600000; i++) t += f(); var g = []; for (var i = 0; i < 20000; i++) g.push(mk())",
         "arguments and spread" to "function sum() { var s = 0; for (var i = 0; i < arguments.length; i++) s += arguments[i]; return s } function f(...r) { return sum(...r) } var t = 0; for (var i = 0; i < 100000; i++) t += f(1, 2, 3, 4)",
         "compile" to "COMPILE",

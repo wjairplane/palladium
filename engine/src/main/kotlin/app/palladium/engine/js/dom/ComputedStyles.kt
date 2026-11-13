@@ -8,7 +8,7 @@ import app.palladium.engine.layout.Box
 import app.palladium.engine.layout.InlineBox
 
 /** Trims a CSS number: 12, 12.5, 33.3333. */
-internal fun cssNum(v: Double): String = if (v == Math.floor(v) && Math.abs(v) < 1e9) v.toLong().toString() else String.format(java.util.Locale.ROOT, "%.4f", v).trimEnd('0').trimEnd('.')
+internal fun cssNum(v: Double): String = if (v == Math.floor(v) && Math.abs(v) < 1e9) v.toLong().toString() else java.math.BigDecimal(v).setScale(4, java.math.RoundingMode.HALF_UP).toPlainString().trimEnd('0').trimEnd('.')
 private fun px(v: Double) = cssNum(v) + "px"
 private fun rgb(c: Int): String {
     val a = Color.alpha(c)

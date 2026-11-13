@@ -40,6 +40,9 @@ class JsTest {
     @Test fun controlFlowAndIntegersMatchNode() = matchesNode("control")
     @Test fun completionsIteratorsOrderAndNumbersMatchNode() = matchesNode("control2")
 
+    /** Number-to-string, rounding methods and number parsing against Node 22: the digits must not depend on the JVM's Double.toString. */
+    @Test fun numberFormattingAndParsingMatchNode() = matchesNode("numbers")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()

@@ -28,7 +28,7 @@ object NumberBuiltins {
         method(P, "toFixed", 1) { t, a, _ ->
             val d = num(t, "toFixed"); val f = JS.toIntegerOrInfinity(a.arg(0)); if (f < 0 || f > 100) throw rangeError("toFixed() digits argument must be between 0 and 100")
             if (!d.isFinite()) JSNumber.toString(d) else if (abs(d) >= 1e21) JSNumber.toString(d)
-            else BigDecimal(d).setScale(f.toInt(), RoundingMode.HALF_UP).toPlainString().let { if (d < 0 && it.trim('-', '0', '.').isEmpty() && d != 0.0) it else if (it.startsWith("-") && BigDecimal(it).signum() == 0) it.substring(1) else it }
+            else (if (d < 0) "-" else "") + BigDecimal(abs(d)).setScale(f.toInt(), RoundingMode.HALF_UP).toPlainString()   // exact value, ties away from zero; "-0.00" keeps its sign as in the spec
         }
         method(P, "toPrecision", 1) { t, a, _ ->
             val d = num(t, "toPrecision"); if (a.arg(0) === Undefined) return@method JSNumber.toString(d)

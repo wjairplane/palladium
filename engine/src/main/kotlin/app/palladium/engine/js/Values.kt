@@ -43,22 +43,11 @@ object JSNumber {
         if (d == floor(d) && d < 1e21) {
             if (d < 9.007199254740992E15) return d.toLong().toString()
         }
-        // shortest round-trip digits from Java's algorithm, then reformat per spec
-        val js = java.lang.Double.toString(d)
-        val ePos = js.indexOf('E')
-        val mant = if (ePos >= 0) js.substring(0, ePos) else js
-        var exp10 = if (ePos >= 0) js.substring(ePos + 1).toInt() else 0
-        val dot = mant.indexOf('.')
-        val intPart = if (dot >= 0) mant.substring(0, dot) else mant
-        val fracPart = if (dot >= 0) mant.substring(dot + 1) else ""
-        var digits = intPart + fracPart
-        var e = intPart.length + exp10      // value = 0.digits * 10^e
-        val lead = digits.indexOfFirst { it != '0' }
-        digits = digits.substring(lead); e -= lead
-        digits = digits.trimEnd('0').ifEmpty { "0" }
-        // Java prints 4.9E-324 for the smallest denormal where the shortest digits that round-trip are "5": try one digit fewer
-        if (d < java.lang.Double.MIN_NORMAL && digits.length > 1) for (cand in digits.substring(0, digits.length - 1).let { lo -> (lo.toLong() + 1).toString().let { hi -> if (digits.last() >= '5') listOf(hi, lo) else listOf(lo, hi) } })
-            if (cand.length == digits.length - 1 && "0.${cand}E$e".toDouble() == d) { digits = cand; break }
+        // shortest round-trip digits (our own: Double.toString is not shortest before JDK 19 and differs again on Android)
+        val digits: String; val e: Int          // value = 0.digits * 10^e
+        val q = quickDigits(d)
+        if (q != 0L) { val t = (q and 0xFFFFFFFFFFFFFFL).toString(); digits = t.trimEnd('0'); e = t.length - (q ushr 56).toInt() }
+        else { val sd = ShortestDigits.of(d); digits = sd.first; e = sd.second }
         val k = digits.length
         return when {
             k <= e && e <= 21 -> digits + "0".repeat(e - k)
@@ -70,6 +59,22 @@ object JSNumber {
                 if (k == 1) "${digits}e$sign${abs(x)}" else "${digits[0]}.${digits.substring(1)}e$sign${abs(x)}"
             }
         }
+    }
+
+
+    /** Fast path for short decimals (a non-integer d in [1e-5, 1e15) with at most 15 digits): the packed result is digits-as-long, with the
+     *  scale p in bits 56 and up, or 0 when it does not apply. With m < 1e15 two decimals p places apart are further apart than a double's
+     *  rounding interval, so the nearest m with m / 10^p == d (a correctly rounded division of two exact doubles) is the unique shortest one. */
+    private fun quickDigits(d: Double): Long {
+        if (d < 1e-5 || d >= 1e15) return 0L
+        var p = 1; var pow = 10.0
+        while (p <= 20) {
+            val m = Math.rint(d * pow)
+            if (m >= 1e15) return 0L
+            if (m / pow == d && m > 0) return m.toLong() or (p.toLong() shl 56)
+            p++; pow *= 10.0
+        }
+        return 0L
     }
 
     fun toRadix(d0: Double, radix: Int): String {
@@ -315,5 +320,79 @@ object JS {
         var v = 0L
         for (c in key) { if (c < '0' || c > '9') return -1; v = v * 10 + (c - '0') }
         return if (v < Int.MAX_VALUE) v.toInt() else -1
+    }
+}
+
+/** Exact shortest round-trip decimal digits of a positive finite double (Steele-White / Burger-Dybvig free-format with big integers, so the
+ *  result is the same on every JVM): the fewest digits that read back as d, the closest to d among those, ties to the even digit. */
+object ShortestDigits {
+
+    private val POW10 = LongArray(19).also { it[0] = 1; for (i in 1..18) it[i] = it[i - 1] * 10 }
+
+    /** The same algorithm in plain longs for the common range (d in about [0.06, 2^53) with a fraction): every value stays below 2^62.
+     *  Returns null if a value would get too big (s stays at or below 2^59, so r * 10 fits). */
+    private fun ofLongs(f: Long, ex: Int, even: Boolean, lowerCloser: Boolean, d: Double): Pair<String, Int>? {
+        var r: Long; var s: Long; var mPlus: Long; var mMinus: Long
+        if (!lowerCloser) { r = f shl 1; s = 1L shl (1 - ex); mPlus = 1; mMinus = 1 } else { r = f shl 2; s = 1L shl (2 - ex); mPlus = 2; mMinus = 1 }
+        var k = Math.ceil(Math.log10(d) - 1e-10).toInt()
+        if (k < -1 || k > 17) return null
+        if (k >= 0) { if (s > (1L shl 59) / POW10[k]) return null; s *= POW10[k] } else { r *= 10; mPlus *= 10; mMinus *= 10 }
+        while (true) { val c = (r + mPlus).compareTo(s); if (if (even) c >= 0 else c > 0) { if (s > (1L shl 59) / 10) return null; s *= 10; k++ } else break }
+        val sb = StringBuilder(17)
+        while (true) {
+            r *= 10; mPlus *= 10; mMinus *= 10
+            val dgt = (r / s).toInt(); r %= s
+            val c1 = r.compareTo(mMinus); val tc1 = if (even) c1 <= 0 else c1 < 0
+            val c2 = (r + mPlus).compareTo(s); val tc2 = if (even) c2 >= 0 else c2 > 0
+            if (!tc1 && !tc2) { sb.append('0' + dgt); continue }
+            val last = if (tc1 && !tc2) dgt else if (!tc1) dgt + 1 else { val c = (r shl 1).compareTo(s); if (c < 0) dgt else if (c > 0) dgt + 1 else if (dgt % 2 == 0) dgt else dgt + 1 }
+            if (last == 10) return null // carry into earlier digits: leave to the big-integer path
+            sb.append('0' + last)
+            break
+        }
+        return sb.toString().trimEnd('0').ifEmpty { "0" } to k
+    }
+
+    /** Returns the digits (no trailing zeros) and e with d = 0.digits * 10^e. */
+    fun of(d: Double): Pair<String, Int> {
+        val bits = java.lang.Double.doubleToLongBits(d)
+        val be = ((bits ushr 52) and 0x7FF).toInt(); val frac = bits and 0xFFFFFFFFFFFFFL
+        val f: Long; val ex: Int
+        if (be == 0) { f = frac; ex = -1074 } else { f = frac or (1L shl 52); ex = be - 1075 }
+        val even = f and 1L == 0L
+        val lowerCloser = be > 1 && frac == 0L        // d is a power of two: the gap below is half the gap above
+        var r: BigInteger; var s: BigInteger; var mPlus: BigInteger; var mMinus: BigInteger
+        if (be > 0 && ex in -56..-1) ofLongs(f, ex, even, lowerCloser, d)?.let { return it }
+        val bf = BigInteger.valueOf(f)
+        if (ex >= 0) {
+            val be2 = BigInteger.ONE.shiftLeft(ex)
+            if (!lowerCloser) { r = bf.multiply(be2).shiftLeft(1); s = BigInteger.TWO; mPlus = be2; mMinus = be2 }
+            else { r = bf.multiply(be2).shiftLeft(2); s = BigInteger.valueOf(4); mPlus = be2.shiftLeft(1); mMinus = be2 }
+        } else {
+            if (!lowerCloser) { r = bf.shiftLeft(1); s = BigInteger.ONE.shiftLeft(1 - ex); mPlus = BigInteger.ONE; mMinus = BigInteger.ONE }
+            else { r = bf.shiftLeft(2); s = BigInteger.ONE.shiftLeft(2 - ex); mPlus = BigInteger.TWO; mMinus = BigInteger.ONE }
+        }
+        // k = smallest power such that the upper rounding bound is below 10^k: start from log10 (never too big) and fix up
+        var k = Math.ceil(Math.log10(d) - 1e-10).toInt()
+        if (k >= 0) s = s.multiply(BigInteger.TEN.pow(k)) else { val sc = BigInteger.TEN.pow(-k); r = r.multiply(sc); mPlus = mPlus.multiply(sc); mMinus = mMinus.multiply(sc) }
+        fun high(): Boolean { val c = r.add(mPlus).compareTo(s); return if (even) c >= 0 else c > 0 }
+        while (high()) { s = s.multiply(BigInteger.TEN); k++ }
+        val sb = StringBuilder(17)
+        while (true) {
+            r = r.multiply(BigInteger.TEN); mPlus = mPlus.multiply(BigInteger.TEN); mMinus = mMinus.multiply(BigInteger.TEN)
+            val qr = r.divideAndRemainder(s); val dgt = qr[0].toInt(); r = qr[1]
+            val c1 = r.compareTo(mMinus); val tc1 = if (even) c1 <= 0 else c1 < 0
+            val c2 = r.add(mPlus).compareTo(s); val tc2 = if (even) c2 >= 0 else c2 > 0
+            if (!tc1 && !tc2) { sb.append(('0' + dgt)); continue }
+            val last = if (tc1 && !tc2) dgt else if (!tc1) dgt + 1 else { val c = r.shiftLeft(1).compareTo(s); if (c < 0) dgt else if (c > 0) dgt + 1 else if (dgt % 2 == 0) dgt else dgt + 1 }
+            if (last == 10) { // carry: cannot happen for the first digit after a correct k, but keep it safe
+                var i = sb.length - 1
+                while (i >= 0 && sb[i] == '9') { sb.setCharAt(i, '0'); i-- }
+                if (i < 0) { sb.insert(0, '1'); k++ } else sb.setCharAt(i, sb[i] + 1)
+                sb.append('0')
+            } else sb.append('0' + last)
+            break
+        }
+        return sb.toString().trimEnd('0').ifEmpty { "0" } to k
     }
 }
