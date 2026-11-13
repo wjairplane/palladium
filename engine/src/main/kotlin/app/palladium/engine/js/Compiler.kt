@@ -297,13 +297,14 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is Continue -> breakContinue(s.label, false)
             is Labeled -> {
                 c.pendingLabels.add(s.label)
-                val body = s.body
-                if (body is For || body is ForIn || body is ForOf || body is While || body is DoWhile) statement(body, resultReg)
+                var body = s.body
+                while (body is Labeled) body = body.body   // "a: b: for": both labels belong to the loop, so `continue a` finds it
+                if (body is For || body is ForIn || body is ForOf || body is While || body is DoWhile) statement(s.body, resultReg)
                 else {
                     val labels = ArrayList(c.pendingLabels); c.pendingLabels.clear()
                     val loop = Loop(labels, false, c.handlerDepth, c.scopeDepth, c.stackDepth)
                     c.loops.add(loop)
-                    statement(body, resultReg)
+                    statement(s.body, resultReg)
                     c.loops.remove(loop)
                     for (b in loop.breaks) c.patch(b)
                     for (b in loop.viaFinallyBreaks) c.patch(b)
@@ -777,7 +778,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 val a = e.arg
                 when {
                     a is Member && a.obj !is SuperExpr -> { expr(a.obj); if (a.computed) { expr(a.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0) }
-                    a is OptChain -> { val exits = ArrayList<Int>(); val m = a.expr; if (m is Member) { chainObj(m, exits); if (m.computed) { expr(m.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0); val end = c.n; for (x in exits) c.patchTo(x, end) } else { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) } }
+                    a is OptChain -> { val exits = ArrayList<Int>(); val m = a.expr; if (m is Member) { chainObj(m, exits); if (m.computed) { expr(m.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0); val over = c.jump(Op.JUMP); val short = c.n; for (x in exits) c.patchTo(x, short); c.emit(Op.POP); c.emit(Op.PUSH_TRUE); c.patch(over) } else { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) } }
                     a is Ident -> { val r = resolution(a); if (r.kind == 2 || r.kind == 1) c.emit(Op.DELETE_NAME, c.const(a.name)) else c.emit(Op.PUSH_FALSE) }
                     a is Member && a.obj is SuperExpr -> { c.emit(Op.THROW_REF, c.const("Unsupported reference to 'super'")) }
                     else -> { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) }
