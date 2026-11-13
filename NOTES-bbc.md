@@ -4,3 +4,5 @@
 - TODO: base 57c461f comparison, conformance test extension, real pages.
 - Base 57c461f vs now on BBC: base also has no hang (one 412 run killed a slow timer at 2.5 s budget; hydration dies earlier, 10 timers pending vs 210 now).
 - control2.js/expected (90 cases vs Node 22): all pass except sloppy mapped `arguments` aliasing (not implemented, left as known gap).
+- Real pages base vs now (412 wide): wikipedia Cat, HN, react.dev, nextjs.org: 0 budget kills, same errors (nextjs: ReadableStream undefined, both). BBC render PNG byte-identical (Render does not run live timers).
+- Tests 328 pass x2. JsBench equal within noise. BBC hang not reproduced; unresolved.
