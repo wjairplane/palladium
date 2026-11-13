@@ -175,12 +175,15 @@
       let req;
       try { req = new Request(input, init); } catch (e) { reject(e); return; }
       if (req.signal && req.signal.aborted) { reject(req.signal.reason); return; }
-      let r;
-      try { r = N.fetch(req.method, req.url, req.headers._pairs(), BODY.get(req).bytes, req.credentials); }
-      catch (e) { reject(new TypeError(e && e.message ? e.message : 'Failed to fetch')); return; }
-      const res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
-      res.url = r.url; res.redirected = r.url !== req.url; res.type = r.cors ? 'cors' : 'basic';
-      resolve(res);
+      const done = (err, r) => {
+        if (err !== null) { reject(new TypeError(err)); return; }
+        if (req.signal && req.signal.aborted) { reject(req.signal.reason); return; }
+        const res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
+        res.url = r.url; res.redirected = r.url !== req.url; res.type = r.cors ? 'cors' : 'basic';
+        resolve(res);
+      };
+      try { N.fetchAsync(req.method, req.url, req.headers._pairs(), BODY.get(req).bytes, req.credentials, done); }
+      catch (e) { reject(new TypeError(e && e.message ? e.message : 'Failed to fetch')); }
     });
   };
   // ---------------------------------------------------------------- XMLHttpRequest
@@ -203,15 +206,20 @@
     _fire(type) { this.dispatchEvent(new ProgressEvent(type, { loaded: this.loaded || 0, total: this.loaded || 0 })); }
     send(body = null) {
       if (this.readyState !== 1) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError');
+      const fail = () => { this._setState(4); this._fire('error'); this._fire('loadend'); };
       const run = () => {
         if (this._aborted) return;
-        let r;
+        let eb;
         try {
-          const eb = this._method === 'GET' || this._method === 'HEAD' ? null : extractBody(body);
+          eb = this._method === 'GET' || this._method === 'HEAD' ? null : extractBody(body);
           if (eb && eb.type && !this._h.has('content-type')) this._h.set('content-type', eb.type);
           this._fire('loadstart');
-          r = N.fetch(this._method, this._url, this._h._pairs(), eb ? eb.bytes : null, this.withCredentials ? 'include' : 'same-origin');
-        } catch (e) { this._setState(4); this._fire('error'); this._fire('loadend'); return; }
+        } catch (e) { fail(); return; }
+        const args = [this._method, this._url, this._h._pairs(), eb ? eb.bytes : null, this.withCredentials ? 'include' : 'same-origin'];
+        if (!this._async) { let r; try { r = N.fetch(...args); } catch (e) { fail(); return; } received(r); return; }
+        try { N.fetchAsync(...args, (err, r) => { if (this._aborted) return; if (err !== null) fail(); else received(r); }); } catch (e) { fail(); }
+      };
+      const received = (r) => {
         this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url; this._rh = new Headers(r.headers);
         this._setState(2); this._setState(3);
         const bytes = r.body; this.loaded = bytes.length;

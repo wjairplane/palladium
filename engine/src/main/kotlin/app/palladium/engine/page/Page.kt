@@ -19,7 +19,22 @@ interface Platform {
 }
 
 class Page(val platform: Platform, val http: HttpClient) : Resources {
-    var url: String = "about:blank"
+    /** The document's URL (what `location` shows); history.pushState and fragment changes update it from the script thread. */
+    @Volatile var url: String = "about:blank"
+    /** Identifies this document in a tab's history (entries of one document are traversed without reloading). */
+    val id = nextId.incrementAndGet()
+    /** A page script asked to load [url] (location.href, assign, replace, reload); [replace]: no new history entry. Script thread. */
+    var onNavigate: ((url: String, replace: Boolean) -> Unit)? = null
+    /** A page script changed the URL without loading (pushState/replaceState; [fragment]: a fragment change, scroll to it). Script thread. */
+    var onUrlChange: ((url: String, replace: Boolean, stateJson: String?, fragment: Boolean) -> Unit)? = null
+    /** history.back/forward/go(n) from a page script. Script thread. */
+    var onHistoryGo: ((Int) -> Unit)? = null
+    /** The URL changed within this document: the base for relative links follows unless a `<base>` set its own. */
+    fun changeUrl(u: String) { val old = url; url = u; if (doc.url == old) doc.url = u }
+    /** The tab traversed to another history entry of this document: scripts get popstate (and hashchange). */
+    fun historyTraversed(u: String, stateJson: String?) { val old = url; changeUrl(u); scripts?.traversed(old, u, stateJson) }
+    /** The user followed a link to a fragment of this document. */
+    fun fragmentNavigated(u: String) { val old = url; changeUrl(u); scripts?.fragmentNavigated(old, u) }
     /** URL of the page that linked here (for `document.referrer`). */
     var referrer: String = ""
     var doc: Document = Html.parse("", "about:blank")
@@ -29,27 +44,88 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val svgDocs = ConcurrentHashMap<String, Any>()
     var tree: RenderTree? = null
     var layoutWidth = 980.0; var layoutHeight = 1600.0
-    var deviceWidth = 400.0; var deviceHeight = 800.0
+    /** The screen in CSS px; a change (rotation, desktop mode) reaches scripts as `resize` and media query `change` events. */
+    var deviceWidth = 400.0
+        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+    var deviceHeight = 800.0
+        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
     var initialScale = 1.0
     var darkMode = false
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+    /** Screen pixels per CSS pixel: what media queries' `resolution` and `devicePixelRatio` report. */
+    var devicePixelRatio = 2.0
+    /** Page scroll in CSS px, kept up to date by the host (Tab.lastScrollX/Y); changes reach scripts as `scroll` events. */
+    @Volatile var scrollX = 0.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
+    @Volatile var scrollY = 0.0
+        set(v) { if (field != v) { field = v; scripts?.layoutBridge?.scrolled() } }
+    /** The host scrolled an overflow box [e] (a finger on an inner scroller): scripts get its `scroll` event. */
+    fun boxScrolled(e: Element) { scripts?.layoutBridge?.boxScrolled(e) }
+    /** A script asked to scroll the page (x, y): the host moves its view. */
+    var onScrollRequest: ((Double, Double) -> Unit)? = null
+    /** The document's [Document.renderVersion] the current [tree] was built from. */
+    @Volatile var layoutDocVersion = -1
+    /** Layouts that page scripts' geometry reads had to build themselves (diagnostic). */
+    val scriptLayouts: Int get() = scripts?.layoutBridge?.layouts ?: 0
+    /** Parsed linked stylesheets by absolute URL, so scripts' layouts and the final collection don't fetch twice. */
+    val cssCache = ConcurrentHashMap<String, Stylesheet>()
+    private val cssFetches = ConcurrentHashMap<String, Future<Stylesheet>>()   // in flight or done: a sheet still loading is waited for, not fetched again
     var onInvalidate: (() -> Unit)? = null
-    var dirty = true
+    @Volatile var dirty = true
+    /** Where the load spent its time (the `load:` log line). */
+    val timing = LoadTiming()
+    /** Live pages: the load's scripts ran [done] of [total] scripts known so far (script thread). */
+    var onScriptProgress: ((done: Int, total: Int) -> Unit)? = null
+    /**
+     * Live pages: called on the loading thread once the DOM is parsed and styled, just before the page's scripts run, so the host can
+     * show it while they run (as browsers do with slow scripts); for a page without scripts, before waiting for its images if some
+     * are still loading. Not called when there is nothing to wait for.
+     */
+    var onBeforeScripts: (() -> Unit)? = null
+    /** Set while the load's scripts run: an image arriving then doesn't ask for a relayout of a page shown early (the load ends with one). */
+    @Volatile private var inLoad = false
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
     /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
-    var scriptBudgetMs = 5000L
-    private var scripts: ScriptRunner? = null
-    /** Let page scripts handle a click first; true if they called preventDefault. */
+    var scriptBudgetMs = defaultScriptBudgetMs
+    /** Longest the page's initial scripts may take all together; whatever still runs then is stopped. */
+    var scriptTimeoutMs = 15000L
+    /** Real-time timers: set by a browser tab, which calls [startTimers] once the page is on screen. A bare Page keeps the deterministic virtual clock. */
+    var liveScripts = false
+    /** Scripts that page scripts insert, per page, and their total size (chars): past either, the rest get `error` and don't run. */
+    var maxInsertedScripts = 300
+    var maxInsertedScriptBytes = 24L * 1024 * 1024
+    /** How far (in virtual ms) a page without [liveScripts] runs its timers after loading. */
+    var virtualTimerMs = 3000L
+    @Volatile private var scripts: ScriptRunner? = null
+    /** Tests: called on the script thread with the page's realm once its APIs are installed, before the first script runs. */
+    internal var onRealmCreated: ((app.palladium.engine.js.Realm) -> Unit)? = null
+    fun startTimers() { if (liveScripts) scripts?.startLive() }
+    /** Timers and animation frames wait while the page isn't visible. */
+    fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
+    /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. */
+    fun stopScripts() { scripts?.shutdown("stopScripts()") }
+    /** True while scripts still have timers or animation frames pending. */
+    val scriptsBusy: Boolean get() = scripts?.busy == true
+    /** Called by the script runner (off the UI thread) after scripts changed the DOM ([relayout]) or only scrolled a box. */
+    internal fun scriptsChanged(relayout: Boolean) { if (relayout) dirty = true; onInvalidate?.invoke() }
+    /** Let page scripts handle a click first and wait for them; true if they called preventDefault. Not for a UI thread: see [dispatchClickAsync]. */
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
-    private val pool: ExecutorService = Executors.newFixedThreadPool(6) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
+    /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
+    fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, note, done) ?: run { note?.invoke("none (no scripts)"); done(false) } }
+    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true } }
     private object MISSING
+    /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
+    internal fun <T> submitFetch(task: () -> T): Future<T> = pool.submit<T> { task() }
 
     // ------------------------------------------------------------------ loading
     fun load(target: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, referrer: String? = null): Response {
         val headers = HashMap<String, String>()
         if (contentType != null) headers["Content-Type"] = contentType
         this.referrer = referrer ?: ""
+        val t0 = System.nanoTime()
         val resp = http.fetch(Request(target, method, headers, body, referrer))
+        timing.netMs = (System.nanoTime() - t0) / 1_000_000
         loadResponse(resp)
         return resp
     }
@@ -67,56 +143,98 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun loadHtml(html: String, baseUrl: String) {
         url = baseUrl
-        doc = Html.parse(html, baseUrl, scripting = javascriptEnabled)
+        cssCache.clear(); cssFetches.clear()
+        preloadStylesheets(html, baseUrl)
+        val t0 = System.nanoTime()
+        doc = timing.allocating(timing.parseBytes) { Html.parse(html, baseUrl, scripting = javascriptEnabled) }
+        timing.parseMs = (System.nanoTime() - t0) / 1_000_000
         afterParse()
     }
 
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
-        scripts = null
-        if (javascriptEnabled) scripts = ScriptRunner(this).also { it.run() }
-        title = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+        scripts?.shutdown(); scripts = null; shown.set(false); sheetsReady = false
+        if (javascriptEnabled) {
+            // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
+            val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
+            // assigned before running, so shutdown() can reach scripts that are still loading
+            val sr = ScriptRunner(this); scripts = sr
+            // scripts and images download while styles load. The page is shown once its render-blocking scripts (classic ones in
+            // <head>, such as the one that sets a `client-js` class its CSS depends on) have run, as browsers do, but at the latest
+            // RENDER_BLOCKING_WAIT_MS after its styles are in; the other scripts run on the shown page
+            if (hasScripts) {
+                sr.prefetch(); collectStylesheets(); startImages(); title = titleText()
+                sr.onRenderBlockingDone = { showNow() }
+                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
+            }
+            inLoad = true
+            try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
+            if (hasScripts) showNow()
+        } else platform.log("scripts: off")   // so a log without script lines still says why
+        title = titleText()
         collectStylesheets()
-        prefetchImages()
+        sheetsSeenVersion = doc.version; sheetsReady = true
+        val t0 = System.nanoTime()
+        // a page whose images are still on their way is shown now; they appear as they arrive and the load ends with a layout
+        if (startImages(apply = !javascriptEnabled).any { !it.isDone }) showNow()   // no scripts to see srcset choices: the layout uses them
+        inLoad = true
+        try { prefetchImages() } finally { inLoad = false }
+        timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
+    /** [onBeforeScripts] was called for this load (from the loading thread, the script thread or the render-blocking timer). */
+    private val shown = java.util.concurrent.atomic.AtomicBoolean()
+    private fun showNow() { if (shown.compareAndSet(false, true)) { title = titleText(); onBeforeScripts?.invoke() } }
+    private fun titleText() = doc.getElementsByTagName("title").firstOrNull()?.textContent?.trim()?.let { Scan.collapseWs(it) } ?: ""
 
     private fun baseHref(): String? = doc.head?.childElements?.firstOrNull { it.isHtml("base") && it.hasAttribute("href") }?.getAttribute("href")
 
     fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    /** Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. */
+    /**
+     * Gather <style> and <link rel=stylesheet> in document order; linked sheets are fetched in parallel. Waits at most
+     * [CSS_WAIT_MS] in all (a sheet still loading then is left out) and stops waiting if the loading thread is interrupted.
+     */
     fun collectStylesheets() {
-        sheets.clear()
-        if (javascriptEnabled) sheets.add(CssParser.parse("noscript { display: none !important }") to "")   // <noscript> is inert when scripting is on
+        val out = ArrayList<Pair<Stylesheet, String>>()
+        if (javascriptEnabled) out.add(parsedStyle(PageLayout.NOSCRIPT) to "")   // <noscript> is inert when scripting is on
         val root = doc.documentElement ?: return
-        val entries = ArrayList<Future<Pair<Stylesheet, String>?>>()
+        val entries = ArrayList<Pair<Future<Stylesheet>, String>>()   // (sheet, media)
         for (e in sequenceOf(root) + root.descendants()) {
             if (e.isHtml("style")) {
-                val media = e.getAttribute("media") ?: ""
-                val text = e.textContent
-                entries.add(CompletableFuture.completedFuture(CssParser.parse(text) to media))
+                entries.add(CompletableFuture.completedFuture(parsedStyle(e.textContent)) to (e.getAttribute("media") ?: ""))
             } else if (e.isHtml("link")) {
-                val rel = (e.getAttribute("rel") ?: "").lowercase().split(Regex("\\s+"))
+                val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
                 if ("stylesheet" !in rel || "alternate" in rel) continue
                 if (e.hasAttribute("disabled")) continue
                 val href = e.getAttribute("href") ?: continue
                 val abs = UrlUtil.resolve(doc.url, href.trim())
-                val media = e.getAttribute("media") ?: ""
-                entries.add(pool.submit<Pair<Stylesheet, String>?> { fetchCss(abs, 0)?.let { it to media } })
+                // a failed fetch is remembered as an empty sheet, not retried
+                val f = try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } }
+                    catch (e: RejectedExecutionException) { continue }   // page shut down
+                entries.add(f to (e.getAttribute("media") ?: ""))
             }
         }
-        for (f in entries) try { f.get(25, TimeUnit.SECONDS)?.let { sheets.add(it) } } catch (e: Exception) { platform.log("css: $e") }
+        val start = System.nanoTime()
+        val deadline = start + CSS_WAIT_MS * 1_000_000
+        try { waitSheets(entries, out, deadline) } finally { timing.stylesMs += (System.nanoTime() - start) / 1_000_000 }
+        synchronized(this) { sheets.clear(); sheets.addAll(out); sheetsVersion++ }   // swapped in one go: a script's forced layout never sees a half-filled list
         platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
+    private fun waitSheets(entries: List<Pair<Future<Stylesheet>, String>>, out: ArrayList<Pair<Stylesheet, String>>, deadline: Long) {
+        for ((f, media) in entries) try { out.add(f.get(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) to media) }
+            catch (e: InterruptedException) { Thread.currentThread().interrupt(); break }
+            catch (e: Exception) { if (!isCancel(e)) platform.log("css: $e") }
+    }
 
-    private fun fetchCss(abs: String, depth: Int): Stylesheet? {
+    private fun fetchCss(abs: String, depth: Int): Stylesheet? = fetchingNow { fetchCssNow(abs, depth) }
+    private fun fetchCssNow(abs: String, depth: Int): Stylesheet? {
         return try {
             val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
             if (!r.ok) { platform.log("css $abs: HTTP ${r.status}"); return null }
             val text = Charsets.decode(r.body, r.contentType.ifEmpty { "text/css" })
-            val sheet = CssParser.parse(text)
+            val sheet = timing.allocating(timing.cssBytes) { CssParser.parse(text) }
             // inline @import
             val rules = ArrayList<Rule>()
             for (rule in sheet.rules) {
@@ -126,7 +244,25 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 } else rules.add(resolveUrls(rule, r.url))
             }
             Stylesheet(rules)
-        } catch (e: Exception) { platform.log("css fetch $abs: $e"); null }
+        } catch (e: Exception) { if (isCancel(e)) { noteCancelled("styles"); null } else { platform.log("css fetch $abs: $e"); null } }
+    }
+
+    /**
+     * Start downloading the stylesheets linked in [html] before it is parsed (a parse can take a second on a phone): a quick scan
+     * of `<link rel=stylesheet href>` in the source. [collectStylesheets] then finds them in [cssFetches]; a document with a
+     * `<base>` is left to it, as is any link the scan reads differently from the parser (that costs one extra request at most).
+     */
+    private fun preloadStylesheets(html: String, baseUrl: String) {
+        val head = html.substring(0, minOf(html.length, 300_000))
+        if (BASE_TAG.containsMatchIn(head)) return
+        for (m in LINK_TAG.findAll(head)) {
+            val tag = m.value
+            val rel = ATTR_REL.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.lowercase()?.let { Scan.splitWs(it) } ?: continue
+            if ("stylesheet" !in rel || "alternate" in rel || DISABLED_ATTR.containsMatchIn(tag)) continue
+            val href = ATTR_HREF.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.replace("&amp;", "&")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val abs = UrlUtil.resolve(baseUrl, href)
+            try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } } catch (e: RejectedExecutionException) { return }
+        }
     }
 
     /** Rewrite relative url() references in declarations to absolute ones (sheet base differs from document). */
@@ -138,40 +274,60 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         is FontFaceRule -> FontFaceRule(r.decls.map { d -> Declaration(d.prop, absolutizeUrls(d.value, base), d.important) })
         else -> r
     }
-    private fun absolutizeUrls(v: String, base: String): String = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)").replace(v) { m ->
+    private fun absolutizeUrls(v: String, base: String): String = CSS_URL.replace(v) { m ->
         val u = m.groupValues[2]
         if (u.startsWith("data:") || u.startsWith("#")) m.value else "url(\"" + UrlUtil.resolve(base, u) + "\")"
     }
 
-    /** Fetch <img> sources in parallel so layout has intrinsic sizes. */
-    fun prefetchImages(timeoutMs: Long = 15000) {
+    /** `<img>` downloads started or done, by URL: each image is fetched once however often it is asked for. */
+    private val imageFetches = ConcurrentHashMap<String, Future<*>>()
+    private val imageBytes = java.util.concurrent.atomic.AtomicLong(); private val imagesDropped = java.util.concurrent.atomic.AtomicInteger()
+
+    /**
+     * Start downloading the document's `<img>` sources on the pool (document order, so roughly the first screen first) and return
+     * their futures; doesn't wait. [apply]: also write the chosen srcset candidate into `src` (done once scripts have run, so they
+     * see the attributes the page set).
+     */
+    fun startImages(apply: Boolean = false): List<Future<*>> {
         val urls = LinkedHashSet<String>()
-        val root = doc.documentElement ?: return
+        val root = doc.documentElement ?: return emptyList()
         for (e in root.descendants()) {
             if (e.isHtml("img") || (e.isHtml("input") && e.getAttribute("type")?.lowercase() == "image")) {
-                val src = pickSrc(e) ?: continue
+                val src = pickSrc(e, apply) ?: continue
                 urls.add(UrlUtil.resolve(doc.url, src))
             }
         }
-        val futures = urls.filter { !images.containsKey(it) }.take(150).map { u -> pool.submit { loadImage(u) } }
+        val out = ArrayList<Future<*>>()
+        for (u in urls) {
+            if (out.size >= 150) break
+            val cur = images[u]
+            if (cur is ImageInfo || cur === MISSING) continue
+            try { out.add(imageFetches.computeIfAbsent(u) { pool.submit { loadImage(u) } }) } catch (e: RejectedExecutionException) { break }   // page shut down
+        }
+        return out
+    }
+
+    /** Fetch <img> sources in parallel so layout has intrinsic sizes; waits at most [timeoutMs]. */
+    fun prefetchImages(timeoutMs: Long = 15000) {
+        val futures = startImages(apply = true)
         val deadline = System.currentTimeMillis() + timeoutMs
-        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
+        for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); break } catch (e: Exception) {}
     }
 
     /** Choose an image source honoring srcset / lazy-loading data attributes. */
-    fun pickSrc(e: Element): String? {
+    fun pickSrc(e: Element, apply: Boolean = true): String? {
         val srcset = e.getAttribute("srcset") ?: e.getAttribute("data-srcset")
         var src = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("data:image/gif;base64,R0lGOD") && !it.startsWith("data:image/svg+xml;base64,PHN2Zy") && it != "#" }
         if (src == null) src = e.getAttribute("data-src") ?: e.getAttribute("data-lazy-src") ?: e.getAttribute("data-original")
         if (srcset != null) {
-            val cands = srcset.split(Regex(",\\s+")).mapNotNull { c -> val p = c.trim().split(Regex("\\s+")); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
+            val cands = srcset.split(SRCSET_SEP).mapNotNull { c -> val p = Scan.words(c); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
             val dpr = 2.0
             val target = deviceWidth * dpr
-            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleOrNull() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleOrNull() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
+            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleFast() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleFast() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
                 ?: cands.firstOrNull { it.second == "2x" } ?: cands.firstOrNull()
             if (pick != null && (src == null || e.getAttribute("src").isNullOrBlank() || pick.second.endsWith("w"))) src = pick.first
         }
-        if (src != null && e.getAttribute("src") != src && e.isHtml("img")) e.attrs["src"] = src
+        if (apply && src != null && e.getAttribute("src") != src && e.isHtml("img")) { e.attrs["src"] = src; sheetsVersion++ }   // a tree built before has another image here
         return src
     }
 
@@ -179,6 +335,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val cur = images[u]
         if (cur is ImageInfo) return cur
         if (cur === MISSING) return null
+        return fetchingNow { loadImageNow(u) }
+    }
+    private fun loadImageNow(u: String): ImageInfo? {
         return try {
             val r = http.fetch(Request(u, headers = mapOf("Accept" to platform.imageAccept), referrer = url))
             val mime = r.mimeType.ifEmpty { guessMime(u) }
@@ -187,27 +346,44 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val svg = svgDoc.documentElement?.descendants()?.firstOrNull { it.localName == "svg" }
                 if (svg != null) {
                     svgDocs[u] = svg
-                    val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-                    val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 300.0
-                    val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 150.0
+                    val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
+                    val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(2) ?: 300.0
+                    val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(3) ?: 150.0
                     val info = ImageInfo(w, h, svg); images[u] = info; return info
                 }
             }
-            val info = if (r.ok) platform.decodeImage(r.body, mime) else null
-            if (info == null) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed ($mime, ${r.body.size} bytes)" else "HTTP ${r.status}"}")
+            var info = if (r.ok) platform.decodeImage(r.body, mime) else null
+            var overBudget = false
+            if (info != null && info.handle !is Element) {
+                // decoded pixels (the app keeps at most 1280 px on the long side, 4 bytes each) are bounded per page
+                val k = minOf(1.0, 1280.0 / maxOf(info.width, info.height, 1.0))
+                if (imageBytes.addAndGet((info.width * k * info.height * k * 4).toLong()) > MAX_IMAGE_BYTES) { if (imagesDropped.getAndIncrement() == 0) platform.log("images: this page's decoded images pass ${MAX_IMAGE_BYTES shr 20} MB, the rest are not shown"); info = null; overBudget = true }
+            }
+            if (info == null && !overBudget) platform.log("image ${u.take(120)}: ${if (r.ok) "decode failed (${decodeDetail(r, mime)})" else "HTTP ${r.status}"}")
             images[u] = info ?: MISSING
+            if (info != null && inLoad && shown.get()) onInvalidate?.invoke()   // a page shown early draws it now (its box keeps its size until the load's final layout)
             info
-        } catch (e: Exception) { platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null }
+        } catch (e: Exception) {
+            if (isCancel(e)) { noteCancelled("images"); if (e is InterruptedException) Thread.currentThread().interrupt(); return null }   // not MISSING: nothing was learned about the image
+            platform.log("image ${u.take(120)}: ${e.javaClass.simpleName} ${e.message}"); images[u] = MISSING; null
+        } catch (e: OutOfMemoryError) {
+            Memory.outOfMemory(this, "an image decode"); images[u] = MISSING; null
+        }
     }
+    /** What a failed decode had in hand, so a log line tells bad bytes from a decoder problem. */
+    private fun decodeDetail(r: Response, mime: String) = "$mime, ${r.body.size} bytes received, Content-Length ${r.header("content-length") ?: "-"}, " +
+        "Content-Encoding ${r.header("content-encoding") ?: "-"}, first bytes ${r.body.take(12).joinToString(" ") { "%02x".format(it) }}"
     private fun guessMime(u: String) = when (u.substringBefore('?').substringAfterLast('.').lowercase()) { "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"; "webp" -> "image/webp"; "svg" -> "image/svg+xml"; else -> "" }
 
     // ------------------------------------------------------------------ Resources / PaintHost
     override fun image(url: String): ImageInfo? {
         val v = images[url]
-        if (v == null) { pool.submit { if (loadImage(url) != null) { dirty = true; onInvalidate?.invoke() } }; images.putIfAbsent(url, MISSING_PENDING) }
+        if (v !is ImageInfo && Thread.currentThread() === layoutThread) layoutMisses.putIfAbsent(url, NO_GUESS)
+        if (v == null) { try { imageFetches.computeIfAbsent(url) { pool.submit { if (loadImage(url) != null && !inLoad) { dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}; images.putIfAbsent(url, MISSING_PENDING) }
         return v as? ImageInfo
     }
     private object MISSING_PENDING
+    private val NO_GUESS = DoubleArray(0)
 
 
     // PaintHost.image returns a drawable handle
@@ -227,7 +403,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (meta != null) {
             for (part in meta.split(',', ';')) {
                 val k = part.substringBefore('=').trim(); val v = part.substringAfter('=', "").trim()
-                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleOrNull(); "initial-scale" -> scale = v.toDoubleOrNull() }
+                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleFast(); "initial-scale" -> scale = v.toDoubleFast() }
             }
             if (w == null && scale != null) w = deviceWidth / scale!!
         }
@@ -236,12 +412,86 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         layoutHeight = deviceHeight / initialScale
     }
 
-    // ------------------------------------------------------------------ layout & paint
-    @Synchronized fun layout(): RenderTree {
+    /** The environment the page is styled with; the one source for `@media` rules and scripts (`matchMedia`, `innerWidth`...). */
+    @Synchronized fun env(): Env {
         computeViewport()
-        val env = Env(layoutWidth, layoutHeight, darkMode, 2.0)
-        val t = Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false)
-        tree = t
+        return Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+    }
+
+    // ------------------------------------------------------------------ layout & paint
+    private val styleTexts = ConcurrentHashMap<String, Stylesheet>()
+    /** `<style>` text parsed once per page: the page's and its scripts' layouts then hold the same sheet objects and share [styleCache]. */
+    internal fun parsedStyle(text: String): Stylesheet { if (styleTexts.size > 300) styleTexts.clear(); return styleTexts.getOrPut(text) { timing.allocating(timing.cssBytes) { CssParser.parse(text) } } }
+    /** The last style pass, shared by the page's layouts and its scripts' (both under this page's monitor). */
+    internal val styleCache = StyleCache()
+    /** Every layout of this page (its own and its scripts'), for the diagnostics. */
+    val layoutStats = LayoutStats()
+
+    /** False for private tabs: no profile of their layouts. */
+    @Volatile var profiling = true
+    /** The profile of this page's load while it lasts (its layouts are part of it). */
+    @Volatile var loadProfile: Profiler.Session? = null
+    /** A layout outside a load (forced by a script, or the host's) profiled on its own: reported when slower than [PROFILE_LAYOUT_MS]. */
+    internal fun <T> profiledLayout(what: String, f: () -> T): T {
+        val s = if (profiling && loadProfile == null && layoutReports < 1) Profiler.begin(what) else null
+        try { return f() } finally {
+            if (s != null) Profiler.end(s, PROFILE_LAYOUT_MS, listOf("style and layout so far: " + layoutStats.summary())).let { if (it.isNotEmpty()) { layoutReports++; it.forEach(platform::log) } }
+        }
+    }
+    @Volatile private var layoutReports = 0
+
+    @Synchronized fun layout(): RenderTree {
+        try { return profiledLayout("layout") { layoutNow() }.also { Memory.check(this) } }
+        catch (e: OutOfMemoryError) {
+            // keep showing the last tree: the page is not laid out again until something changes it
+            Memory.outOfMemory(this, "layout")
+            return tree?.also { dirty = false } ?: throw e
+        }
+    }
+
+    /** Everything this page and the engine can rebuild: parsed style texts, the style cache, the text-measure cache, the HTTP cache in memory, shared compiled scripts. */
+    fun dropCaches() {
+        styleTexts.clear(); styleCache.clear(); platform.measurer.trim(); http.cache.dropMemory(); Memory.dropShared()
+    }
+    /** The load's stylesheets are collected: from here on, [refreshSheets] follows what scripts add. */
+    @Volatile private var sheetsReady = false
+    private var sheetsSeenVersion = -1
+
+    /**
+     * Stylesheets that scripts add after the load (`<style>` text, as the script loader of mobile Wikipedia's search does, and `<link>`s):
+     * the layout sees them as the scripts' own forced layouts do. A linked sheet not fetched yet is asked for and the page laid out again
+     * when it arrives. Under the monitor, before a layout.
+     */
+    private fun refreshSheets() {
+        if (!sheetsReady || inLoad || sheetsSeenVersion == doc.version) return
+        sheetsSeenVersion = doc.version
+        val out = ArrayList<Pair<Stylesheet, String>>()
+        if (javascriptEnabled) out.add(parsedStyle(PageLayout.NOSCRIPT) to "")
+        val root = doc.documentElement ?: return
+        for (e in sequenceOf(root) + root.descendants()) {
+            if (e.isHtml("style")) out.add(parsedStyle(e.textContent) to (e.getAttribute("media") ?: ""))
+            else if (e.isHtml("link")) {
+                val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
+                if ("stylesheet" !in rel || "alternate" in rel || e.hasAttribute("disabled")) continue
+                val abs = UrlUtil.resolve(doc.url, (e.getAttribute("href") ?: continue).trim())
+                val have = cssCache[abs]
+                if (have != null) { out.add(have to (e.getAttribute("media") ?: "")); continue }
+                try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
+            }
+        }
+        if (out.size == sheets.size && out.indices.all { out[it].first === sheets[it].first && out[it].second == sheets[it].second }) return
+        sheets.clear(); sheets.addAll(out); sheetsVersion++
+    }
+
+    private fun layoutNow(): RenderTree {
+        refreshSheets()
+        val v = doc.renderVersion
+        val env = env()
+        val sv = sheetsVersion
+        layoutMisses.clear(); layoutThread = Thread.currentThread()
+        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats) } finally { layoutThread = null }
+        tree = t; treeSheetsVersion = sv
+        layoutDocVersion = v
         dirty = false
         return t
     }
@@ -259,7 +509,41 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: Exception) {}
     }
 
-    fun ensureLayout(): RenderTree = if (dirty || tree == null) layout() else tree!!
+    /**
+     * The tree, laid out again if something may have changed it. A page marked dirty by its host (a viewport callback after the app came
+     * back to the screen, with the same size) whose last tree is still what a layout would give keeps it: no second full layout.
+     */
+    fun ensureLayout(): RenderTree {
+        if (tree != null && dirty && treeStillCurrent()) dirty = false
+        return if (dirty || tree == null) layout() else tree!!
+    }
+
+    /** Images the last [layout] asked for that weren't loaded, with the size it gave them (empty: none, such as a list marker's). */
+    private val layoutMisses = ConcurrentHashMap<String, DoubleArray>()
+    @Volatile private var layoutThread: Thread? = null
+    @Volatile private var sheetsVersion = 0
+    @Volatile private var treeSheetsVersion = -1
+    override fun imageSizeGuessed(url: String, w: Double, h: Double) { if (Thread.currentThread() === layoutThread) layoutMisses[url] = doubleArrayOf(w, h) }
+
+    /**
+     * True if a layout now would give the same tree as the last one: same DOM, stylesheets and environment, and every image it
+     * lacked either still missing or arrived with the size (or, given both attributes, the proportions) it was given. A page shown
+     * early then needs no second full layout at the end of its load.
+     */
+    @Synchronized fun treeStillCurrent(): Boolean {
+        val t = tree ?: return false
+        if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion) return false
+        val a = t.engine.env; val b = env()
+        if (a.vw != b.vw || a.vh != b.vh || a.darkMode != b.darkMode || a.resolution != b.resolution || a.deviceW != b.deviceW || a.deviceH != b.deviceH || a.scripting != b.scripting) return false
+        for ((u, g) in layoutMisses) {
+            val i = images[u] as? ImageInfo ?: continue
+            if (g.isEmpty()) return false
+            val exact = g[0] == i.width && g[1] == i.height
+            val sameRatio = g[0] > 0 && g[1] > 0 && i.height > 0 && kotlin.math.abs(g[0] / g[1] - i.width / i.height) < 0.01 * (g[0] / g[1])
+            if (!exact && !sameRatio) return false
+        }
+        return true
+    }
 
     fun painter(opts: PaintOptions): Painter = Painter(ensureLayout(), platform.measurer, paintHost, opts)
 
@@ -267,7 +551,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, platform.measurer, paintHost, opts).paint(g) }
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y)
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full)
 
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()
@@ -277,5 +561,46 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
-    fun shutdown() { scripts?.shutdown(); pool.shutdownNow() }
+    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); flushCancelled() }
+
+    // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
+    private val fetching = java.util.concurrent.atomic.AtomicInteger()
+    private val cancelledBy = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    /** True if [e] is what a download throws when its thread was interrupted or its page shut down (the platform's flavours of "interrupted"). */
+    fun isCancel(e: Throwable): Boolean = Thread.currentThread().isInterrupted || pool.isShutdown || generateSequence(e) { it.cause }.any { it is InterruptedException || it is java.io.InterruptedIOException || it is java.nio.channels.ClosedByInterruptException || it is CancellationException }
+    fun noteCancelled(kind: String) { cancelledBy.computeIfAbsent(kind) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet() }
+    /** Run a download on a pool thread, and once the page is shut down and the last one has ended, say how many were cancelled. */
+    internal fun <T> fetchingNow(f: () -> T): T { fetching.incrementAndGet(); try { return f() } finally { if (fetching.decrementAndGet() == 0) flushCancelled() } }
+    internal fun flushCancelled() {
+        if (!pool.isShutdown || fetching.get() != 0) return
+        for (k in cancelledBy.keys.toList()) { val n = cancelledBy.remove(k)?.get() ?: 0; if (n > 0) platform.log("$k: $n cancelled (page closed)") }
+    }
+
+    companion object {
+        /** Decoded pixels one page may hold (estimated from the images' sizes). */
+        const val MAX_IMAGE_BYTES = 160L shl 20
+        /** A size that differs by float noise (a view measured twice) is not a change: scripts would get a `resize` and the page a second layout. */
+        private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
+        /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */
+        @JvmField @Volatile var defaultScriptBudgetMs = 5000L
+        private val SRCSET_SEP = Regex(",\\s+")
+        private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
+        private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)
+        private val CSS_URL = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)")
+        private val LINK_TAG = Regex("<link\\s[^>]*>", RegexOption.IGNORE_CASE)
+        private val ATTR_REL = Regex("\\srel\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", RegexOption.IGNORE_CASE)
+        private val ATTR_HREF = Regex("\\shref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))", RegexOption.IGNORE_CASE)
+        private val nextId = java.util.concurrent.atomic.AtomicInteger()
+        /** Longest a page waits for its linked stylesheets (each request also has the HTTP client's own timeouts). */
+        const val CSS_WAIT_MS = 20_000L
+        /** Longest the first showing of a page waits for its render-blocking scripts once its styles are in. */
+        const val RENDER_BLOCKING_WAIT_MS = 1000L
+        /** Layouts outside a load at least this slow get a profile in the log (at most 3 per page). */
+        const val PROFILE_LAYOUT_MS = 1000L
+        /**
+         * Parallel downloads per page (stylesheets, scripts, images). Over HTTP/1.1 every request needs a connection of its own;
+         * 10 rather than a browser's 6 per host roughly halves the wait for a page with dozens of stylesheets (bing.com: 70).
+         */
+        val FETCH_THREADS = System.getenv("PALLADIUM_FETCH_THREADS")?.toIntOrNull() ?: 10
+    }
 }

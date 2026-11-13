@@ -16,7 +16,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private inner class Ctx(val fn: FuncNode?, val parent: Ctx?, var scope: ScopeInfo) {
         var code = IntArray(256); var n = 0
         val consts = ArrayList<Any?>(); val constIdx = HashMap<Any, Int>()
-        val lines = ArrayList<Int>(); var lastLine = -1
+        val lines = ArrayList<Int>(); var lastLine = -1; var lastCol = -1
+        val callSites = ArrayList<Int>()
         var nRegs = (fn?.registerCount ?: an.topRegisters)
         var handlerDepth = 0
         var scopeDepth = 0
@@ -37,14 +38,24 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         fun jump(op: Int): Int { emit(op, -1); return n - 1 }
         fun patch(at: Int) { code[at] = n }
         fun patchTo(at: Int, target: Int) { code[at] = target }
-        fun line(node: Node) { if (node.line != lastLine && node.line > 0) { lines.add(n); lines.add(node.line); lastLine = node.line } }
+        /** Note [node]'s source position for the code emitted from here on (statements, and just before ops that can fail on a value). */
+        fun line(node: Node) {
+            if (node.line <= 0 || (node.line == lastLine && node.col == lastCol)) return
+            if (lines.size >= 3 && lines[lines.size - 3] == n) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
+            else { lines.add(n); lines.add(node.line); lines.add(node.col) }
+            lastLine = node.line; lastCol = node.col
+        }
+        /** The call op just emitted calls [callee]: remembered so "x is not a function" can name it. */
+        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(n); callSites.add(callee.start); callSites.add(callee.end) } }
     }
 
     private lateinit var c: Ctx
+    private var scriptSrc: String? = null
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
         val root = p.scope!!
+        scriptSrc = p.source
         c = Ctx(null, null, root)
         if (root.kind == "eval" && !root.strict) {
             // sloppy eval: var/function declarations go to the caller's variable environment
@@ -71,6 +82,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
         val fc = FunctionCode(name, length, c.code.copyOf(c.n), c.consts.toTypedArray(), c.nRegs, strict, arrow, async, gen, kind, c.lines.toIntArray(), src)
         fc.fileName = fileName
+        fc.script = scriptSrc
+        if (c.callSites.isNotEmpty()) fc.callSites = c.callSites.toIntArray()
         return fc
     }
 
@@ -194,7 +207,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             bindPseudo("arguments", Op.CREATE_ARGUMENTS)
             for (v in fs.vars.values) if (v.name.startsWith("%fnname:")) {}
         }
-        if (fn.isExpression && fn.name != null) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
+        if (fn.isExpression && fn.name != null && !fn.nameInferred) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
         // lexical TDZ
         initLexicals(fs)
         // parameters
@@ -284,13 +297,14 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is Continue -> breakContinue(s.label, false)
             is Labeled -> {
                 c.pendingLabels.add(s.label)
-                val body = s.body
-                if (body is For || body is ForIn || body is ForOf || body is While || body is DoWhile) statement(body, resultReg)
+                var body = s.body
+                while (body is Labeled) body = body.body   // "a: b: for": both labels belong to the loop, so `continue a` finds it
+                if (body is For || body is ForIn || body is ForOf || body is While || body is DoWhile) statement(s.body, resultReg)
                 else {
                     val labels = ArrayList(c.pendingLabels); c.pendingLabels.clear()
                     val loop = Loop(labels, false, c.handlerDepth, c.scopeDepth, c.stackDepth)
                     c.loops.add(loop)
-                    statement(body, resultReg)
+                    statement(s.body, resultReg)
                     c.loops.remove(loop)
                     for (b in loop.breaks) c.patch(b)
                     for (b in loop.viaFinallyBreaks) c.patch(b)
@@ -395,8 +409,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private fun breakContinue(label: String?, isBreak: Boolean) {
-        val target = c.loops.lastOrNull { l -> if (label != null) label in l.labels else (if (isBreak) l.isLoop || l.labels.isEmpty() && false || l.isLoop else l.isLoop) }
-            ?: c.loops.lastOrNull { label == null && isBreak && it.labels.isEmpty() && !it.isLoop }
+        // an unlabeled break leaves the innermost loop or switch (a switch has no labels; a labeled block is not a target); continue the innermost loop
+        val target = (if (label != null) c.loops.lastOrNull { label in it.labels } else if (isBreak) c.loops.lastOrNull { it.isLoop || it.labels.isEmpty() } else c.loops.lastOrNull { it.isLoop })
             ?: throw IllegalStateException("Illegal ${if (isBreak) "break" else "continue"}")
         val wantHd = if (isBreak) target.breakHandlerDepth else target.handlerDepth
         val wantSt = if (isBreak) target.breakStackDepth else target.stackDepth
@@ -695,8 +709,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is Call -> call(e, null)
             is New -> {
                 expr(e.callee)
-                if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.NEW_ARRAY) }
-                else { for (a in e.args) expr(a); c.emit(Op.NEW, e.args.size) }
+                c.line(e)
+                if (e.args.any { it is Spread }) { argsArray(e.args); c.line(e); c.emit(Op.NEW_ARRAY) }
+                else { for (a in e.args) expr(a); c.line(e); c.emit(Op.NEW, e.args.size) }
+                c.site(e.callee)
             }
             is Spread -> throw IllegalStateException("unexpected spread")
             is Yield -> {
@@ -762,7 +778,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 val a = e.arg
                 when {
                     a is Member && a.obj !is SuperExpr -> { expr(a.obj); if (a.computed) { expr(a.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0) }
-                    a is OptChain -> { val exits = ArrayList<Int>(); val m = a.expr; if (m is Member) { chainObj(m, exits); if (m.computed) { expr(m.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0); val end = c.n; for (x in exits) c.patchTo(x, end) } else { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) } }
+                    a is OptChain -> { val exits = ArrayList<Int>(); val m = a.expr; if (m is Member) { chainObj(m, exits); if (m.computed) { expr(m.prop); c.emit(Op.DELETE_ELEM, if (strict()) 1 else 0) } else c.emit(Op.DELETE_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0); val over = c.jump(Op.JUMP); val short = c.n; for (x in exits) c.patchTo(x, short); c.emit(Op.POP); c.emit(Op.PUSH_TRUE); c.patch(over) } else { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) } }
                     a is Ident -> { val r = resolution(a); if (r.kind == 2 || r.kind == 1) c.emit(Op.DELETE_NAME, c.const(a.name)) else c.emit(Op.PUSH_FALSE) }
                     a is Member && a.obj is SuperExpr -> { c.emit(Op.THROW_REF, c.const("Unsupported reference to 'super'")) }
                     else -> { expr(a); c.emit(Op.POP); c.emit(Op.PUSH_TRUE) }
@@ -910,8 +926,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun memberTail(m: Member) {
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.GET_PRIVATE) }
-            m.computed -> { expr(m.prop); c.emit(Op.GET_ELEM) }
-            else -> c.emit(Op.GET_PROP, c.const((m.prop as Ident).name))
+            m.computed -> { expr(m.prop); c.line(m); c.emit(Op.GET_ELEM) }
+            else -> { c.line(m.prop); c.emit(Op.GET_PROP, c.const((m.prop as Ident).name)) }
         }
     }
 
@@ -978,8 +994,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             // stack: fn this ; jump if fn nullish
             exits.add(c.jump(Op.JUMP_NULLISH_CALLEE))
         }
-        if (e.args.any { it is Spread }) { argsArray(e.args); c.emit(Op.CALL_ARRAY) }
-        else { for (a in e.args) expr(a); c.emit(Op.CALL, e.args.size) }
+        val at = (e.callee as? Member)?.takeIf { !it.computed }?.prop ?: e.callee
+        if (e.args.any { it is Spread }) { argsArray(e.args); c.line(at); c.emit(Op.CALL_ARRAY) }
+        else { for (a in e.args) expr(a); c.line(at); c.emit(Op.CALL, e.args.size) }
+        c.site(e.callee)
     }
 
     // ================================================================== classes

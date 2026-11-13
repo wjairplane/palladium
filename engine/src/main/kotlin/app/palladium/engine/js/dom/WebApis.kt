@@ -28,7 +28,7 @@ private class UrlObj(proto: JSObject?, var href: String) : JSObject(proto) {
 object WebApis {
     private val local = java.util.concurrent.ConcurrentHashMap<String, LinkedHashMap<String, String>>()
 
-    fun install(r: Realm, doc: Document, host: DomBindings.Host, viewportW: Double, viewportH: Double) = with(r) {
+    fun install(r: Realm, doc: Document, host: DomBindings.Host) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val g = global
 
@@ -129,24 +129,23 @@ object WebApis {
         g.defineData("sessionStorage", storage("sessionStorage", LinkedHashMap()), PWC)
 
         // ---- viewport, media queries, performance, observers, base64
-        g.defineData("innerWidth", viewportW, PWEC); g.defineData("innerHeight", viewportH, PWEC)
-        g.defineData("outerWidth", viewportW, PWEC); g.defineData("outerHeight", viewportH, PWEC)
-        g.defineData("devicePixelRatio", 1.0, PWEC)
-        g.defineData("scrollX", 0.0, PWEC); g.defineData("scrollY", 0.0, PWEC); g.defineData("pageXOffset", 0.0, PWEC); g.defineData("pageYOffset", 0.0, PWEC)
-        for (n in listOf("scrollTo", "scrollBy", "scroll", "focus", "blur", "alert", "print")) method(g, n, 0) { _, _, _ -> Undefined }
-        method(g, "matchMedia", 1) { _, a, _ ->
-            val m = JSObject(objectProto); val q = str(a.arg(0))
-            m.defineData("media", q, PWEC); m.defineData("matches", false, PWEC)
-            for (n in listOf("addListener", "removeListener", "addEventListener", "removeEventListener")) method(m, n, 1) { _, _, _ -> Undefined }
-            m
-        }
-        val t0 = System.nanoTime()
+        WindowApis.install(r, doc, host)   // viewport, screen, scrolling, matchMedia and the layout observers: real values from the page's layout
         val perf = JSObject(objectProto)
-        method(perf, "now", 0) { _, _, _ -> (System.nanoTime() - t0) / 1e6 }
-        perf.defineData("timeOrigin", System.currentTimeMillis().toDouble(), PWEC)
+        method(perf, "now", 0) { _, _, _ -> nowMillis() }
+        perf.defineData("timeOrigin", currentTimeMillis() - nowMillis(), PWEC)
         for (n in listOf("mark", "measure", "clearMarks", "clearMeasures")) method(perf, n, 1) { _, _, _ -> Undefined }
         g.defineData("performance", perf, PWC)
-        for (name in listOf("MutationObserver", "IntersectionObserver", "ResizeObserver", "PerformanceObserver")) {
+        // crypto: random values for ids (uuid, nonces), from SecureRandom
+        val crypto = JSObject(objectProto); val rng = java.security.SecureRandom()
+        method(crypto, "getRandomValues", 1) { _, a, _ ->
+            val ta = a.arg(0) as? JSTypedArray ?: throw typeError("The data argument must be an integer-type TypedArray")
+            val n = ta.length * ta.kind.size
+            if (n > 65536) throw makeException(errorProto, "QuotaExceededError: The ArrayBufferView's byte length ($n) exceeds the number of bytes of entropy available via this API (65536)")
+            val b = ByteArray(n); rng.nextBytes(b); for (i in 0 until n) ta.buffer.bb.put(ta.byteOffset + i, b[i]); ta
+        }
+        method(crypto, "randomUUID", 0) { _, _, _ -> java.util.UUID.randomUUID().toString() }
+        g.defineData("crypto", crypto, PWC)
+        for (name in listOf("MutationObserver", "PerformanceObserver")) {
             val p = JSObject(objectProto)
             for (n in listOf("observe", "unobserve", "disconnect")) method(p, n, 1) { _, _, _ -> Undefined }
             method(p, "takeRecords", 0) { _, _, _ -> newArray() }

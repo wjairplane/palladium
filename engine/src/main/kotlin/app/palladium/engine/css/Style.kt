@@ -31,7 +31,9 @@ class FontFamilies(val names: List<String>)
 class Edge(val top: Len, val right: Len, val bottom: Len, val left: Len)
 
 class ComputedStyle {
-    companion object {}
+    companion object { private var uids = 0 }
+    /** Identifies this object in style-sharing keys (a plain counter: a rare duplicate only costs a hash collision). */
+    @JvmField val uid = ++uids
     var display = "inline"; var position = "static"; var float = "none"; var clear = "none"; var visibility = "visible"
     var overflowX = "visible"; var overflowY = "visible"; var boxSizing = "content-box"
     var width: Len = Len.Auto; var height: Len = Len.Auto
@@ -50,6 +52,8 @@ class ComputedStyle {
     var backgrounds: List<BgLayer> = emptyList()
     var masks: List<BgLayer> = emptyList()
     var fontFamily: List<String> = listOf("serif"); var fontSize = 16.0; var fontWeight = 400; var fontStyle = "normal"; var fontVariant = "normal"
+    /** [app.palladium.engine.layout.fontOf]'s result for this style and the family list it was made from (checked before reuse). */
+    var fontMemo: app.palladium.engine.layout.FontSpec? = null; var fontMemoFamilies: List<String>? = null
     var lineHeight: Double? = null     // px; null = normal
     var lineHeightNum: Double? = null  // multiplier if unitless
     var letterSpacing = 0.0; var wordSpacing = 0.0
@@ -108,7 +112,7 @@ object GridParser {
         val tracks = ArrayList<Track>(); val names = ArrayList<List<String>>()
         var pending = ArrayList<String>()
         for (t in toks) {
-            if (t.startsWith("[") && t.endsWith("]")) { pending.addAll(t.substring(1, t.length - 1).trim().split(Regex("\\s+"))); continue }
+            if (t.startsWith("[") && t.endsWith("]")) { pending.addAll(Scan.splitWs(t.substring(1, t.length - 1).trim())); continue }
             names.add(pending); pending = ArrayList()
             tracks.add(track(t, u) ?: return null)
         }
@@ -118,7 +122,7 @@ object GridParser {
 
     fun track(t0: String, u: UnitCtx): Track? {
         val t = t0.trim().lowercase()
-        if (t.endsWith("fr")) return t.dropLast(2).toDoubleOrNull()?.let { Track.Fr(it) }
+        if (t.endsWith("fr")) return t.dropLast(2).toDoubleFast()?.let { Track.Fr(it) }
         if (t == "auto" || t == "min-content" || t == "max-content") return Track.Kw(t)
         if (t.startsWith("minmax(")) {
             val a = TopLevel.splitComma(t.substring(7, t.length - 1)); if (a.size != 2) return null
@@ -146,7 +150,7 @@ object Easing {
         "step-start" -> TimingFn("steps", steps = 1, jumpStart = true)
         "step-end" -> TimingFn("steps", steps = 1)
         else -> when {
-            t.startsWith("cubic-bezier(") -> t.substring(13, t.length - 1).split(',').map { it.trim().toDoubleOrNull() ?: 0.0 }.let { if (it.size == 4) TimingFn("bezier", it[0], it[1], it[2], it[3]) else parse("ease") }
+            t.startsWith("cubic-bezier(") -> t.substring(13, t.length - 1).split(',').map { it.trim().toDoubleFast() ?: 0.0 }.let { if (it.size == 4) TimingFn("bezier", it[0], it[1], it[2], it[3]) else parse("ease") }
             t.startsWith("steps(") -> t.substring(6, t.length - 1).split(',').map { it.trim() }.let { TimingFn("steps", steps = it[0].toIntOrNull() ?: 1, jumpStart = it.getOrNull(1) in setOf("start", "jump-start", "jump-both")) }
             else -> parse("ease")
         }

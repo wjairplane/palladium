@@ -4,4 +4,8 @@ java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaV
 dependencies {
     testImplementation(kotlin("test"))
 }
-tasks.test { useJUnitPlatform(); maxHeapSize = "1g" }
+tasks.test {
+    useJUnitPlatform(); maxHeapSize = "1g"
+    // show why a test failed in the console (CI logs otherwise only say "FAILED")
+    testLogging { events("failed"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL; showStandardStreams = false }
+}

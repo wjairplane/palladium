@@ -1,5 +1,7 @@
 package app.palladium.engine.js
 
+import app.palladium.engine.css.toDoubleFast
+
 import java.time.Instant
 import java.time.ZoneId
 import kotlin.math.*
@@ -75,7 +77,7 @@ object DateBuiltins {
     /** Date.parse: ISO format plus common RFC 2822 / toString variants. */
     fun parse(s0: String): Double {
         val s = s0.trim()
-        val iso = Regex("^([+-]\\d{6}|\\d{4})(?:-(\\d{2})(?:-(\\d{2}))?)?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:[.,](\\d{1,9}))?)?)?\\s*(Z|[+-]\\d{2}:?\\d{2})?$", RegexOption.IGNORE_CASE).find(s)
+        val iso = ISO_DATE.find(s)
         if (iso != null) {
             val g = iso.groupValues
             if (g[1] == "-000000") return Double.NaN
@@ -95,7 +97,7 @@ object DateBuiltins {
         }
         // RFC/legacy: e.g. "Tue, 07 Oct 2025 12:00:00 GMT", "October 7, 2025 10:00:00", "Tue Oct 07 2025 12:00:00 GMT+0200 (CEST)", "10/07/2025"
         val monthNames = listOf("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-        val toks = s.replace(",", " ").replace(Regex("\\(.*?\\)"), " ").split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val toks = s.replace(",", " ").replace(PAREN_NOTE, " ").split(WS_RUN).filter { it.isNotEmpty() }
         var y: Double? = null; var mo: Double? = null; var d: Double? = null; var h = 0.0; var mi = 0.0; var se = 0.0; var offset: Double? = null; var pm: Boolean? = null
         for (tk in toks) {
             val l = tk.lowercase()
@@ -104,11 +106,11 @@ object DateBuiltins {
                 mIdx >= 0 && l.length >= 3 && l.all { it.isLetter() } -> mo = mIdx.toDouble()
                 l in listOf("am", "pm") -> pm = l == "pm"
                 l.startsWith("gmt") || l.startsWith("utc") || l == "z" -> { val rest = l.substring(if (l == "z") 1 else 3); offset = if (rest.isEmpty()) 0.0 else tzOffset(rest) }
-                l.matches(Regex("[+-]\\d{4}")) -> offset = tzOffset(l)
-                l.contains(':') -> { val p = l.split(':'); h = p[0].toDoubleOrNull() ?: return Double.NaN; mi = p.getOrNull(1)?.toDoubleOrNull() ?: 0.0; se = p.getOrNull(2)?.toDoubleOrNull() ?: 0.0 }
-                l.matches(Regex("\\d{1,2}/\\d{1,2}/\\d{2,4}")) -> { val p = l.split('/'); mo = p[0].toDouble() - 1; d = p[1].toDouble(); y = p[2].toDouble().let { if (it < 100) it + 1900 + (if (it < 50) 100 else 0) else it } }
-                l.matches(Regex("\\d{4}/\\d{1,2}/\\d{1,2}")) -> { val p = l.split('/'); y = p[0].toDouble(); mo = p[1].toDouble() - 1; d = p[2].toDouble() }
-                l.matches(Regex("\\d+")) -> { val n = l.toDouble(); if (d == null && n <= 31 && l.length <= 2) d = n else y = n }
+                l.matches(TZ_NUM) -> offset = tzOffset(l)
+                l.contains(':') -> { val p = l.split(':'); h = p[0].toDoubleFast() ?: return Double.NaN; mi = p.getOrNull(1)?.toDoubleFast() ?: 0.0; se = p.getOrNull(2)?.toDoubleFast() ?: 0.0 }
+                l.matches(MDY) -> { val p = l.split('/'); mo = p[0].toDouble() - 1; d = p[1].toDouble(); y = p[2].toDouble().let { if (it < 100) it + 1900 + (if (it < 50) 100 else 0) else it } }
+                l.matches(YMD) -> { val p = l.split('/'); y = p[0].toDouble(); mo = p[1].toDouble() - 1; d = p[2].toDouble() }
+                l.matches(DIGITS) -> { val n = l.toDouble(); if (d == null && n <= 31 && l.length <= 2) d = n else y = n }
                 l in listOf("est" , "edt", "cst", "cdt", "mst", "mdt", "pst", "pdt") -> offset = mapOf("est" to -5.0, "edt" to -4.0, "cst" to -6.0, "cdt" to -5.0, "mst" to -7.0, "mdt" to -6.0, "pst" to -8.0, "pdt" to -7.0)[l]!! * 3600000
                 l.all { it.isLetter() } -> {}
                 else -> return Double.NaN
@@ -123,11 +125,10 @@ object DateBuiltins {
 
     fun install(r: Realm) = with(r) {
         val P = JSObject(objectProto)
-        dateProto = P
         val D = ctor("Date", 7, P) { _, a, nt ->
-            if (nt == null) return@ctor dateString(System.currentTimeMillis().toDouble()) + " " + timeString(System.currentTimeMillis().toDouble())
+            if (nt == null) return@ctor dateString(currentTimeMillis()) + " " + timeString(currentTimeMillis())
             val t: Double = when (a.size) {
-                0 -> System.currentTimeMillis().toDouble()
+                0 -> currentTimeMillis()
                 1 -> {
                     val v = a[0]
                     if (v is JSDate) v.time else {
@@ -143,7 +144,7 @@ object DateBuiltins {
             }
             JSDate(protoFromCtor(nt, P), t)
         }
-        method(D, "now", 0) { _, _, _ -> System.currentTimeMillis().toDouble() }
+        method(D, "now", 0) { _, _, _ -> currentTimeMillis() }
         method(D, "parse", 1) { _, a, _ -> parse(JS.toString(a.arg(0))) }
         method(D, "UTC", 7) { _, a, _ ->
             val n = a.map { JS.toNumber(it) }
@@ -205,5 +206,13 @@ object DateBuiltins {
         }
         P.props[symToPrimitive]!!.flags = PC
     }
-    lateinit var dateProto: JSObject
 }
+
+private val PAREN_NOTE = Regex("\\(.*?\\)")
+private val WS_RUN = Regex("\\s+")
+private val TZ_NUM = Regex("[+-]\\d{4}")
+private val MDY = Regex("\\d{1,2}/\\d{1,2}/\\d{2,4}")
+private val YMD = Regex("\\d{4}/\\d{1,2}/\\d{1,2}")
+private val DIGITS = Regex("\\d+")
+
+private val ISO_DATE = Regex("^([+-]\\d{6}|\\d{4})(?:-(\\d{2})(?:-(\\d{2}))?)?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:[.,](\\d{1,9}))?)?)?\\s*(Z|[+-]\\d{2}:?\\d{2})?$", RegexOption.IGNORE_CASE)

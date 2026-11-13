@@ -28,6 +28,8 @@ class FuncNode(
     var scope: ScopeInfo? = null
     var paramScope: ScopeInfo? = null
     var isExpression = false
+    /** [name] was inferred (`x = function () {}`, `{ x: function () {} }`): it names the function but binds nothing inside it. */
+    var nameInferred = false
     var fields: List<ClassMember> = emptyList()   // instance fields initialized in constructor
     var classNode: ClassNode? = null
     var registerCount = 0

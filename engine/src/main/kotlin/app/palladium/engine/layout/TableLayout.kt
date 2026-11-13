@@ -277,9 +277,12 @@ internal fun LayoutEngine.layoutTableBox(box: BlockBox, cbW: Double, bfc: FloatC
                 else -> 0.0
             }
         } else if (al == "baseline" && c.rs == 1) extra = max(0.0, rowBaseline[c.row] - (b.baselineOffset ?: b.h))
-        b.padExtraTop = extra
-        layoutBlock(b, spanW, FloatCtx(), 0.0, 0.0, forceBfc = true, fixedW = spanW, fixedH = cellH)
-        b.padExtraTop = 0.0
+        if (b.style.let { it.isPositioned || it.transform.isNotEmpty() || it.filter != "none" || it.contain.contains("paint") || it.contain.contains("layout") }) {
+            // a containing block for positioned descendants: they depend on its final height, so lay it out again
+            b.padExtraTop = extra
+            layoutBlock(b, spanW, FloatCtx(), 0.0, 0.0, forceBfc = true, fixedW = spanW, fixedH = cellH)
+            b.padExtraTop = 0.0
+        } else stretchCell(b, extra, cellH)
         b.x = colX[c.col]
         b.y = 0.0
         // y relative to the row's content origin; for rowspan cells relative to their first row
@@ -293,6 +296,19 @@ internal fun LayoutEngine.layoutTableBox(box: BlockBox, cbW: Double, bfc: FloatC
     box.scrollH = box.h
     // nested abspos with table as CB are not supported separately; relative offset
     applyRelativePublic(box, cbW)
+}
+
+/**
+ * What laying the cell out again at the same width with [extra] top padding and border-box height [cellH] would give: its content
+ * depends only on its width (a cell's height is no percentage base here), and positions are relative to its content box, so the
+ * extra padding moves everything down. Laying out again instead doubled the work per level of nested tables (2^depth).
+ */
+private fun stretchCell(b: BlockBox, extra: Double, cellH: Double) {
+    b.pt += extra
+    b.baselineOffset = b.baselineOffset?.let { it + extra }; b.lastBaselineOffset = b.lastBaselineOffset?.let { it + extra }
+    val vPad = b.pt + b.pb + b.bt + b.bb
+    b.scrollH += extra
+    b.h = max(cellH, vPad)
 }
 
 private fun cellDeclaredHeight(b: BlockBox): Double {

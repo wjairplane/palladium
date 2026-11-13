@@ -35,9 +35,15 @@ sealed class Len {
     }
 
     companion object {
-        val ZERO = Abs(0.0)
+        /**
+         * Not a field of Len's own static initializer: creating an Abs there made Len's initialization wait for Abs's while a thread
+         * initializing Abs waits for its superclass Len, a class-initialization deadlock when the layout and script threads first
+         * touch lengths at the same moment (it froze a cold desktop load for good). [Zero] is initialized on first use, after Len.
+         */
+        val ZERO: Abs get() = Zero.v
         fun px(v: Double) = Abs(v)
     }
+    private object Zero { val v = Abs(0.0) }
 }
 
 object Color {
@@ -78,12 +84,12 @@ object Color {
 
     private fun comps(args: String): List<String> {
         val a = args.replace("/", " / ").replace(",", " ")
-        return a.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return Scan.words(a)
     }
     private fun num(t: String, pctScale: Double): Double? {
         val x = t.lowercase()
         if (x == "none") return 0.0
-        return if (x.endsWith("%")) x.dropLast(1).toDoubleOrNull()?.let { it / 100.0 * pctScale } else x.toDoubleOrNull()
+        return if (x.endsWith("%")) x.dropLast(1).toDoubleFast()?.let { it / 100.0 * pctScale } else x.toDoubleFast()
     }
     private fun alphaOf(parts: List<String>): Double {
         val si = parts.indexOf("/")
@@ -93,12 +99,12 @@ object Color {
     private fun hueOf(t: String): Double? {
         val x = t.lowercase()
         return when {
-            x.endsWith("deg") -> x.dropLast(3).toDoubleOrNull()
-            x.endsWith("grad") -> x.dropLast(4).toDoubleOrNull()?.times(0.9)
-            x.endsWith("rad") -> x.dropLast(3).toDoubleOrNull()?.times(180 / PI)
-            x.endsWith("turn") -> x.dropLast(4).toDoubleOrNull()?.times(360)
+            x.endsWith("deg") -> x.dropLast(3).toDoubleFast()
+            x.endsWith("grad") -> x.dropLast(4).toDoubleFast()?.times(0.9)
+            x.endsWith("rad") -> x.dropLast(3).toDoubleFast()?.times(180 / PI)
+            x.endsWith("turn") -> x.dropLast(4).toDoubleFast()?.times(360)
             x == "none" -> 0.0
-            else -> x.toDoubleOrNull()
+            else -> x.toDoubleFast()
         }
     }
 
@@ -157,7 +163,7 @@ object Color {
         if (parts.size < 3) return null
         fun item(s: String): Pair<Int, Double?>? {
             val t = TopLevel.splitSpace(s.trim())
-            val pct = t.firstOrNull { it.endsWith("%") }?.dropLast(1)?.toDoubleOrNull()?.div(100)
+            val pct = t.firstOrNull { it.endsWith("%") }?.dropLast(1)?.toDoubleFast()?.div(100)
             val col = parse(t.filter { !it.endsWith("%") }.joinToString(" ")) ?: return null
             return col to pct
         }
@@ -246,7 +252,9 @@ object LenParser {
         if (i < lv.length && (lv[i] == '+' || lv[i] == '-')) i++
         while (i < lv.length && (lv[i].isDigit() || lv[i] == '.')) i++
         if (i < lv.length && lv[i] == 'e' && i + 1 < lv.length && (lv[i + 1].isDigit() || lv[i + 1] == '-' || lv[i + 1] == '+')) { i++; if (lv[i] == '-' || lv[i] == '+') i++; while (i < lv.length && lv[i].isDigit()) i++ }
-        val n = lv.substring(0, i).toDoubleOrNull() ?: return null
+        if (i == 0) return null
+        // the prefix holds only sign, digits, '.' and an exponent: parseDouble is enough (toDoubleOrNull screens with a regex, slow in style hot paths)
+        val n = try { java.lang.Double.parseDouble(lv.substring(0, i)) } catch (e: NumberFormatException) { return null }
         val unit = lv.substring(i)
         val px = when (unit) {
             "" -> if (n == 0.0 || allowNumberAsPx) n else return null
@@ -339,7 +347,7 @@ object LenParser {
                 return V(len, null)
             }
             val tok = s.substring(st, i)
-            tok.toDoubleOrNull()?.let { return V(null, it) }
+            tok.toDoubleFast()?.let { return V(null, it) }
             if (tok == "pi") return V(null, PI)
             if (tok == "e") return V(null, E)
             val d = dim(tok, u) ?: return null

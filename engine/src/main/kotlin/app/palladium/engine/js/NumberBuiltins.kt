@@ -28,7 +28,7 @@ object NumberBuiltins {
         method(P, "toFixed", 1) { t, a, _ ->
             val d = num(t, "toFixed"); val f = JS.toIntegerOrInfinity(a.arg(0)); if (f < 0 || f > 100) throw rangeError("toFixed() digits argument must be between 0 and 100")
             if (!d.isFinite()) JSNumber.toString(d) else if (abs(d) >= 1e21) JSNumber.toString(d)
-            else BigDecimal(d).setScale(f.toInt(), RoundingMode.HALF_UP).toPlainString().let { if (d < 0 && it.trim('-', '0', '.').isEmpty() && d != 0.0) it else if (it.startsWith("-") && BigDecimal(it).signum() == 0) it.substring(1) else it }
+            else (if (d < 0) "-" else "") + BigDecimal(abs(d)).setScale(f.toInt(), RoundingMode.HALF_UP).toPlainString()   // exact value, ties away from zero; "-0.00" keeps its sign as in the spec
         }
         method(P, "toPrecision", 1) { t, a, _ ->
             val d = num(t, "toPrecision"); if (a.arg(0) === Undefined) return@method JSNumber.toString(d)
@@ -63,7 +63,7 @@ object NumberBuiltins {
         m1("cbrt") { Math.cbrt(it) }; m1("ceil") { ceil(it) }; m1("cos") { cos(it) }; m1("cosh") { cosh(it) }; m1("exp") { exp(it) }; m1("expm1") { expm1(it) }; m1("floor") { floor(it) }
         m1("fround") { it.toFloat().toDouble() }; m1("log") { ln(it) }; m1("log1p") { ln1p(it) }; m1("log10") { log10(it) }; m1("log2") { log2(it) }; m1("sign") { if (it.isNaN() || it == 0.0) it else sign(it) }
         m1("sin") { sin(it) }; m1("sinh") { sinh(it) }; m1("sqrt") { sqrt(it) }; m1("tan") { tan(it) }; m1("tanh") { tanh(it) }; m1("trunc") { truncate(it) }
-        m1("round") { if (it.isNaN() || it.isInfinite() || it == 0.0) it else if (it > -0.5 && it < 0) -0.0 else floor(it + 0.5) }
+        m1("round") { if (it.isNaN() || it.isInfinite() || it == 0.0) it else { val f = floor(it); val r = if (it - f >= 0.5) f + 1 else f; if (r == 0.0 && it < 0) -0.0 else r } }   // not floor(x + 0.5): that rounds 0.49999999999999994 up
         m1("clz32") { Integer.numberOfLeadingZeros(JS.toInt32(it)).toDouble() }
         method(M, "atan2", 2) { _, a, _ -> atan2(JS.toNumber(a.arg(0)), JS.toNumber(a.arg(1))) }
         method(M, "pow", 2) { _, a, _ -> Ops.arith(Op.EXP, JS.toNumber(a.arg(0)), JS.toNumber(a.arg(1))) }

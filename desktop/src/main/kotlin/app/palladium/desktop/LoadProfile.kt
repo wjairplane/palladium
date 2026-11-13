@@ -1,0 +1,174 @@
+package app.palladium.desktop
+
+import app.palladium.engine.browser.Tab
+import app.palladium.engine.browser.TabListener
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.Response
+import app.palladium.engine.page.Platform
+import app.palladium.engine.paint.PaintOptions
+import java.awt.image.BufferedImage
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * Loads a page in a live [Tab] the way the app does (Android user agent, JavaScript on, a layout thread relaying out on
+ * every invalidation and a "UI" thread painting) and reports where the time went, plus a sampling profile of the engine's
+ * threads. Usage: profile <url|file> [deviceWidth] [secondsAfterLoad]
+ */
+object LoadProfile {
+    @JvmStatic fun main(args: Array<String>) {
+        val src = args.getOrNull(0) ?: error("usage: profile <url|file> [width] [seconds after load]")
+        val dw = args.getOrNull(1)?.toDouble() ?: 412.0
+        val after = args.getOrNull(2)?.toLong() ?: 5
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val platform = object : Platform by AwtPlatform {
+            override fun log(msg: String) { logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
+        }
+        val http = HttpClient()
+        val done = CountDownLatch(1)
+        val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
+        val ui = Executors.newSingleThreadExecutor { r -> Thread(r, "ui").also { it.isDaemon = true } }
+        val layouts = java.util.concurrent.atomic.AtomicLong(); val layoutNs = java.util.concurrent.atomic.AtomicLong()
+        val paints = java.util.concurrent.atomic.AtomicLong(); val paintNs = java.util.concurrent.atomic.AtomicLong(); val maxPaint = java.util.concurrent.atomic.AtomicLong()
+        val invalidations = java.util.concurrent.atomic.AtomicLong()
+        val pending = java.util.concurrent.atomic.AtomicBoolean()
+        lateinit var tab: Tab
+        val img = BufferedImage(dw.toInt(), 900, BufferedImage.TYPE_INT_ARGB)
+        fun paint() = ui.execute {
+            val p = tab.page; val tr = p.tree ?: return@execute
+            val a = System.nanoTime()
+            val g = app.palladium.engine.paint.ContentCountingGfx(AwtGfx(img.createGraphics(), img.width, img.height))
+            try { p.paintTree(tr, g, PaintOptions(0.0, 0.0, p.layoutWidth, 900.0 / p.initialScale)) } catch (e: Exception) {}
+            val d = System.nanoTime() - a; paints.incrementAndGet(); paintNs.addAndGet(d); if (d > maxPaint.get()) maxPaint.set(d)
+            if (g.content > 0 && contentDoc !== tr.doc && tr.doc === p.doc && p.timing.startNanos != 0L) { contentDoc = tr.doc; val ms = (System.nanoTime() - p.timing.startNanos) / 1_000_000; p.timing.firstContentMs = ms; platform.log("paint: first content at $ms ms after the load started (page ${p.contentHeight.toInt()} px tall)") }
+            if (firstFrameDoc !== tr.doc && contentDoc !== tr.doc && tr.doc === p.doc && p.timing.startNanos != 0L) { firstFrameDoc = tr.doc; platform.log("paint: first frame, ${g.content} text runs/images (page ${p.contentHeight.toInt()} px tall)")
+                if (System.getenv("PROFILE_DEBUG") == "1") { val b = tr.doc.body; platform.log("debug: html class='${tr.doc.documentElement?.getAttribute("class")}' body children ${b?.childElements?.size} sheets ${p.sheets.size}: " + (b?.childElements?.take(8)?.joinToString { "<${it.localName} ${it.getAttribute("id") ?: ""}.${it.getAttribute("class") ?: ""} display=${tr.styles[it]?.display} h=${tr.boxes[it]?.h}>" } ?: "")) } }
+        }
+        val listener = object : TabListener {
+            override fun onInvalidate(tab: Tab) {
+                invalidations.incrementAndGet()
+                if (!pending.compareAndSet(false, true)) return
+                layoutExec.execute {
+                    val p = tab.page
+                    val a = System.nanoTime()
+                    if (p.dirty || p.tree == null) { p.ensureLayout(); layouts.incrementAndGet(); layoutNs.addAndGet(System.nanoTime() - a) }
+                    pending.set(false)
+                    paint()
+                }
+            }
+            override fun onLoadFinished(tab: Tab) { done.countDown() }
+            override fun onLoadFailed(tab: Tab, url: String, error: String) { platform.log("load failed: $error"); done.countDown() }
+        }
+        // PROFILE_WARMUP=1: load the page once first, so the numbers are not those of a cold JIT
+        if (System.getenv("PROFILE_WARMUP") == "1") {
+            val w = CountDownLatch(1)
+            val wt = Tab(AwtPlatform, HttpClient(), object : TabListener { override fun onLoadFinished(tab: Tab) { w.countDown() } })
+            wt.javascriptEnabled = true; wt.deviceWidth = dw; wt.deviceHeight = 800.0
+            wt.load(src); w.await(180, TimeUnit.SECONDS); Thread.sleep(1000); wt.close()
+        }
+        // the engine's own profiler, as the app runs it (PROFILE_ENGINE=1); its report goes to the log like the app's
+        if (System.getenv("PROFILE_ENGINE") == "1") {
+            app.palladium.engine.page.Profiler.enabled = true
+            app.palladium.engine.page.Profiler.describeRuntime = { "desktop JVM ${System.getProperty("java.version")}" }
+            val gcs = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()
+            app.palladium.engine.page.Profiler.gcStats = { longArrayOf(gcs.sumOf { it.collectionCount }, gcs.sumOf { it.collectionTime }) }
+            app.palladium.engine.page.Profiler.allocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).totalThreadAllocatedBytes }
+        }
+        app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
+        app.palladium.engine.layout.LayoutStats.traceAll = true
+        System.getenv("PROFILE_BUDGET_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.defaultScriptBudgetMs = it }   // a long budget: does a script the time budget stops finish?
+        // PROFILE_SAVE=<dir>: keep every response body under <dir>/<n>-<name> plus an index; PROFILE_PATCH=<file>: lines "urlPart<TAB>old<TAB>new" replace text in matching responses
+        val saveDir = System.getenv("PROFILE_SAVE")?.let { java.io.File(it).also { d -> d.mkdirs() } }
+        val patches = System.getenv("PROFILE_PATCH")?.let { f -> java.io.File(f).readLines().filter { it.count { c -> c == '\t' } >= 2 }.map { it.split('\t') } } ?: emptyList()
+        if (saveDir != null || patches.isNotEmpty()) http.rewrite = { r ->
+            var out = r
+            val ps = patches.filter { it[0] in r.url }
+            if (ps.isNotEmpty()) { var t = r.text(); for (p in ps) { platform.log((if (p[1] in t) "patched " else "patch NOT FOUND in ") + r.url.takeLast(40) + ": " + p[1].take(30)); t = t.replace(p[1], p[2]) }; out = Response(r.url, r.status, r.headers, t.toByteArray()) }
+            if (saveDir != null) synchronized(saveDir) { val n = saveDir.listFiles()!!.size; java.io.File(saveDir, "%03d-%s".format(n, r.url.substringBefore('?').substringAfterLast('/').ifEmpty { "index" }.take(60))).writeBytes(r.body); java.io.File(saveDir, "index.txt").appendText("%03d %d %s\n".format(n, r.status, r.url)) }
+            out
+        }
+        tab = Tab(platform, http, listener)
+        tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
+        tab.deviceWidth = dw; tab.deviceHeight = 800.0
+        // sampling profiler: stack of the engine threads every 5 ms
+        val self = ConcurrentHashMap<String, Int>(); val incl = ConcurrentHashMap<String, Int>()
+        val samples = ConcurrentHashMap<String, Int>()
+        val sampling = java.util.concurrent.atomic.AtomicBoolean(true)
+        val sampler = Thread {
+            while (sampling.get()) {
+                for ((t, st) in Thread.getAllStackTraces()) {
+                    val n = t.name
+                    if (!(n.startsWith("palladium-js") || n.startsWith("palladium-loader") || n.startsWith("palladium-layout") || n == "ui")) continue
+                    if (t.state != Thread.State.RUNNABLE || st.isEmpty()) { samples.merge("$n (${t.state})", 1, Int::plus); continue }
+                    samples.merge(n, 1, Int::plus)
+                    val eng = st.firstOrNull { it.className.startsWith("app.palladium") } ?: continue
+                    self.merge("$n  ${eng.className.substringAfterLast('.')}.${eng.methodName}:${eng.lineNumber}", 1, Int::plus)
+                    val seen = HashSet<String>()
+                    for (f in st) if (f.className.startsWith("app.palladium")) { val k = "$n  ${f.className.substringAfterLast('.').substringBefore('$')}.${f.methodName}"; if (seen.add(k)) incl.merge(k, 1, Int::plus) }
+                }
+                Thread.sleep(5)
+            }
+        }.also { it.isDaemon = true; it.start() }
+        // PROFILE_JSSTACK=1: where the page's own script is, sampled every 40 ms from outside (racy but good enough): the innermost 4 JS frames
+        val jsHist = ConcurrentHashMap<String, Int>()
+        if (System.getenv("PROFILE_JSSTACK") == "1") Thread {
+            fun field(o: Any?, n: String): Any? { if (o == null) return null; var c: Class<*>? = o.javaClass; while (c != null) { try { return c.getDeclaredField(n).also { it.isAccessible = true }.get(o) } catch (e: NoSuchFieldException) { c = c.superclass } }; return null }
+            while (sampling.get()) {
+                try {
+                    val sr = field(tab.page, "scripts"); val realm = field(sr, "realm"); val vm = field(realm, "vm") as? app.palladium.engine.js.VM
+                    vm?.jsStack(4)?.let { l -> jsHist.merge(l.joinToString(" < ") { x -> (if (x.fn.isEmpty()) "?" else x.fn) + ":" + x.line + ":" + x.col }, 1, Int::plus) }
+                } catch (e: Throwable) {}
+                Thread.sleep(40)
+            }
+        }.also { it.isDaemon = true; it.start() }
+        t0 = System.currentTimeMillis()
+        tab.load(if (java.io.File(src).exists()) java.io.File(src).toURI().toString() else src)
+        done.await(180, TimeUnit.SECONDS)
+        val loadMs = System.currentTimeMillis() - t0
+        Thread.sleep(after * 1000)
+        sampling.set(false)
+        System.err.println("---- log")
+        logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(if (it.contains("profile:")) it else it.take(400)) }
+        System.err.println("---- loaded in $loadMs ms; then ${after}s live. invalidations=${invalidations.get()} host layouts=${layouts.get()} (${layoutNs.get() / 1_000_000} ms) paints=${paints.get()} (${paintNs.get() / 1_000_000} ms, max ${maxPaint.get() / 1_000_000} ms) script layouts=${tab.page.scriptLayouts} contentH=${tab.page.contentHeight.toInt()}")
+        val ls = tab.page.layoutStats
+        System.err.println("---- allocation by phase: html parse ${tab.page.timing.parseBytes.get() shr 20} MB, css parse ${tab.page.timing.cssBytes.get() shr 20} MB, style ${ls.styleBytes shr 20} MB, boxes ${ls.boxBytes shr 20} MB, layout ${ls.layoutBytes shr 20} MB (all layouts, on whichever thread ran them)")
+        System.err.println("---- " + ls.summary()); ls.passes.forEach { System.err.println("  $it") }
+        val gcb = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans(); System.err.println("---- GCs ${gcb.sumOf { it.collectionCount }}, ${gcb.sumOf { it.collectionTime }} ms")
+        val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        for ((t, _) in Thread.getAllStackTraces()) if (t.name.startsWith("palladium") || t.name == "ui") { val b = mx.getThreadAllocatedBytes(t.id); if (b > 10_000_000) System.err.println("allocated by ${t.name}: ${b shr 20} MB") }
+        System.gc(); Thread.sleep(200); System.gc()
+        val rt = Runtime.getRuntime(); System.err.println("heap in use after GC: ${(rt.totalMemory() - rt.freeMemory()) shr 20} MB")
+        if (jsHist.isNotEmpty()) { System.err.println("---- page script stacks (innermost first, function:line:col)"); jsHist.entries.sortedByDescending { it.value }.take(15).forEach { System.err.println("%6d %s".format(it.value, it.key)) } }
+        System.err.println("---- samples per thread (5 ms each)")
+        samples.entries.sortedByDescending { it.value }.forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        System.err.println("---- self (top engine frame)")
+        self.entries.sortedByDescending { it.value }.take(40).forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        System.err.println("---- inclusive")
+        incl.entries.sortedByDescending { it.value }.take(60).forEach { System.err.println("%6d %s".format(it.value, it.key)) }
+        // the UI thread's own costs on the final tree: painting (engine only, a Gfx that draws nothing) and hit testing
+        val p = tab.page; val tr = p.tree
+        if (tr != null) for (y in listOf(0.0, 1000.0, 3000.0, p.contentHeight / 2)) {
+            val opts = PaintOptions(0.0, y, p.layoutWidth, 800.0 / p.initialScale)
+            var a = System.nanoTime(); repeat(10) { p.paintTree(tr, app.palladium.engine.paint.HitGfx(-1.0, -1.0), opts) }; val pt = (System.nanoTime() - a) / 10_000_000.0
+            a = System.nanoTime(); repeat(10) { p.hitTestTree(tr, 100.0, 300.0, opts) }; val ht = (System.nanoTime() - a) / 10_000_000.0
+            val counts = HashMap<String, Int>()
+            val cg = object : app.palladium.engine.paint.Gfx by app.palladium.engine.paint.HitGfx(-1.0, -1.0) {
+                override fun saveLayer(alpha: Double, colorMatrix: FloatArray?, blur: Double) { counts.merge("saveLayer", 1, Int::plus) }
+                override fun setMaskMode(on: Boolean) { if (on) counts.merge("mask", 1, Int::plus) }
+                override fun drawText(text: String, x: Double, baselineY: Double, font: app.palladium.engine.layout.FontSpec, color: Int, letterSpacing: Double) { counts.merge("text", 1, Int::plus) }
+                override fun drawShadow(p: app.palladium.engine.paint.PathData, color: Int, blur: Double) { counts.merge("shadow", 1, Int::plus) }
+                override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) { counts.merge("image", 1, Int::plus) }
+            }
+            p.paintTree(tr, cg, opts)
+            System.err.println("---- gfx calls in one frame at y=${y.toInt()}: $counts")
+            System.err.println("---- at y=${y.toInt()}: paint (no drawing) %.1f ms, hit test %.1f ms".format(pt, ht))
+        }
+        tab.close()
+        System.exit(0)
+    }
+    @Volatile private var t0 = 0L
+    @Volatile private var contentDoc: Any? = null
+    @Volatile private var firstFrameDoc: Any? = null
+}

@@ -110,7 +110,7 @@ object Shorthands {
             }
             "grid-column", "grid-row" -> {
                 val seg = TopLevel.splitSlash(v); val k = prop.substringAfter('-')
-                out["grid-$k-start"] = seg[0]; out["grid-$k-end"] = seg.getOrElse(1) { if (seg[0].matches(Regex("-?\\d+")) || seg[0].startsWith("span")) "auto" else seg[0] }
+                out["grid-$k-start"] = seg[0]; out["grid-$k-end"] = seg.getOrElse(1) { if (Scan.isInt(seg[0]) || seg[0].startsWith("span")) "auto" else seg[0] }
             }
             "grid-template", "grid" -> gridTemplate(v, out)
             "mask", "-webkit-mask" -> {
@@ -147,7 +147,7 @@ object Shorthands {
         }
         var grow = "1"; var shrink = "1"; var basis = "0%"; var nums = 0
         for (p in parts) {
-            if (p.toDoubleOrNull() != null) { if (nums == 0) grow = p else shrink = p; nums++ }
+            if (p.toDoubleFast() != null) { if (nums == 0) grow = p else shrink = p; nums++ }
             else basis = p
         }
         if (nums == 0 && parts.isNotEmpty()) { grow = "1"; shrink = "1" }
@@ -245,7 +245,7 @@ object Shorthands {
             for (t in TopLevel.splitSpace(layer)) when {
                 t.endsWith("s") && startsNum(t) -> { if (times == 0) dur = t else del = t; times++ }
                 t.startsWith("cubic-bezier") || t.startsWith("steps") || t in setOf("ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end") -> fn = t
-                t == "infinite" || t.toDoubleOrNull() != null -> iter = t
+                t == "infinite" || t.toDoubleFast() != null -> iter = t
                 t in ANIM_DIR -> dir = t
                 t in ANIM_FILL && t != "none" -> fill = t
                 t == "running" || t == "paused" -> play = t
@@ -263,8 +263,7 @@ object Shorthands {
         if (v.contains('"') || v.contains('\'')) {
             // template with areas: strings per row, optional track sizes after each string
             val rows = ArrayList<String>(); val areas = ArrayList<String>()
-            val re = Regex("(\"[^\"]*\"|'[^']*')\\s*([^\"'/]*)")
-            for (m in re.findAll(slash[0])) { areas.add(m.groupValues[1].trim('"', '\'')); rows.add(m.groupValues[2].trim().ifEmpty { "auto" }) }
+            for (m in AREAS_AND_SIZES.findAll(slash[0])) { areas.add(m.groupValues[1].trim('"', '\'')); rows.add(m.groupValues[2].trim().ifEmpty { "auto" }) }
             out["grid-template-areas"] = areas.joinToString(" / ") { "\"$it\"" }; out["grid-template-rows"] = rows.joinToString(" ")
             if (slash.size > 1) out["grid-template-columns"] = slash[1]
         } else if (slash.size == 2) { out["grid-template-rows"] = slash[0]; out["grid-template-columns"] = slash[1] }
@@ -301,3 +300,5 @@ object Shorthands {
         else -> listOf(p)
     }
 }
+
+private val AREAS_AND_SIZES = Regex("(\"[^\"]*\"|'[^']*')\\s*([^\"'/]*)")

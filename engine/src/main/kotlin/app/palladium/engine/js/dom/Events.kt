@@ -4,7 +4,7 @@ import app.palladium.engine.dom.Node
 import app.palladium.engine.js.*
 import java.util.IdentityHashMap
 
-class EventObj(proto: JSObject?) : JSObject(proto) {
+class EventObj(proto: JSObject?, val time: Double) : JSObject(proto) {
     var type = ""
     var bubbles = false
     var cancelable = false
@@ -15,7 +15,8 @@ class EventObj(proto: JSObject?) : JSObject(proto) {
     var stopped = false
     var stoppedNow = false
     var dispatching = false
-    val time = System.nanoTime() / 1_000_000.0
+    /** Arguments for the target's `on<type>` property instead of the event (window.onerror gets message, source, line, column, error). */
+    var handlerArgs: Array<Any?>? = null
     override val className get() = "Event"
 }
 
@@ -27,7 +28,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     private val protos = HashMap<String, JSObject>()
 
     fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event"): EventObj =
-        EventObj(protos[kind] ?: protos.getValue("Event")).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable }
+        EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable }
 
     private fun pathOf(target: JSObject): List<JSObject> {
         if (target !is NodeObj) return listOf(target)
@@ -38,13 +39,15 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         return out
     }
 
-    private fun call(o: JSObject, cb: Any?, ev: EventObj) {
-        try {
+    /** One listener: its error (or an engine fault) is reported and the other listeners still run. */
+    private fun call(o: JSObject, cb: Any?, ev: EventObj, args: Array<Any?> = arrayOf(ev), handler: Boolean = false) {
+        r.isolate {
             when {
-                JS.isCallable(cb) -> r.call(cb, o, arrayOf(ev))
-                cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, arrayOf(ev)) }
+                // an on<type> handler returning false cancels the event (onerror: returning true marks the error handled)
+                JS.isCallable(cb) -> { val v = r.call(cb, o, args); if (handler && ev.cancelable && v == (args === ev.handlerArgs)) ev.defaultPrevented = true }
+                cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, args) }
             }
-        } catch (e: JSException) { r.reportError(e.value) }
+        }
     }
 
     private fun invoke(o: JSObject, ev: EventObj, capture: Boolean?) {
@@ -56,7 +59,20 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             call(o, l.cb, ev)
             if (ev.stoppedNow) return
         }
-        if (capture != true) { val h = o.get("on" + ev.type, o); if (JS.isCallable(h)) call(o, h, ev) }
+        if (capture != true) { val h = o.get("on" + ev.type, o).let { if (JS.isCallable(it)) it else attributeHandler(o, ev.type) }; if (JS.isCallable(h)) call(o, h, ev, ev.handlerArgs ?: arrayOf(ev), handler = true) }
+    }
+
+    private val attrHandlers = java.util.WeakHashMap<app.palladium.engine.dom.Element, HashMap<String, Pair<String, Any?>>>()
+    /** An `on<type>="..."` content attribute, compiled once per source text as `function (event) { ... }` with the element as `this`. */
+    private fun attributeHandler(o: JSObject, type: String): Any? {
+        val e = (o as? NodeObj)?.node as? app.palladium.engine.dom.Element ?: return null
+        val src = e.getAttribute("on$type") ?: return null
+        val cache = attrHandlers.getOrPut(e) { HashMap() }
+        cache[type]?.let { if (it.first == src) return it.second }
+        var fn: Any? = null
+        r.isolate { fn = r.call(r.global.get("Function", r.global), Undefined, arrayOf("event", src)) }
+        cache[type] = src to fn
+        return fn
     }
 
     /** Dispatch [ev] at [target]; returns false if a listener called preventDefault on a cancelable event. */
@@ -123,7 +139,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             protos[name] = proto
             val c = ctor(name, 1, proto) { _, a, nt ->
                 if (nt == null) throw typeError("Failed to construct '$name': Please use the 'new' operator")
-                val e = EventObj(protoFromCtor(nt, proto)); e.type = JS.toStringSafe(a.arg(0))
+                val e = EventObj(protoFromCtor(nt, proto), nowMillis()); e.type = JS.toStringSafe(a.arg(0))
                 (a.arg(1) as? JSObject)?.let { init ->
                     e.bubbles = JS.toBoolean(init.get("bubbles", init)); e.cancelable = JS.toBoolean(init.get("cancelable", init))
                     for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.getOwnProperty(k)?.enumerable == true) e.defineData(k, init.get(k, init), PWEC)
@@ -133,7 +149,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             for ((k, v) in listOf("NONE" to 0.0, "CAPTURING_PHASE" to 1.0, "AT_TARGET" to 2.0, "BUBBLING_PHASE" to 3.0)) if (name == "Event") c.defineData(k, v, 0)
         }
         define("Event", base)
-        for (n in listOf("CustomEvent", "UIEvent")) define(n, base)
+        for (n in listOf("CustomEvent", "UIEvent", "ErrorEvent", "PromiseRejectionEvent", "PopStateEvent", "HashChangeEvent")) define(n, base)
         for (n in listOf("MouseEvent", "KeyboardEvent", "FocusEvent", "InputEvent")) define(n, protos.getValue("UIEvent"))
         define("PointerEvent", protos.getValue("MouseEvent"))
         getter(protos.getValue("CustomEvent"), "detail") { t, _, _ -> (t as JSObject).getOwnProperty("detail")?.value ?: JSNull }

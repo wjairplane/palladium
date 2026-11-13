@@ -67,7 +67,7 @@ object IntlBuiltins {
     }
     fun resolveLocale(r: Realm, locales: Any?): Pair<Locale, String> {
         val l = localeList(r, locales)
-        val tag = (l.firstOrNull() ?: DEFAULT_TAG).replace(Regex("-u-.*$"), "")
+        val tag = (l.firstOrNull() ?: DEFAULT_TAG).replace(UNICODE_EXT, "")
         return Locale.forLanguageTag(tag) to tag
     }
 
@@ -87,7 +87,7 @@ object IntlBuiltins {
         val (loc, tag) = resolveLocale(r, locales); val o = optsObj(r, options)
         val style = optStr(r, o, "style", listOf("decimal", "percent", "currency", "unit"), "decimal")!!
         var currency = optStr(r, o, "currency")
-        if (currency != null && !Regex("^[A-Za-z]{3}$").matches(currency)) throw r.rangeError("Invalid currency code : $currency")
+        if (currency != null && !CURRENCY_CODE.matches(currency)) throw r.rangeError("Invalid currency code : $currency")
         if (style == "currency" && currency == null) throw r.typeError("Currency code is required with currency style.")
         currency = currency?.uppercase()
         val currencyDisplay = optStr(r, o, "currencyDisplay", listOf("code", "symbol", "narrowSymbol", "name"), "symbol")!!
@@ -269,7 +269,7 @@ object IntlBuiltins {
         val tzOpt = o?.get("timeZone", o)
         val zone: ZoneId = if (tzOpt == null || tzOpt === Undefined) ZoneId.systemDefault() else {
             val s = JS.toString(tzOpt)
-            try { if (s.equals("utc", true) || s.equals("gmt", true) || s.equals("etc/utc", true)) ZoneId.of("UTC") else if (Regex("^[+-]\\d\\d(:?\\d\\d)?$").matches(s)) ZoneId.of(s.let { if (it.length == 3) "$it:00" else if (!it.contains(':')) it.substring(0, 3) + ":" + it.substring(3) else it }) else ZoneId.of(s) }
+            try { if (s.equals("utc", true) || s.equals("gmt", true) || s.equals("etc/utc", true)) ZoneId.of("UTC") else if (TZ_OFFSET.matches(s)) ZoneId.of(s.let { if (it.length == 3) "$it:00" else if (!it.contains(':')) it.substring(0, 3) + ":" + it.substring(3) else it }) else ZoneId.of(s) }
             catch (e: Exception) { throw r.rangeError("Invalid time zone specified: $s") }
         }
         val weekday = optStr(r, o, "weekday", listOf("narrow", "short", "long"))
@@ -315,7 +315,7 @@ object IntlBuiltins {
             if (f.hour12 != null || f.hourCycle != null) {
                 val want12 = uses12h(f)
                 val has12 = pat.contains('h') || pat.contains('K')
-                if (has12 && !want12) pat = pat.replace(Regex("\\s*a"), "").replace('h', 'H').replace('K', 'H')
+                if (has12 && !want12) pat = pat.replace(AM_PM, "").replace('h', 'H').replace('K', 'H')
                 else if (!has12 && want12) pat = pat.replace('H', 'h').replace('k', 'h') + " a"
             }
             return listOf("literal" to clean(DateTimeFormatter.ofPattern(pat, f.locale).format(zdt)))
@@ -440,7 +440,7 @@ object IntlBuiltins {
             var a = a0; var b = b0
             if (ignorePunct) { a = a.filter { it.isLetterOrDigit() || it.isWhitespace() }; b = b.filter { it.isLetterOrDigit() || it.isWhitespace() } }
             if (!numeric) return Integer.signum(coll.compare(a, b))
-            val ra = Regex("\\d+|\\D+").findAll(a).map { it.value }.toList(); val rb = Regex("\\d+|\\D+").findAll(b).map { it.value }.toList()
+            val ra = NUM_RUNS.findAll(a).map { it.value }.toList(); val rb = NUM_RUNS.findAll(b).map { it.value }.toList()
             for (k in 0 until minOf(ra.size, rb.size)) {
                 val x = ra[k]; val y = rb[k]
                 val c = if (x[0].isDigit() && y[0].isDigit()) BigInteger(x).compareTo(BigInteger(y)) else Integer.signum(coll.compare(x, y))
@@ -672,10 +672,20 @@ object IntlBuiltins {
             getter(p, "language") { t, _, _ -> ls(t).loc.language }
             getter(p, "region") { t, _, _ -> ls(t).loc.country.ifEmpty { null } ?: Undefined }
             getter(p, "script") { t, _, _ -> ls(t).loc.script.ifEmpty { null } ?: Undefined }
-            getter(p, "baseName") { t, _, _ -> ls(t).tag.replace(Regex("-u-.*$"), "") }
+            getter(p, "baseName") { t, _, _ -> ls(t).tag.replace(UNICODE_EXT, "") }
             method(p, "toString", 0) { t, _, _ -> ls(t).tag }
             method(p, "maximize", 0) { t, _, _ -> t }
             method(p, "minimize", 0) { t, _, _ -> t }
         }
     }
 }
+
+private val UNICODE_EXT = Regex("-u-.*$")
+
+private val CURRENCY_CODE = Regex("^[A-Za-z]{3}$")
+
+private val TZ_OFFSET = Regex("^[+-]\\d\\d(:?\\d\\d)?$")
+
+private val AM_PM = Regex("\\s*a")
+
+private val NUM_RUNS = Regex("\\d+|\\D+")

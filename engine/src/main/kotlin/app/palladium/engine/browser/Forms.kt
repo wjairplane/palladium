@@ -23,7 +23,9 @@ object Forms {
     fun isChecked(e: Element) = e.checked ?: e.hasAttribute("checked")
 
     fun options(sel: Element) = sel.descendants().filter { it.isHtml("option") }.toList()
-    fun optionValue(o: Element) = o.getAttribute("value") ?: o.textContent.trim().replace(Regex("\\s+"), " ")
+    /** The <select> an <option> belongs to (through an <optgroup>), if any. */
+    fun selectOf(o: Element): Element? { var p = o.parent; while (p is Element) { if (p.isHtml("select")) return p; p = p.parent }; return null }
+    fun optionValue(o: Element) = o.getAttribute("value") ?: app.palladium.engine.css.Scan.collapseWs(o.textContent.trim())
     fun selectedOptions(sel: Element): List<Element> {
         val opts = options(sel)
         if (opts.isEmpty()) return emptyList()

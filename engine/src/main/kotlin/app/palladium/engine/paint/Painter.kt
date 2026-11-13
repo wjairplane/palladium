@@ -30,6 +30,18 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     // viewport culling: accumulated translation (document space) and transform nesting depth
     private var offX = 0.0; private var offY = 0.0; private var noCull = 0
     var cullMargin = 400.0
+    /**
+     * Hit testing only: nothing that cannot change which box is under ([hitX], [hitY]) (viewport coordinates) is done: no backgrounds, borders,
+     * shadows, text, images, SVG, filters, masks, outlines or scrollbars, and lines that do not reach the point are skipped. Geometry, clips,
+     * transforms, z-order and `visibility` are exactly what painting does, so the answer is the same as with a full paint.
+     */
+    var hitOnly = false
+    var hitX = 0.0; var hitY = 0.0
+    private fun lineReaches(top: Double, bottom: Double): Boolean {
+        if (!hitOnly || noCull > 0) return visibleY(top, bottom)
+        val y = opts.scrollY + hitY
+        return bottom >= y && top <= y && visibleY(top, bottom)
+    }
     private fun visibleY(top: Double, bottom: Double): Boolean {
         if (noCull > 0) return true
         val vt = opts.scrollY - cullMargin; val vb = opts.scrollY + opts.viewportH + cullMargin
@@ -37,6 +49,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     }
     private inline fun <T> shifted(dx: Double, dy: Double, f: () -> T): T { offX += dx; offY += dy; try { return f() } finally { offX -= dx; offY -= dy } }
     private var rootBgFromBody = false
+    private companion object { const val ALL = 0; const val DECORATIONS = 1; const val CONTENTS = 2 }
 
     fun paint(g: Gfx) {
         val root = tree.root ?: return
@@ -51,9 +64,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             if (body != null) { bgColor = body.style.backgroundColor; bgBox = body; rootBgFromBody = true }
         }
         val canvasW = max(opts.viewportW, root.scrollW); val canvasH = max(opts.viewportH, root.scrollH)
-        g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
-        if (bgColor != Color.TRANSPARENT) g.fillRect(0.0, 0.0, canvasW, canvasH, bgColor)
-        if (bgBox.style.backgrounds.isNotEmpty()) paintBgImages(g, bgBox.style, 0.0, 0.0, canvasW, canvasH, 0.0, 0.0, canvasW, canvasH, null, bgBox)
+        if (!hitOnly) g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
+        if (!hitOnly && bgColor != Color.TRANSPARENT) g.fillRect(0.0, 0.0, canvasW, canvasH, bgColor)
+        if (!hitOnly && bgBox.style.backgrounds.isNotEmpty()) paintBgImages(g, bgBox.style, 0.0, 0.0, canvasW, canvasH, 0.0, 0.0, canvasW, canvasH, null, bgBox)
         g.hitArea(0.0, 0.0, canvasW, canvasH, root.element)
         paintStackingContext(g, root, isRoot = true)
         g.restore()
@@ -70,22 +83,39 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private class Layer(val box: Box, val ox: Double, val oy: Double, val clips: List<DoubleArray>, val order: Int)
 
-    private fun collectLayers(sc: Box): List<Layer> {
+    /** A stacking context's layers in paint order. Valid while the scroll offsets of the scrollers it passed through are what [scrolls] says. */
+    private class Layers(val neg: List<Layer>, val zero: List<Layer>, val pos: List<Layer>, val scrollers: Array<Element>, val scrolls: DoubleArray) {
+        fun current(): Boolean { for (i in scrollers.indices) if (scrollers[i].scrollLeft != scrolls[2 * i] || scrollers[i].scrollTop != scrolls[2 * i + 1]) return false; return true }
+    }
+
+    /** Walking a whole stacking context's boxes is the costliest part of a frame and a hit test, and its result only changes with a layout or a scroll of an inner scroller: kept per tree. */
+    private fun layersOf(sc: Box): Layers {
+        (tree.paintCache[sc] as? Layers)?.let { if (it.current()) return it }
+        val els = ArrayList<Element>()
+        val layers = collectLayers(sc, els)
+        val neg = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) < 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
+        val zero = layers.filter { !(createsSC(it.box) && (it.box.style.zIndex ?: 0) != 0) }.sortedBy { it.order }
+        val pos = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) > 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
+        val r = Layers(neg, zero, pos, els.toTypedArray(), DoubleArray(els.size * 2) { if (it % 2 == 0) els[it / 2].scrollLeft else els[it / 2].scrollTop })
+        tree.paintCache[sc] = r
+        return r
+    }
+
+    private fun collectLayers(sc: Box, scrollEls: MutableList<Element>): List<Layer> {
         val out = ArrayList<Layer>()
         var order = 0
         // walk children of sc; offsets relative to sc border-box origin
         fun walk(b: Box, ox: Double, oy: Double, clips: List<DoubleArray>, scrollers: List<Pair<Box, DoubleArray>>) {
             // b's children are positioned at ox + childOffset
             val cx = ox + b.childOffsetX; val cy = oy + b.childOffsetY
-            var childClips = clips
-            var sx = 0.0; var sy = 0.0
-            val clipsHere = b is BlockBox && b.style.clipsOverflow && b !== sc
             val kids = ArrayList<Box>(b.children)
-            if (b is BlockBox) for (l in b.lines) for (f in l.fragments) if (f is AtomicFragment && f.box !in kids) kids.add(f.box)
+            if (b is BlockBox && b.lines.isNotEmpty()) {
+                val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Box, Boolean>()); seen.addAll(kids)
+                for (l in b.lines) for (f in l.fragments) if (f is AtomicFragment && seen.add(f.box)) kids.add(f.box)
+            }
             for (c in kids) {
                 if (isLayer(c)) {
                     // clips from ancestors apply unless the box escapes them via its containing block
-                    val applicable = clips.filterIndexed { i, _ -> true }
                     val useClips = if (c.style.position == "fixed") emptyList() else if (c.style.position == "absolute") filterClipsFor(c, clips, scrollers) else clips
                     val (adx, ady) = scrollAdjust(c, scrollers)
                     out.add(Layer(c, cx + adx, cy + ady, useClips, order++))
@@ -94,6 +124,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 }
                 if (c is BlockBox && c.style.clipsOverflow) {
                     val el = c.element
+                    if (el != null) scrollEls.add(el)
                     val ssx = el?.scrollLeft ?: 0.0; val ssy = el?.scrollTop ?: 0.0
                     val rect = doubleArrayOf(cx + c.x + c.relX + c.bl, cy + c.y + c.relY + c.bt, c.w - c.bl - c.br, c.h - c.bt - c.bb)
                     walk(c, cx + c.x + c.relX - ssx, cy + c.y + c.relY - ssy, clips + listOf(rect), scrollers + listOf(c to doubleArrayOf(ssx, ssy, rect[0], rect[1], rect[2], rect[3])))
@@ -147,21 +178,19 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (transformed) noCull++
         applyTransform(g, b)
         if (s.clipPath != "none") clipPathFor(b)?.let { g.clipPath(it) }
-        val cm = filterMatrix(s.filter)
-        val blur = filterBlur(s.filter)
-        val alpha = s.opacity * filterOpacity(s.filter)
-        if (alpha < 1.0 || cm != null || blur > 0 || s.masks.isNotEmpty()) { g.saveLayer(alpha, cm, blur); layer = true }
-        val layers = collectLayers(b)
-        val neg = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) < 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
-        val zero = layers.filter { !(createsSC(it.box) && (it.box.style.zIndex ?: 0) != 0) }.sortedBy { it.order }
-        val pos = layers.filter { createsSC(it.box) && (it.box.style.zIndex ?: 0) > 0 }.sortedWith(compareBy({ it.box.style.zIndex ?: 0 }, { it.order }))
+        val cm = if (hitOnly) null else filterMatrix(s.filter)
+        val blur = if (hitOnly) 0.0 else filterBlur(s.filter)
+        val alpha = if (hitOnly) 1.0 else s.opacity * filterOpacity(s.filter)   // opacity, filters and masks change pixels, not what a point hits
+        // a mask clears everything outside the border box anyway (mask-clip): clipping first keeps the layer that small (a GPU canvas sizes it by the clip)
+        if (s.masks.isNotEmpty()) g.clipRect(0.0, 0.0, b.w, b.h)
+        if (!hitOnly && (alpha < 1.0 || cm != null || blur > 0 || s.masks.isNotEmpty())) { g.saveLayer(alpha, cm, blur); layer = true }
+        val ls = layersOf(b); val neg = ls.neg; val zero = ls.zero; val pos = ls.pos
         if (!isRoot || true) paintDecorations(g, b, isRoot)
         for (l in neg) paintLayer(g, l)
         paintContents(g, b)
         for (l in zero) paintLayer(g, l)
         for (l in pos) paintLayer(g, l)
-        paintOutline(g, b)
-        if (s.masks.isNotEmpty()) applyMasks(g, b)
+        if (!hitOnly) { paintOutline(g, b); if (s.masks.isNotEmpty()) applyMasks(g, b) }
         if (layer) g.restore()
         g.restore()
         if (transformed) noCull--
@@ -201,9 +230,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     }
 
     private fun svgSize(svg: Element): Pair<Double, Double> {
-        val vb = svg.getAttribute("viewbox")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toDoubleOrNull() }
-        val w = svg.getAttribute("width")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(2) ?: 24.0
-        val h = svg.getAttribute("height")?.let { Regex("^[0-9.]+").find(it)?.value?.toDoubleOrNull() } ?: vb?.getOrNull(3) ?: 24.0
+        val vb = svg.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
+        val w = svg.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(2) ?: 24.0
+        val h = svg.getAttribute("height")?.let { Scan.leadingNumber(it)?.toDoubleFast() } ?: vb?.getOrNull(3) ?: 24.0
         return w to h
     }
 
@@ -222,7 +251,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 shifted(fx + l.box.x + l.box.relX, fy + l.box.y + l.box.relY) {
                     paintDecorations(g, l.box, false)
                     paintContents(g, l.box)
-                    paintOutline(g, l.box)
+                    if (!hitOnly) paintOutline(g, l.box)
                 }
                 g.restore()
             }
@@ -232,7 +261,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     /** Paint b's children (normal flow) with g's origin at b's border-box origin. */
     private fun paintContents(g: Gfx, b: Box) {
-        if (b is ReplacedBox) { paintReplaced(g, b); return }
+        if (b is ReplacedBox) { if (!hitOnly) paintReplaced(g, b); return }   // its box took the hit in paintDecorations
         if (b !is BlockBox) return
         val s = b.style
         var scrolledBy: Element? = null
@@ -248,26 +277,53 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         }
         g.translate(b.childOffsetX, b.childOffsetY)
         offX += b.childOffsetX; offY += b.childOffsetY
-        b.marker?.let { paintMarker(g, b, it) }
+        if (!hitOnly) b.marker?.let { paintMarker(g, b, it) }
         if (b.inlineContent || b.lines.isNotEmpty()) paintLines(g, b)
-        // floats & blocks
+        // blocks in order, then floats (CSS 2.1 Appendix E: block backgrounds, then floats: a later paragraph's box must not cover an earlier float, nor
+        // for taps), and the rows of a table before their cells (a row spanned by an earlier row's cell must not cover that cell)
+        var later: ArrayList<() -> Unit>? = null
+        fun later(f: () -> Unit) { (later ?: ArrayList<() -> Unit>().also { later = it }).add(f) }
+        val layeredRows = (b.kind == Kind.TABLE_ROW_GROUP || b.kind == Kind.TABLE) && b.children.count { it is BlockBox && it.kind == Kind.TABLE_ROW && !isLayer(it) } > 1
         for (c in b.children) {
             if (isLayer(c)) continue
             when {
                 c is InlineBox || c is TextBox || c is BreakBox -> {}
-                c.isFloat -> paintAtomic(g, c)
+                c.isFloat -> if (b !== floatsAfter) later { paintAtomic(g, c) }
                 c is BlockBox && c.inlineLevel -> {} // painted via lines
                 c is ReplacedBox && c.inlineLevel && !c.isFloat -> {}
+                layeredRows && c is BlockBox && c.kind == Kind.TABLE_ROW -> paintBlock(g, c, DECORATIONS)
+                // floats in a block's inline content (the anonymous block that holds a thumbnail, a paragraph with a floated image) also come after the blocks that follow
+                c is BlockBox && c.inlineContent && !c.style.clipsOverflow && floatsOf(c).isNotEmpty() -> { val saved = floatsAfter; floatsAfter = c; paintBlock(g, c); floatsAfter = saved; later { paintFloatsOf(g, c) } }
                 else -> paintBlock(g, c)
             }
         }
+        if (layeredRows) for (c in b.children) if (!isLayer(c) && c is BlockBox && c.kind == Kind.TABLE_ROW && !c.isFloat) paintBlock(g, c, CONTENTS)
+        later?.forEach { it() }
         // floats nested in inline content
-        if (b.inlineContent) for (c in floatsInInline(b)) if (!isLayer(c)) paintAtomic(g, c)
+        if (b.inlineContent && b !== floatsAfter) for (c in floatsInInline(b)) if (!isLayer(c)) paintAtomic(g, c)
         g.restore()
         offX -= b.childOffsetX; offY -= b.childOffsetY
         scrolledBy?.let { offX += it.scrollLeft; offY += it.scrollTop }
-        paintScrollbars(g, b)
+        if (!hitOnly) paintScrollbars(g, b)
     }
+
+    /** The block whose inline-level floats [paintContents] leaves out because its parent paints them after the following blocks. */
+    private var floatsAfter: Box? = null
+    /** Those floats, with g at the parent's content origin. */
+    private fun paintFloatsOf(g: Gfx, c: BlockBox) {
+        val top = offY + c.y + c.relY
+        if (!visibleY(top - 200, top + max(c.h, c.scrollH) + 200)) return
+        g.save()
+        g.translate(c.x + c.relX, c.y + c.relY)
+        shifted(c.x + c.relX, c.y + c.relY) {
+            g.translate(c.childOffsetX, c.childOffsetY); offX += c.childOffsetX; offY += c.childOffsetY
+            for (f in floatsOf(c)) paintAtomic(g, f)
+            offX -= c.childOffsetX; offY -= c.childOffsetY
+        }
+        g.restore()
+    }
+    /** The floats [paintContents] paints for [c]: its own float children, then the ones inside its inline boxes. */
+    private fun floatsOf(c: BlockBox): List<Box> = c.children.filter { it.isFloat && !isLayer(it) } + floatsInInline(c).filter { !isLayer(it) }
 
     private fun floatsInInline(b: Box): List<Box> {
         val out = ArrayList<Box>()
@@ -276,16 +332,16 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         return out
     }
 
-    private fun paintBlock(g: Gfx, c: Box) {
+    /** [part]: [DECORATIONS] and [CONTENTS] paint a table row in two steps (see [paintContents]); [ALL] is everything at once. */
+    private fun paintBlock(g: Gfx, c: Box, part: Int = ALL) {
         val top = offY + c.y + c.relY
         val extent = max(c.h, (c as? BlockBox)?.scrollH ?: 0.0)
         if (!visibleY(top - 200, top + extent + 200) && !(c is BlockBox && hasOverflowingDescendants(c))) return
         g.save()
         g.translate(c.x + c.relX, c.y + c.relY)
         shifted(c.x + c.relX, c.y + c.relY) {
-            paintDecorations(g, c, false)
-            paintContents(g, c)
-            paintOutline(g, c)
+            if (part != CONTENTS) paintDecorations(g, c, false)
+            if (part != DECORATIONS) { paintContents(g, c); if (!hitOnly) paintOutline(g, c) }
         }
         g.restore()
     }
@@ -302,7 +358,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         shifted(c.x + c.relX, c.y + c.relY) {
             paintDecorations(g, c, false)
             paintContents(g, c)
-            paintOutline(g, c)
+            if (!hitOnly) paintOutline(g, c)
         }
         g.restore()
     }
@@ -311,7 +367,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     private fun paintLines(g: Gfx, b: BlockBox) {
         val clipTop = opts.scrollY - 2000; val clipBottom = opts.scrollY + opts.viewportH + 2000
         for (line in b.lines) {
-            if (!visibleY(offY + line.y - 50, offY + line.y + line.height + 50)) continue
+            if (!lineReaches(offY + line.y - 50, offY + line.y + line.height + 50)) continue
             for (f in line.fragments) {
                 when (f) {
                     is InlineEdgeFragment -> paintInlineEdge(g, f)
@@ -327,8 +383,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val b = f.box; val s = b.style
         val x = f.x + (if (f.first) b.ml else 0.0)
         val w = f.w - (if (f.first) b.ml else 0.0) - (if (f.last) b.mr else 0.0)
-        g.hitArea(x, f.y, w, f.h, b.element)
-        if (s.visibility != "visible") return
+        if (s.visibility == "visible") g.hitArea(x, f.y, w, f.h, b.element)   // hidden boxes take no taps (Wikipedia's invisible full-screen menu mask)
+        if (s.visibility != "visible" || hitOnly) return
         val radii = radiiFor(s, w, f.h)
         for (sh in s.boxShadow) if (!sh.inset) g.drawShadow(PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), sh.color, sh.blur)
         if (s.backgroundColor != Color.TRANSPARENT) g.fillPath(PathData().rrect(x, f.y, w, f.h, radii), Paint.Solid(s.backgroundColor))
@@ -353,8 +409,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintText(g: Gfx, f: TextFragment) {
         val s = f.style
-        g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
-        if (s.visibility != "visible") return
+        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
+        if (s.visibility != "visible" || hitOnly) return
         val font = fontOf(s)
         val baseline = f.y + f.ascent
         val color = s.webkitTextFillColor ?: s.color
@@ -440,8 +496,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintDecorations(g: Gfx, b: Box, isRoot: Boolean) {
         val s = b.style
-        g.hitArea(0.0, 0.0, b.w, b.h, b.element ?: (b.parent?.element))
-        if (b is InlineBox || b is TextBox) return
+        if (s.visibility == "visible") g.hitArea(0.0, 0.0, b.w, b.h, b.element ?: (b.parent?.element))
+        if (b is InlineBox || b is TextBox || hitOnly) return
         if (s.visibility != "visible") return
         val w = b.w; val h = b.h
         if (b is BlockBox && b.kind == Kind.TABLE_CELL && b.style.emptyCells == "hide" && b.children.isEmpty()) return
@@ -625,7 +681,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             "linear-gradient" -> {
                 var angle = gr.angleDeg
                 gr.toCorner?.let { c ->
-                    val parts = c.split(Regex("\\s+")).toSet()
+                    val parts = Scan.words(c).toSet()
                     angle = when {
                         parts == setOf("top") -> 0.0; parts == setOf("right") -> 90.0; parts == setOf("bottom") -> 180.0; parts == setOf("left") -> 270.0
                         else -> {
@@ -725,10 +781,10 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         g.concat(m[0], m[1], m[2], m[3], m[4], m[5])
     }
 
-    private fun filterFns(f: String): List<Pair<String, String>> = if (f == "none") emptyList() else Regex("([a-z-]+)\\(([^)]*)\\)").findAll(f).map { it.groupValues[1] to it.groupValues[2].trim() }.toList()
-    private fun amount(v: String, def: Double): Double = if (v.isEmpty()) def else if (v.endsWith("%")) (v.dropLast(1).toDoubleOrNull() ?: def * 100) / 100 else v.toDoubleOrNull() ?: def
+    private fun filterFns(f: String): List<Pair<String, String>> = if (f == "none") emptyList() else Scan.calls(f, dash = true).map { it.name to it.args.trim() }.toList()
+    private fun amount(v: String, def: Double): Double = if (v.isEmpty()) def else if (v.endsWith("%")) (v.dropLast(1).toDoubleFast() ?: def * 100) / 100 else v.toDoubleFast() ?: def
     private fun filterOpacity(f: String): Double = filterFns(f).filter { it.first == "opacity" }.fold(1.0) { acc, p -> acc * amount(p.second, 1.0).coerceIn(0.0, 1.0) }
-    private fun filterBlur(f: String): Double = filterFns(f).firstOrNull { it.first == "blur" }?.second?.removeSuffix("px")?.toDoubleOrNull() ?: 0.0
+    private fun filterBlur(f: String): Double = filterFns(f).firstOrNull { it.first == "blur" }?.second?.removeSuffix("px")?.toDoubleFast() ?: 0.0
     private fun filterMatrix(f: String): FloatArray? {
         var m: FloatArray? = null
         fun mul(n: FloatArray) {
@@ -748,7 +804,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 "invert" -> { val v = amount(arg, 1.0).coerceIn(0.0, 1.0).toFloat(); val k = 1 - 2 * v; mul(floatArrayOf(k, 0f, 0f, 0f, v * 255, 0f, k, 0f, 0f, v * 255, 0f, 0f, k, 0f, v * 255, 0f, 0f, 0f, 1f, 0f)) }
                 "saturate" -> { val v = amount(arg, 1.0).toFloat()
                     mul(floatArrayOf(0.213f + 0.787f * v, 0.715f - 0.715f * v, 0.072f - 0.072f * v, 0f, 0f, 0.213f - 0.213f * v, 0.715f + 0.285f * v, 0.072f - 0.072f * v, 0f, 0f, 0.213f - 0.213f * v, 0.715f - 0.715f * v, 0.072f + 0.928f * v, 0f, 0f, 0f, 0f, 0f, 1f, 0f)) }
-                "hue-rotate" -> { val a = Math.toRadians(arg.removeSuffix("deg").toDoubleOrNull() ?: 0.0); val c = cos(a).toFloat(); val s = sin(a).toFloat()
+                "hue-rotate" -> { val a = Math.toRadians(arg.removeSuffix("deg").toDoubleFast() ?: 0.0); val c = cos(a).toFloat(); val s = sin(a).toFloat()
                     mul(floatArrayOf(0.213f + c * 0.787f - s * 0.213f, 0.715f - c * 0.715f - s * 0.715f, 0.072f - c * 0.072f + s * 0.928f, 0f, 0f, 0.213f - c * 0.213f + s * 0.143f, 0.715f + c * 0.285f + s * 0.140f, 0.072f - c * 0.072f - s * 0.283f, 0f, 0f, 0.213f - c * 0.213f - s * 0.787f, 0.715f - c * 0.715f + s * 0.715f, 0.072f + c * 0.928f + s * 0.072f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)) }
             }
         }
@@ -797,7 +853,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             ReplacedKind.CANVAS -> { val c = host.canvas(e!!); if (c != null) { val sz = g.imageSize(c) ?: return; g.drawImage(c, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) } }
             ReplacedKind.VIDEO -> {
                 val poster = e?.getAttribute("poster")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }
-                if (poster != null) { val sz = g.imageSize(poster)!!; drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) } }
+                val psz = poster?.let { g.imageSize(it) }   // null for a Gfx that cannot size images (hit testing) or a handle it does not know
+                if (poster != null && psz != null) { val sz = psz; drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) } }
                 else g.fillRect(cx, cy, cw, ch, Color.BLACK)
                 val tri = PathData().moveTo(cx + cw / 2 - 12, cy + ch / 2 - 15).lineTo(cx + cw / 2 + 16, cy + ch / 2).lineTo(cx + cw / 2 - 12, cy + ch / 2 + 15).close()
                 g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
@@ -808,9 +865,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             ReplacedKind.TEXTAREA -> paintTextArea(g, r)
             ReplacedKind.SELECT -> paintSelect(g, r)
             ReplacedKind.PROGRESS, ReplacedKind.METER -> {
-                val v = e?.getAttribute("value")?.toDoubleOrNull()
-                val max = e?.getAttribute("max")?.toDoubleOrNull() ?: 1.0
-                val mn = if (r.kind == ReplacedKind.METER) e?.getAttribute("min")?.toDoubleOrNull() ?: 0.0 else 0.0
+                val v = e?.getAttribute("value")?.toDoubleFast()
+                val max = e?.getAttribute("max")?.toDoubleFast() ?: 1.0
+                val mn = if (r.kind == ReplacedKind.METER) e?.getAttribute("min")?.toDoubleFast() ?: 0.0 else 0.0
                 val frac = if (v == null) 0.0 else ((v - mn) / (max - mn)).coerceIn(0.0, 1.0)
                 val rad = DoubleArray(8) { ch / 2 }
                 g.fillPath(PathData().rrect(cx, cy, cw, ch, rad), Paint.Solid(0xFFE6E6E6.toInt()))
@@ -862,8 +919,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 if (checked) g.fillPath(PathData().ellipse(x, y, sz / 4, sz / 4), Paint.Solid(accent(s)))
             }
             "range" -> {
-                val min = e.getAttribute("min")?.toDoubleOrNull() ?: 0.0; val max = e.getAttribute("max")?.toDoubleOrNull() ?: 100.0
-                val v = (e.formValue ?: e.getAttribute("value"))?.toDoubleOrNull() ?: ((min + max) / 2)
+                val min = e.getAttribute("min")?.toDoubleFast() ?: 0.0; val max = e.getAttribute("max")?.toDoubleFast() ?: 100.0
+                val v = (e.formValue ?: e.getAttribute("value"))?.toDoubleFast() ?: ((min + max) / 2)
                 val f = ((v - min) / (max - min)).coerceIn(0.0, 1.0)
                 val ty = cy + ch / 2
                 g.fillPath(PathData().rrect(cx, ty - 2, cw, 4.0, DoubleArray(8) { 2.0 }), Paint.Solid(0xFFD0D0D0.toInt()))
@@ -872,7 +929,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             }
             "color" -> { g.fillRect(cx + 2, cy + 2, cw - 4, ch - 4, Color.parse(e.formValue ?: e.getAttribute("value") ?: "#000000") ?: Color.BLACK) }
             "button", "submit", "reset", "image" -> {
-                if (type == "image") { val src = e.getAttribute("src")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }; if (src != null) { val sz = g.imageSize(src)!!; g.drawImage(src, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) }; return }
+                if (type == "image") { val src = e.getAttribute("src")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }; if (src != null) { val sz = g.imageSize(src); if (sz != null) g.drawImage(src, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) }; return }
                 val label = e.getAttribute("value") ?: when (type) { "submit" -> "Submit"; "reset" -> "Reset"; else -> "" }
                 val tw = measurer.width(label, font)
                 g.save(); g.clipRect(r.bl, r.bt, r.w - r.bl - r.br, r.h - r.bt - r.bb)
@@ -949,7 +1006,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             g.restore(); return
         }
         val idx = e.selectedIndex ?: opts2.indexOfFirst { it.hasAttribute("selected") }.let { if (it < 0) 0 else it }
-        val label = opts2.getOrNull(idx)?.textContent?.trim()?.replace(Regex("\\s+"), " ") ?: ""
+        val label = opts2.getOrNull(idx)?.textContent?.trim()?.let { Scan.collapseWs(it) } ?: ""
         g.save(); g.clipRect(cx, cy, cw - 16, ch)
         g.drawText(label, cx + 4, cy + (ch - (measurer.ascent(font) + measurer.descent(font))) / 2 + measurer.ascent(font), font, s.color)
         g.restore()

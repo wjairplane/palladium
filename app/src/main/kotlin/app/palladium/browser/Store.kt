@@ -15,6 +15,8 @@ class Store(ctx: Context) {
     var searchEngine: String get() = prefs.getString("search", "https://html.duckduckgo.com/html/?q=%s")!!; set(v) = prefs.edit().putString("search", v).apply()
     var javascript: Boolean get() = prefs.getBoolean("js", false); set(v) = prefs.edit().putBoolean("js", v).apply()
     var darkMode: Boolean get() = prefs.getBoolean("dark", false); set(v) = prefs.edit().putBoolean("dark", v).apply()
+    /** Profile slow page loads into the diagnostics log (on by default: the CI builds are for testing). */
+    var profiler: Boolean get() = prefs.getBoolean("profiler", true); set(v) = prefs.edit().putBoolean("profiler", v).apply()
     var desktopMode: Boolean get() = prefs.getBoolean("desktop", false); set(v) = prefs.edit().putBoolean("desktop", v).apply()
 
     fun bookmarks(): List<Bookmark> = arr("bookmarks").map { Bookmark(it.getString("u"), it.optString("t")) }

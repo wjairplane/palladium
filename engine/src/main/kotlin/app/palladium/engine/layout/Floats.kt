@@ -4,7 +4,9 @@ class FloatRect(val x: Double, val y: Double, val w: Double, val h: Double, val 
 
 /** Float state of one block formatting context; coordinates are in the BFC root's content-box space. */
 class FloatCtx {
-    val floats = ArrayList<FloatRect>()
+    // most block formatting contexts never see a float: no list until one is placed
+    private var list: ArrayList<FloatRect>? = null
+    val floats: List<FloatRect> get() = list ?: emptyList()
     fun isEmpty() = floats.isEmpty()
 
     /** Left edge available (>= base) for a band [y, y+h). */
@@ -36,7 +38,7 @@ class FloatCtx {
             val l = leftEdge(y, h, leftBase); val r = rightEdge(y, h, rightBase)
             if (r - l >= w - 0.01 || (floats.none { it.y < y + h && it.y + it.h > y })) {
                 val x = if (left) l else r - w
-                val fr = FloatRect(x, y, w, h, left, box); floats.add(fr); return fr
+                val fr = FloatRect(x, y, w, h, left, box); (list ?: ArrayList<FloatRect>().also { list = it }).add(fr); return fr
             }
             y = nextEdge(y) ?: (y + 1)
         }

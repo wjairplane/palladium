@@ -2,7 +2,20 @@ package app.palladium.engine.layout
 
 import app.palladium.engine.css.ComputedStyle
 
-fun fontOf(s: ComputedStyle) = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, s.fontStyle == "italic" || s.fontStyle.startsWith("oblique"), s.fontVariant == "small-caps")
+/**
+ * The style's font. Layout asks for it per word and line, and the result keys the measurers' caches: one shared instance per
+ * distinct font (interned), remembered on the style while its font properties stay the same, so lookups compare by identity.
+ */
+fun fontOf(s: ComputedStyle): FontSpec {
+    val italic = s.fontStyle == "italic" || s.fontStyle.startsWith("oblique"); val smallCaps = s.fontVariant == "small-caps"
+    s.fontMemo?.let { if (s.fontMemoFamilies === s.fontFamily && it.size == s.fontSize && it.weight == s.fontWeight && it.italic == italic && it.smallCaps == smallCaps) return it }
+    val f = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, italic, smallCaps)
+    if (internedFonts.size > 4000) internedFonts.clear()
+    val shared = internedFonts.putIfAbsent(f, f) ?: f
+    s.fontMemo = shared; s.fontMemoFamilies = s.fontFamily
+    return shared
+}
+private val internedFonts = java.util.concurrent.ConcurrentHashMap<FontSpec, FontSpec>()
 
 object TextUtil {
     fun transform(t: String, mode: String): String = when (mode) {
@@ -22,8 +35,24 @@ object TextUtil {
     private fun isCjk(c: Int) = c in 0x2E80..0x9FFF || c in 0xAC00..0xD7AF || c in 0xF900..0xFAFF || c in 0xFF00..0xFFEF || c in 0x20000..0x2FFFF || c in 0x3040..0x30FF
     private fun noBreakBefore(c: Int) = c in "、。，．：；！？）」』】〕〉》ー々ぁぃぅぇぉっゃゅょゎ".map { it.code }
 
+    private class Cached(val text: String, val ws: String, val wordBreak: String, val overflowWrap: String, val pieces: List<Piece>)
+    /** A direct-mapped cache: every layout of a page splits the same texts again (the lists are never changed, so threads may share them). */
+    private val cache = arrayOfNulls<Cached>(4096)
+    fun clearCache() { java.util.Arrays.fill(cache, null) }
+
     /** Split into pieces honoring white-space mode. Collapsible spaces become single " " pieces. */
     fun pieces(text: String, ws: String, wordBreak: String, overflowWrap: String): List<Piece> {
+        if (text.length > 2000) return split(text, ws, wordBreak, overflowWrap)
+        val slot = ((text.hashCode() * 31 + ws.hashCode()) * 31 + wordBreak.hashCode()) * 31 + overflowWrap.hashCode()
+        val i = (slot xor (slot ushr 15)) and 4095
+        val c = cache[i]
+        if (c != null && c.text == text && c.ws == ws && c.wordBreak == wordBreak && c.overflowWrap == overflowWrap) return c.pieces
+        val r = split(text, ws, wordBreak, overflowWrap)
+        cache[i] = Cached(text, ws, wordBreak, overflowWrap, r)
+        return r
+    }
+
+    private fun split(text: String, ws: String, wordBreak: String, overflowWrap: String): List<Piece> {
         val out = ArrayList<Piece>()
         val preserveSp = preservesSpaces(ws); val preserveNl = preservesNewlines(ws); val wrap = wraps(ws)
         val sb = StringBuilder()

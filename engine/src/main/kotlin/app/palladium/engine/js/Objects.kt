@@ -356,7 +356,11 @@ class JSBoxed(proto: JSObject?, val value: Any?) : JSObject(proto) {
 }
 
 /** Error instances carry a [[ErrorData]] slot. */
-class JSError(proto: JSObject?) : JSObject(proto) { override val className get() = "Error" }
+class JSError(proto: JSObject?) : JSObject(proto) {
+    override val className get() = "Error"
+    /** Where it was created (innermost first), for error reports and `stack`. */
+    var trace: List<StackLine> = emptyList()
+}
 
 /** Arguments exotic object (unmapped). */
 class JSArguments(proto: JSObject?) : JSObject(proto) { override val className get() = "Arguments" }

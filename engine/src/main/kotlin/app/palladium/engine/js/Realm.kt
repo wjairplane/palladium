@@ -12,6 +12,7 @@ fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 /** A JavaScript realm: global object, intrinsics, job queue. */
 class Realm {
     companion object {
+        const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
@@ -20,6 +21,8 @@ class Realm {
     }
 
     val vm = VM(this)
+    /** Per-realm lazily made intrinsics of builtin objects (never keep these in static maps keyed by the realm: see StringBuiltins). */
+    internal val slots = HashMap<String, Any>()
 
     // ---- intrinsics
     val objectProto = JSObject(null)
@@ -77,7 +80,8 @@ class Realm {
 
     // ---- job queue
     val microtasks = ArrayDeque<() -> Unit>()
-    var onUnhandledRejection: ((Any?) -> Unit)? = null
+    /** (promise, reason) for each rejection still unhandled when the host checks ([PromiseOps.checkUnhandled]). */
+    var onUnhandledRejection: ((JSObject, Any?) -> Unit)? = null
     var hostImport: ((String, String) -> JSObject)? = null
     var hostImportMeta: ((String) -> JSObject)? = null
     var console: ((String, String) -> Unit)? = null
@@ -91,8 +95,14 @@ class Realm {
     fun makeError(proto: JSObject, msg: String): JSObject {
         val e = JSError(proto)
         e.defineData("message", msg, PWC)
-        e.defineData("stack", "${(JS.getSimple(proto, "name") as? String) ?: "Error"}: $msg\n    at <anonymous>", PWC)
+        setStack(e, "${(JS.getSimple(proto, "name") as? String) ?: "Error"}: $msg")
         return e
+    }
+    /** `stack` as V8 writes it: [head], then one "    at fn (file:line:col)" line per frame. */
+    fun setStack(e: JSObject, head: String) {
+        val t = vm.jsStack()
+        if (e is JSError) e.trace = t
+        e.defineData("stack", head + if (t.isEmpty()) "\n    at <anonymous>" else t.joinToString("") { "\n    at $it" }, PWC)
     }
     fun makeException(proto: JSObject, msg: String) = JSException(makeError(proto, msg))
     fun typeError(msg: String) = makeException(typeErrorProto, msg)
@@ -246,21 +256,64 @@ class Realm {
         while (microtasks.isNotEmpty() && n++ < limit) {
             val job = microtasks.removeFirst()
             val prev = enter(this)
-            try { job() } catch (e: JSException) { reportError(e.value) } finally { leave(prev) }
+            try {
+                if (n and 15 == 0) checkInterrupt()
+                isolate { job() }
+            } catch (e: ScriptTerminated) { microtasks.clear(); throw e }   // a killed promise chain must not restart on the next drain
+            finally { leave(prev) }
         }
     }
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
     @Volatile var interrupted = false
     @Volatile var deadlineNanos = 0L
-    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000 }
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
+    /** A deadline [excludeTime] never moves past (the page's load deadline); 0 = none. */
+    @Volatile var hardDeadlineNanos = 0L
+    private var layoutCredit = 0L
+    /**
+     * Engine work a script forced (a synchronous layout of a long page can take seconds on a phone) doesn't count against its
+     * budget, up to three times the budget (at most [LAYOUT_CREDIT_NANOS]: three 3 s layouts on a slow phone), so a loop that forces layouts still ends.
+     */
+    fun excludeTime(nanos: Long) {
+        val d = deadlineNanos
+        if (d == 0L || nanos <= 0) return
+        val add = minOf(nanos, layoutCredit); layoutCredit -= add
+        val h = hardDeadlineNanos
+        deadlineNanos = if (h != 0L && d + add - h > 0) maxOf(d, h) else d + add
+    }
     fun clearBudget() { deadlineNanos = 0L }
+    private var pollCount = 0
+    /** Amortized [checkInterrupt] for native loops that run no script (array methods, regex matching). */
+    fun poll() { if ((++pollCount and 0x3FF) == 0) checkInterrupt() }
+    /** Wall-clock source for `Date`; the page's script runner swaps in one that also counts skipped virtual time. */
+    @JvmField var currentTimeMillis: () -> Double = { System.currentTimeMillis().toDouble() }
+    private val created = System.nanoTime()
+    /** The page's monotonic clock in ms (`performance.now()`, `Event.timeStamp`, animation frame and observer times); the script runner swaps in its timers' clock. */
+    @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
         val d = deadlineNanos
-        if (d != 0L && System.nanoTime() - d > 0) throw ScriptTerminated("script ran too long")
+        if (d != 0L && System.nanoTime() - d > 0) {   // say where, so a phone log shows which loop it was
+            val at = vm.jsStack(3).joinToString(" < ") { l -> (if (l.fn.isEmpty()) "" else l.fn + " ") + (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}" }
+            throw ScriptTerminated("script ran too long" + if (at.isEmpty()) "" else " (at $at)")
+        }
     }
     var errorReporter: ((Any?) -> Unit)? = null
     fun reportError(v: Any?) { errorReporter?.invoke(v) ?: System.err.println("Uncaught ${JSException.describe(v)}") }
+    /** Told about engine faults (Kotlin exceptions from running script) that [isolate] kept from ending the whole task. */
+    var internalErrorReporter: ((Throwable) -> Unit)? = null
+    fun reportInternal(e: Throwable) { internalErrorReporter?.invoke(e) ?: System.err.println("Engine fault in script: $e") }
+    /**
+     * Run one callback among several (an event listener, a microtask, an observer callback): an uncaught JS error is reported,
+     * and so is an engine fault, so the callbacks after it still run. Termination and out of memory still end the whole task.
+     */
+    inline fun isolate(body: () -> Unit) {
+        try { body() }
+        catch (e: JSException) { reportError(e.value) }
+        catch (e: ScriptTerminated) { throw e }
+        catch (e: OutOfMemoryError) { throw e }
+        catch (e: Throwable) { reportInternal(e) }
+    }
 
     /** Await semantics: resolve value as promise then call back. */
     fun awaitValue(v: Any?, onOk: (Any?) -> Unit, onErr: (Any?) -> Unit) = promiseOps.awaitValue(v, onOk, onErr)
@@ -296,15 +349,51 @@ class Realm {
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
         try {
-            val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
-            val an = Analyzer(prog); an.run()
-            val code = try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+            val code = CompiledScripts.get(fileName, src) {
+                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+                val an = Analyzer(prog); an.run()
+                try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+            }
             return vm.runProgram(code, global)
         } finally { leave(prev) }
     }
 
     /** Compile and run, reporting uncaught exceptions instead of throwing. Runs microtasks after. */
     fun runScript(src: String, fileName: String = "script"): Any? {
-        try { return evalScript(src, fileName) } catch (e: JSException) { reportError(e.value); return Undefined } finally { runMicrotasks() }
+        val v = try { evalScript(src, fileName) } catch (e: JSException) { reportError(e.value); Undefined } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        runMicrotasks()
+        return v
     }
+}
+
+/**
+ * Compiled scripts kept for the session, by file name and source: the same library on the next page (a site's framework bundle,
+ * Wikipedia's startup module) or the page loaded again isn't parsed and compiled again. Compiled code holds no realm state (a
+ * tagged template's object is per realm), so pages share it. Small scripts and ones that call eval aren't kept; bounded by
+ * [MAX_CHARS] of source, least recently used first out.
+ */
+object CompiledScripts {
+    const val MIN_CHARS = 4096
+    var MAX_CHARS = 3_000_000L
+    private class Key(val name: String, val src: String) {
+        override fun hashCode() = name.hashCode() * 31 + src.hashCode()
+        override fun equals(other: Any?) = other is Key && other.src.length == src.length && other.name == name && other.src == src
+    }
+    private val map = LinkedHashMap<Key, FunctionCode>(16, 0.75f, true)
+    private var chars = 0L
+    @Volatile var hits = 0; private set
+
+    fun get(name: String, src: String, compile: () -> FunctionCode): FunctionCode {
+        if (src.length < MIN_CHARS || src.length > MAX_CHARS / 4 || src.contains("eval(")) return compile()
+        val k = Key(name, src)
+        synchronized(this) { map[k]?.let { hits++; return it } }
+        val code = compile()
+        synchronized(this) {
+            if (map.put(k, code) == null) chars += src.length
+            val it = map.entries.iterator()
+            while (chars > MAX_CHARS && it.hasNext()) { chars -= it.next().key.src.length; it.remove() }
+        }
+        return code
+    }
+    fun clear() = synchronized(this) { map.clear(); chars = 0 }
 }
