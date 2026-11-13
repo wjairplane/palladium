@@ -519,6 +519,11 @@ object Html {
         val d = Document(); d.url = url
         val p = HtmlParser(src, d, scripting); p.parse(); return d to p
     }
+    /** The text of [src] as the content of a `<textarea>` or `<title>` (RCDATA: character references are decoded, tags are not). */
+    fun rcdataText(src: String, tag: String): String {
+        val tmp = parse("<!doctype html><html><body><$tag>$src")
+        return tmp.body?.descendants()?.firstOrNull { it.isHtml(tag) }?.textContent ?: ""
+    }
     /** Parse markup into detached nodes; its `<script>`s are marked already started, so inserting them never runs them (as with innerHTML). */
     fun fragment(src: String): List<Node> {
         val tmp = parse("<!doctype html><html><body>" + src)

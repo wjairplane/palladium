@@ -20,6 +20,8 @@ interface Platform {
 
 class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** The document's URL (what `location` shows); history.pushState and fragment changes update it from the script thread. */
+    /** This page's `sessionStorage` (by origin); a tab gives its pages one shared set, so it survives navigation within the tab. `localStorage` is [HttpClient.storage]. */
+    var sessionStorage = app.palladium.engine.net.WebStorage()
     @Volatile var url: String = "about:blank"
     /** Identifies this document in a tab's history (entries of one document are traversed without reloading). */
     val id = nextId.incrementAndGet()

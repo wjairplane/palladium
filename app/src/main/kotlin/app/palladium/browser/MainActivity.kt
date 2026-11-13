@@ -294,6 +294,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     private fun closeTab(t: Tab) {
         val i = tabs.indexOf(t)
         tabs.remove(t); t.close()
+        if (t.private && tabs.none { it.private }) privateHttp.storage.clear()   // the last private tab is gone: so is what its pages stored
         if (tabs.isEmpty()) newTab(store.homePage)
         else if (current === t) selectTab(tabs[minOf(i, tabs.size - 1)])
         updateChrome()
@@ -367,12 +368,12 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     private fun showSettings() {
         val engines = listOf("DuckDuckGo (HTML)" to "https://html.duckduckgo.com/html/?q=%s", "DuckDuckGo Lite" to "https://lite.duckduckgo.com/lite/?q=%s", "Google" to "https://www.google.com/search?q=%s", "Bing" to "https://www.bing.com/search?q=%s", "Wikipedia" to "https://en.m.wikipedia.org/w/index.php?search=%s", "Startpage" to "https://www.startpage.com/do/search?q=%s")
-        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies", "Clear cache", "Diagnostics log", "Profile slow loads: " + (if (store.profiler) "on" else "off"), "About")
+        val opts = engines.map { "Search: " + it.first }.toTypedArray() + arrayOf("Set home page to current", "Clear cookies and site data", "Clear cache", "Diagnostics log", "Profile slow loads: " + (if (store.profiler) "on" else "off"), "About")
         AlertDialog.Builder(this).setTitle("Settings").setItems(opts) { _, i ->
             when {
                 i < engines.size -> { store.searchEngine = engines[i].second; for (t in tabs) t.searchTemplate = store.searchEngine; toast("Search engine: ${engines[i].first}") }
                 i == engines.size -> current?.let { store.homePage = it.url; toast("Home page set") }
-                i == engines.size + 1 -> { cookies.clear(); toast("Cookies cleared") }
+                i == engines.size + 1 -> { cookies.clear(); http.storage.clear(); toast("Cookies and site data cleared") }
                 i == engines.size + 2 -> { http.clearCache(); toast("Cache cleared") }
                 i == engines.size + 3 -> CrashReporter.show(this, "Diagnostics log", platform.recentLog().ifEmpty { "(empty)" })
                 i == engines.size + 4 -> { store.profiler = !store.profiler; Profiler.enabled = store.profiler; toast("Profiling slow loads " + (if (store.profiler) "on" else "off")) }
