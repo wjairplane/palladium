@@ -184,8 +184,40 @@ object DomBindings {
         accessor(elementProto, "checked", { t, _, _ -> el(t).let { e -> if (e.isHtml("input")) Forms.isChecked(e) else Undefined } }) { t, a, _ ->
             el(t).let { e -> if (e.isHtml("input")) e.checked = JS.toBoolean(a.arg(0)) else (t as JSObject).defineData("checked", a.arg(0), PWEC) }; Undefined
         }
-        accessor(elementProto, "value", { t, _, _ -> el(t).let { e -> if (e.isHtml("input", "textarea")) Forms.value(e) else Undefined } }) { t, a, _ ->
-            el(t).let { e -> if (e.isHtml("input", "textarea")) e.formValue = str(a.arg(0)) else (t as JSObject).defineData("value", a.arg(0), PWEC) }; Undefined
+        accessor(elementProto, "value", { t, _, _ -> el(t).let { e -> if (e.isHtml("input", "textarea", "select")) Forms.value(e) else if (e.isHtml("option")) Forms.optionValue(e) else Undefined } }) { t, a, _ ->
+            el(t).let { e ->
+                when {
+                    e.isHtml("input", "textarea") -> e.formValue = str(a.arg(0))
+                    e.isHtml("select") -> { val v = str(a.arg(0)); e.selectedIndex = Forms.options(e).indexOfFirst { Forms.optionValue(it) == v }; e.document?.mutated(e) }   // no match: nothing selected (-1)
+                    e.isHtml("option") -> e.setAttribute("value", str(a.arg(0)))
+                    else -> (t as JSObject).defineData("value", a.arg(0), PWEC)
+                }
+            }; Undefined
+        }
+        // <select> and <option>: the option list and which ones are chosen (React's select handling reads `options` and writes `selected`)
+        getter(elementProto, "options") { t, _, _ -> el(t).let { e -> if (e.isHtml("select")) list(Forms.options(e)) else Undefined } }
+        getter(elementProto, "selectedOptions") { t, _, _ -> el(t).let { e -> if (e.isHtml("select")) list(Forms.selectedOptions(e)) else Undefined } }
+        accessor(elementProto, "selectedIndex", { t, _, _ -> el(t).let { e -> if (e.isHtml("select")) Forms.selectedOptions(e).firstOrNull()?.let { Forms.options(e).indexOf(it).toDouble() } ?: -1.0 else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("select")) { e.selectedIndex = JS.toNumber(a.arg(0)).let { if (it.isNaN()) -1 else it.toInt() }; e.document?.mutated(e) } else (t as JSObject).defineData("selectedIndex", a.arg(0), PWEC) }; Undefined
+        }
+        accessor(elementProto, "selected", { t, _, _ ->
+            el(t).let { e -> if (e.isHtml("option")) Forms.selectOf(e)?.let { s -> Forms.selectedOptions(s).any { it === e } } ?: e.hasAttribute("selected") else Undefined } }) { t, a, _ ->
+            el(t).let { e ->
+                if (e.isHtml("option")) {
+                    val on = JS.toBoolean(a.arg(0)); val s = Forms.selectOf(e)
+                    if (s == null) e.checked = on
+                    else if (s.hasAttribute("multiple")) e.checked = on
+                    else if (on) s.selectedIndex = Forms.options(s).indexOf(e)
+                    else if (Forms.selectedOptions(s).any { it === e }) s.selectedIndex = -1
+                    e.document?.mutated(e)
+                } else (t as JSObject).defineData("selected", a.arg(0), PWEC)
+            }; Undefined
+        }
+        accessor(elementProto, "defaultSelected", { t, _, _ -> el(t).let { e -> if (e.isHtml("option")) e.hasAttribute("selected") else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("option")) { if (JS.toBoolean(a.arg(0))) e.setAttribute("selected", "") else e.removeAttribute("selected") } else (t as JSObject).defineData("defaultSelected", a.arg(0), PWEC) }; Undefined
+        }
+        accessor(elementProto, "multiple", { t, _, _ -> el(t).let { e -> if (e.isHtml("select", "input")) e.hasAttribute("multiple") else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("select", "input")) { if (JS.toBoolean(a.arg(0))) e.setAttribute("multiple", "") else e.removeAttribute("multiple") } else (t as JSObject).defineData("multiple", a.arg(0), PWEC) }; Undefined
         }
         getter(elementProto, "localName") { t, _, _ -> el(t).localName }
         accessor(elementProto, "id", { t, _, _ -> el(t).id }) { t, a, _ -> el(t).id = str(a.arg(0)); Undefined }

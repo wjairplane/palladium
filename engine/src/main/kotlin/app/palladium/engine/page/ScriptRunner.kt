@@ -338,7 +338,11 @@ class ScriptRunner(private val page: Page) {
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
-            finally { r.clearBudget(); Realm.leave(prev); task = prevTask; inGuarded-- }
+            finally {
+                r.clearBudget(); Realm.leave(prev); task = prevTask; inGuarded--
+                val ms = (System.nanoTime() - t0) / 1_000_000   // a callback that got through but took a large part of its budget (React's synchronous renders), so a near miss shows in the log too
+                if (ms >= SLOW_CALLBACK_MS && !what.contains('/') && ++nSlowCallbacks <= MAX_SLOW_LINES && !stopped) page.platform.log("js: slow $what: $ms ms (${layoutBridge.layouts - l0} forced layouts)")
+            }
         }
     }
 
@@ -466,6 +470,7 @@ class ScriptRunner(private val page: Page) {
         if (loadDeadline != 0L) page.onScriptProgress?.invoke(nRun, maxOf(nRun, nFound - nSkippedType))
     }
     private var nSlow = 0
+    private var nSlowCallbacks = 0
     /** Time the script thread spent waiting for script downloads during the load. */
     private var fetchWaitNanos = 0L
 
@@ -932,6 +937,8 @@ class ScriptRunner(private val page: Page) {
         /** A load script taking this long gets a `js: slow script` line (at most [MAX_SLOW_LINES] per page). */
         const val SLOW_SCRIPT_MS = 200L
         const val MAX_SLOW_LINES = 10
+        /** A timer, event or frame callback this long gets a `js: slow timer` style line. */
+        const val SLOW_CALLBACK_MS = 800L
         /** Fires the click timeouts: one daemon thread for all pages, so nothing waits for an answer from the script thread. */
         private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-timeout").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
     }
