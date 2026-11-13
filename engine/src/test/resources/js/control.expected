@@ -1,0 +1,234 @@
+switch break in loop: ["d0","after0","after1","two","after2","d3","after3"]
+switch continue in loop: [0,"after0",2,"after2",3,"after3"]
+switch in while in switch: ["l2","x","l3","out"]
+labelled break out of switch in for: [0,1,2]
+labelled continue from switch: ["00","10","20","30"]
+labelled block break: [1,2,3]
+label on if: [1,2]
+nested labels same loop: [0]
+continue in do-while: [10,30]
+do-while continue evaluates condition: [3,3]
+do-while break: 2
+while with assignment cond: [1,2,3]
+while comma cond: [0,1,2,3]
+for complex update: ["0:10","3:8"]
+for empty parts: 5
+for continue runs update: [0,2,4]
+for init expression only: [-1,5]
+for-in break: ["a"]
+for-in continue: ["a","c"]
+for-in order: ["1","2","b","a"]
+for-in inherited and shadowed: ["b","c","a"]
+for-in delete during: ["a","c"]
+for-of break calls return: [0,1,"ret"]
+for-of continue no return: [0,2,3]
+for-of throw calls return: ["ret","x"]
+for-of return in fn calls return: ["ret"]
+for-of labelled continue outer calls return: ["00","ret","10","ret","20","ret"]
+for-of destructure: [3,7,10,5]
+for-of arrays mutated: [1,2,3,4]
+for-of let closure: [1,2,3]
+for-of string surrogate: [1,2,1]
+for-of map set: [3,7,5,6]
+finally overrides return: 2
+finally overrides throw: 2
+finally break overrides return: 3
+finally continue overrides return: "end3"
+finally continue overrides throw: "end3"
+finally runs on break: ["b0","f0","f1"]
+finally runs on continue: ["b0","f0","f1","b2","f2"]
+finally order nested: ["ret","f1","f2"]
+return value evaluated before finally: [1,2]
+catch binding scope: ["outer","inner"]
+catch destructure: [1,2,3]
+catch without binding: "ok"
+rethrow in catch runs finally: ["c","f","o2"]
+throw in finally replaces: 2
+nested loops try finally break label: ["00","f","f","10","f","f","f"]
+finally in loop with switch break: [0,"f","a","f","a",2,"f","a"]
+try in generator finally on return: ["cleanup"]
+generator finally yield: [1,"f",5]
+try return in switch in loop: "ret1"
+exception from deep function: ["RangeError","deep",true]
+catch then loop continues: ["ok0","end0","c1","ok2","end2","c3"]
+switch fallthrough default middle: [1,"d",2,2,3,"d",2]
+switch default only: "d"
+switch no match no default: "unset"
+switch strict compare: "str"
+switch evaluates cases in order lazily: [1,2,"hit"]
+switch let in case: "a"
+switch tdz across cases: threw ReferenceError
+switch tdz throws: threw ReferenceError
+switch function decl in case: "f"
+switch NaN: "default"
+switch -0 +0: "zero"
+switch nested break targets inner: ["in","out"]
+switch string cases: ["ab","ab","c","?"]
+switch with return in loop: 3
+switch discriminant side effect once: 1
+big switch dense: "abccddd-e--f-"
+assignment in condition: 1
+fiber traversal shape: ["r","a","c","d","b","e"]
+react begin/complete loops: ["eff:c","eff:d","eff:e"]
+comma in for: [5,14,23]
+comma value: [3,3]
+assign chain: [5,5,5,3,3]
+assignment returns rhs: 7
+short-circuit side effects: ["a","c","d","e","f","g","i","j","k"]
+logical assign short-circuit: 13
+nullish chain: [0,"x",false,""]
+mixed nullish with parens: "z"
+optional chain call: [true,undefined,undefined,undefined,true,undefined,undefined]
+optional chain short circuits whole chain: 0
+optional chain this: [true,true,true,true]
+optional call on undefined member of null: undefined
+delete optional: [true,true,undefined]
+conditional chains: ["neg","zero","small","big"]
+conditional assoc: 2
+conditional with assignment: [1,1]
+in operator and instanceof: [true,true,false,true,true,false]
+void and typeof: [undefined,"undefined","object","undefined","string","function","symbol","bigint","function"]
+typeof tdz throws: threw ReferenceError
+exponent: [1024,0.5,4,512,NaN,1,1]
+member ++ getter setter once: [5,7,7,6,3,3]
+computed ++ key evaluated once: [2,10,1]
+postfix returns old numeric: [5,6,7,8,"number"]
+compound index order: [[11,2,3],1,["f1"]]
+compound lhs value read before rhs: [2,2]
+compound object evaluated first: [["obj","key","val"],3]
+assignment evaluates lhs ref first: ["g","k","v"]
+exp assign ops: 3
+string compound: "a1nullundefined1,2"
+increment on const throws: threw TypeError
+increment undefined is NaN: [NaN,1]
+delete returns: [true,true,true,true]
+postfix on array element in loop: [[1,1,1],3]
+ops on getters from prototype: [3,6,0]
+setter on prototype used by assignment: [["set1"],0]
+readonly proto prop blocks assignment: 1
+array destructure defaults order: [1,"b","c",["b","c"]]
+object destructure order: [1,2,["gb","ga"]]
+destructure defaults refer earlier: [1,2,3]
+destructure null throws: threw TypeError
+destructure rest: [1,[2,3],1,{y:2,z:3}]
+destructure computed and nested: [1,5]
+destructure assignment expr: [2,1,{p:1,q:2}]
+destructure params: [[undefined,2,3,4,[]],[1,2,5,undefined,[6,7]]]
+destructure iterator closed: [1,["ret"]]
+destructure string: ["x","z",4]
+default param scope: ["outer","outer"]
+default param evaluated each call: [1,2,7,3,3]
+arguments length with defaults: [1,1]
+let per iteration: [0,1,2]
+let body modifies: [1,3,5]
+let continue: [0,2,4]
+let closure in update: [1,2,3]
+let closure in init and cond: [0]
+let closure mutated later: [0,11,2]
+var shared: [3,3,3]
+let in while body: [0,2,4]
+let in for-in: ["a","b"]
+closure counter: [2,1]
+closure over catch param: [0,1]
+closure in labelled loops: ["00","10","11","20","21","22"]
+closure captured in switch case: [0,2]
+closure captures loop var shadow: ["inner","inner"]
+tdz let: "ReferenceError"
+tdz in closure after init: 2
+tdz closure before init: "ReferenceError"
+tdz class: "ReferenceError"
+tdz typeof inner: "ReferenceError"
+var hoist through blocks: ["undefined","undefined"]
+var hoist in for: [1,"x"]
+fn declarations hoisted: "function"
+fn in block hoisting sloppy: ["undefined","function"]
+fn decl in if: "function"
+var redeclare keeps value: 1
+fn and var same name: "number"
+fn param and var same name: 5
+fn param shadowed by fn decl: "function"
+arguments aliasing missing arg: [undefined,1]
+arguments no alias strict: 1
+arguments no alias with defaults: 1
+arguments in arrow: "outer"
+arguments length and spread: [[2,3],[4,5]]
+arguments callee sloppy: "function"
+this in functions: ["object","object","object","object","number"]
+named fn expr binding immutable: "function"
+getter on prototype chain this: "o"
+class getters and statics: [2,2]
+class super call order: ["pre","AB","post"]
+closures in class fields: 2
+|0: [1,-1,-2147483648,0,-1,2147483647,-559939584,0,0,0,0,16,0,0,1,0,5,0,0,5,-2147483648,0]
+>>>0: [4294967295,1,2147483648,2147483648,0,1,1,4294967295,0,0,4294967295,0,1410065408]
+>> and >>> counts: [4,-4,-1,-1,-1,1,0,1,4294967295,2147483647,16,1,1,1,5,5,4294967291,1,1]
+<< counts: [-2147483648,1,2,1073741824,-2147483648,2,0,-1073741824,-2,-1,1,0,-2147483648,-1,-2147483648,1,8,2,1]
+~: [-1,0,-2,0,-1,-1,-2147483648,2147483647,0,-6,-1,-1,3,-3,-2147483648,0]
+& | ^: [1,7,6,255,-1,-1,-1,-2147483648,-2147483648,-2147483648,0,1410065408,-7,-1,6,0]
+bit flags: [1600,true,true,true,64,1536]
+31-bit lane masks: [2147483647,"0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",2147483647,1,1610612736,1073741823,1073741824,536870912,536870912]
+lowest bit isolation: [0,1,2,4,1073741824,8,1,-2147483648]
+Math.clz32: [32,31,30,1,0,0,0,32,32,32,32,31,28,32,32,31,1]
+Math.imul: [8,-8,-5,1,0,-2,2,0,15,-2147483648,606937216,0,0]
+Math.trunc sign round: [-0,1,-1,-0,-1,NaN,-0,3,-2,0,2,-1,-0,-0,5.5,false,5,3,3,0,-Infinity,Infinity,0,-0,NaN,3.141592653589793]
+2^31 boundaries: [2147483648,-2147483648,2147483647,-2147483648,2147483648,-2147483648,2147483647,-2,0,0,-2147483648,-2147479015,4611686014132420600,0]
+2^53 boundaries: [9007199254740992,9007199254740992,true,true,false,1,0,9007199254740992,0,2,0,0,0,0,0]
+negative zero: [true,false,true,-Infinity,-0,true,0,true,true,true,-0,true,true,true,true,true,true,"0","0","0","0","[0]",true,0,true,true,false,true,true,true,true,true]
+NaN comparisons: [false,false,true,true,false,false,false,false,false,false,true,true,false,false,false,true,true,-1,true,false,true,false,false,false,true,"n",true,"f",NaN,NaN,"number",NaN,NaN,NaN,NaN,1,NaN,true,NaN,NaN,NaN]
+remainder: [2,-2,2,-2,1.5,-1.5,NaN,0,-0,5,-5,NaN,NaN,2,-2,1,2,0.09999999999999998,2,-2,0.09999999999999995,3,0,-0,1,-0,-1,0]
+division and multiplication: [0.3333333333333333,3.5,-3.5,Infinity,-Infinity,NaN,1073741824,18446744065119617000,0.30000000000000004,0.30000000000000004,1e+21,121932631112635260,"9.9","1e+21","1e-7","1100100","ff","-73","0.1",32]
+number to string: ["1e+21","123456789012345680000","0.000001","1e-7","0.000001234","-1e-7","1.5e+300","9007199254740992","0.30000000000000004","100","1e+100","11001","0.10000000000000000555","1.00","1234.57","0.00","-2","3","1e+21","123.5","0.00001","1.23e+5","5e-324","1.7976931348623157e+308"]
+parse numbers: [8,31,1,42,NaN,-0,true,2147483648,4294967297,9007199254740992,1,5,35,2,NaN,NaN,10,3.14,0.5,-5,Infinity,1,0,0,5,15,NaN,1000,NaN,NaN,0,NaN,0,7,NaN,NaN,1,Infinity,-Infinity,NaN,12,NaN]
+== coercion table: ["101100000011100110","010010000100010000","101000000011000100","100100000010100100","010010000100010000","000001000000000000","000000110000000000","000000110000000000","000000000000000000","010010000100010000","101100000011100110","101000000011000100","100100000010100100","010010000100010000","000000000000001000","101100000011100110","100000000010000110","000000000000000001"]
+== objects and valueOf: [true,true,true,true,true,6,"51","71","[object Object]",true,true,true,true,true,true,true,false,true,false,false,false,true,true,false,false,true,true,true,false,true,true,true,false,true,false,true,true,true,true,"bigint"]
+== symbols and dates: [true,false,true,true,false,true,0,0]
+relational coercion: [true,false,true,false,false,true,true,true,true,false,false,true,true,false,false,true,false,false,true,false,true,true,true,true,false,true]
+plus operator: ["33","123",3,"","[object Object]","[object Object]",NaN,0,2,3,"52",10,NaN,6,0,NaN,0,NaN,0,NaN,1,0,0,16,1000,5,5,true,3n,18446744073709551616n,-9223372036854775808n,3n,-3n,-1n,1n,-3n,1180591620717411303424n,"bigint",11n,1n,-1n]
+typeof undeclared and delete: threw ReferenceError
+typeof undeclared safe: ["undefined",true,"undefined","undefined"]
+undeclared read throws: threw ReferenceError
+undeclared assign sloppy creates global: ["number",true,"undefined"]
+Object.is: [true,true,false,true,true,false,false,true,true,false,true,false,true]
+Number statics: [true,false,false,true,false,false,true,5e-324,1.7976931348623157e+308,9007199254740991,-9007199254740991,true,false,true,true,false]
+integer-keyed props: ["0","1","01","1.5"]
+array length semantics: [6,false,-1,"RangeError","RangeError"]
+string to index: ["b",undefined,"b",undefined,"a",undefined,"b","b",undefined,undefined]
+Date integer math: [2147483648,8640000000000000,NaN,1970,0,951782400000,-1,999,1709251200000]
+toString radix large: ["100000000000000000000000000000000","ffffffff","-80000000","1ps9wxb","80000000000","0.1","0011111111"]
+typed array wrap: ["255,-1,255,255,255,255","0,0,256,256,256,255","1,1,257,257,257,255","255,-1,65535,-1,4294967295,0","128,-128,128,128,128,128","0,0,0,-2147483648,2147483648,255","5,5,5,5,5,255","1,1,1,1,1,2","255,-1,65535,-1,4294967295,0","0,0,0,0,0,0","0,0,0,0,0,255","0,0,58368,1410065408,1410065408,255","2,2,2,2,2,255",16777216,0.10000000149011612]
+DataView and shifts: [0,63,-2,65534,65279,1069547520,1.5]
+hash loop imul: [-712294489,3582672807,"d58b3fa7"]
+murmur like mix: [464825965,-666014340]
+xorshift: [723471715,2497366906,2064144800,2008045182,3532304609,374114282]
+lane math: [4,2,20,11,1073741846,22,30,30,2147483647,1,1,2147483647,1]
+recursion depth: 2000
+stack overflow is RangeError: true
+getter throwing in loop condition: ["stop",3]
+generator loop with finally: ["f0","f1","f2"]
+generator return inside for-of in generator: [{value:1,done:false},{value:"done",done:true},["inner fin"]]
+yield* delegation: [42,true]
+async ordering: "function"
+labelled function body loops: ["x","x","x"]
+switch in for with let and closure and continue: [0,-1,2,-3]
+deep nesting of break kinds: ["i0j1","k0","fin-k0","fin-k1","fin-case1"]
+do-while with switch continue: [1,"t1",3,"t3","t4",5,"t5"]
+while true switch return: "got2"
+for loop with closure and break in try: [0,1,2]
+while with continue and finally counters: [5,5]
+exception in switch case expression: "c"
+string switch many: ["one","two","three","three","many","one"]
+empty statements and blocks: 3
+if else dangling: ["b"]
+with statement: [2,2]
+eval-free new Function: 3
+getter in destructuring default evaluation: [5,1,1]
+property enumeration order with numeric: ["9","10","z","a","-1","01","[\"9\",\"10\",\"z\",\"a\",\"-1\",\"01\"]"]
+array holes in loops: [1,3,"k0","k2",1,undefined,3,3,false,-1,true,1]
+sort stability and comparator: "0:0 0:3 0:6 0:9 0:12 0:15 0:18 0:21 0:24 0:27 1:1 1:4 1:7 1:10 1:13 1:16 1:19 1:22 1:25 1:28 2:2 2:5 2:8 2:11 2:14 2:17 2:20 2:23 2:26 2:29"
+sort default string order: [[1,10,100,9,"a",null,undefined],[3,2,1],["a","b",undefined]]
+splice and shift loops: [[1,6,2,5,3,4],[1,"x","y"],["z",4],[1,"x","y"]]
+string ops: ["bc","ab","b",["a","b"],"c","abcxy","aXXbXX",-1,97,"AA","xxx",1,2,0]
+regexp exec loop: ["1@1/2","22@3/5","333@6/9"]
+regexp lastIndex sticky: [true,2,false,0]
+json roundtrip: ["{\"a\":[1,{\"b\":2}],\"e\":null,\"f\":0,\"g\":\"1970-01-01T00:00:00.000Z\",\"h\":true}",[2,4,{a:null}],"\"\\ud800\"",39]
+DONE

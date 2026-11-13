@@ -140,7 +140,10 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         if (fn.isExpression && fn.name != null && !fn.nameInferred && !fs.vars.containsKey(fn.name!!)) fs.declare(fn.name!!, "fnname")
         hoistVars(fn.body, fs)
         declareLexical(fn.body, fs)
+        val savedParamScopes = paramScopes
+        paramScopes = savedParamScopes + fs
         for (p in fn.params) visitPattern(p, fs)
+        paramScopes = savedParamScopes
         for (s in fn.body) visit(s, fs)
         if (fn.exprBody == null) {}
     }
@@ -156,7 +159,10 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         }
     }
 
-    private fun ref(id: Ident, s: ScopeInfo) { refs.add(id to s) }
+    /** Functions whose parameter list (defaults, computed keys) we are inside: what it names must not resolve to the body's own var/let/function declarations. */
+    private var paramScopes: List<ScopeInfo> = emptyList()
+    private val paramRefs = java.util.IdentityHashMap<Ident, List<ScopeInfo>>()
+    private fun ref(id: Ident, s: ScopeInfo) { refs.add(id to s); if (paramScopes.isNotEmpty()) paramRefs[id] = paramScopes }
 
     /** Mark pseudo variable use ("this", "arguments", ...) resolving through arrows. */
     private fun usePseudo(name: String, s: ScopeInfo, node: Node) {
@@ -323,17 +329,18 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
     val resolutions = java.util.IdentityHashMap<Ident, Resolution>()
 
     private fun resolveAll() {
-        for ((id, s) in refs) resolutions[id] = resolve(id.name, s, true)
+        for ((id, s) in refs) resolutions[id] = resolve(id.name, s, true, paramRefs[id])
         assignSlots(program.scope!!)
     }
 
-    fun resolve(name: String, from: ScopeInfo, mark: Boolean): Resolution {
+    fun resolve(name: String, from: ScopeInfo, mark: Boolean, inParams: List<ScopeInfo>? = null): Resolution {
         var s: ScopeInfo? = from
         var crossedFn = false
         var dynamic = false
         while (s != null) {
             if (s.kind == "with") dynamic = true
-            val v = s.vars[name]
+            var v = s.vars[name]
+            if (v != null && inParams != null && s in inParams && v.kind != "param" && v.kind != "this" && v.kind != "arguments" && !v.kind.startsWith("fnname")) v = null
             if (v != null) {
                 if (mark) v.used = true
                 if (s.kind == "global") return Resolution(if (dynamic) 2 else 1, v)
@@ -374,7 +381,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         val before = refs.size
         val beforeScopes = collected.size
         visit(FuncExpr(fn), outer)
-        for (i in before until refs.size) { val (id, s) = refs[i]; resolutions[id] = resolve(id.name, s, true) }
+        for (i in before until refs.size) { val (id, s) = refs[i]; resolutions[id] = resolve(id.name, s, true, paramRefs[id]) }
         val newScopes = collected.subList(beforeScopes, collected.size).toList()
         val counter = IntArray(1)
         for (s in newScopes) {

@@ -56,6 +56,9 @@ object JSNumber {
         val lead = digits.indexOfFirst { it != '0' }
         digits = digits.substring(lead); e -= lead
         digits = digits.trimEnd('0').ifEmpty { "0" }
+        // Java prints 4.9E-324 for the smallest denormal where the shortest digits that round-trip are "5": try one digit fewer
+        if (d < java.lang.Double.MIN_NORMAL && digits.length > 1) for (cand in digits.substring(0, digits.length - 1).let { lo -> (lo.toLong() + 1).toString().let { hi -> if (digits.last() >= '5') listOf(hi, lo) else listOf(lo, hi) } })
+            if (cand.length == digits.length - 1 && "0.${cand}E$e".toDouble() == d) { digits = cand; break }
         val k = digits.length
         return when {
             k <= e && e <= 21 -> digits + "0".repeat(e - k)

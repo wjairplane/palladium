@@ -330,9 +330,11 @@ class ScriptRunner(private val page: Page) {
             val clip = if (page.liveScripts) 0L else loadDeadline
             val remaining = if (clip != 0L) maxOf((clip - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
             r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = clip
+            val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
-            catch (e: ScriptTerminated) { if (!stopped) { nBudget++; page.platform.log("js: $what: ${e.message}") } }
+            // how long, and how much of it was layouts the script forced: tells a slow loop from one that asks for layout again and again
+            catch (e: ScriptTerminated) { if (!stopped) { nBudget++; val n = layoutBridge.layouts - l0; page.platform.log("js: $what: ${e.message} [${(System.nanoTime() - t0) / 1_000_000} ms, $n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms]") } }
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page

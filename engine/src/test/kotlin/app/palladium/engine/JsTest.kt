@@ -36,6 +36,15 @@ class JsTest {
     @Test fun language() = check("language.js")
     @Test fun asyncAndBuiltins() = check("async.js")
 
+    /** Control flow and integer semantics against what Node 22 printed for the same cases (control.expected), line by line. */
+    @Test fun controlFlowAndIntegersMatchNode() {
+        val got = runScript(resource("control.js"))
+        val want = resource("control.expected").trimEnd().lines()
+        val diffs = ArrayList<String>()
+        for (i in 0 until maxOf(got.size, want.size)) if (got.getOrNull(i) != want.getOrNull(i)) diffs.add("got:  ${got.getOrNull(i)}\nwant: ${want.getOrNull(i)}")
+        if (diffs.isNotEmpty()) fail("control.js differs from Node in ${diffs.size} lines:\n" + diffs.take(10).joinToString("\n"))
+    }
+
     @Test fun evalReturnsCompletionValue() {
         val r = Realm()
         assertTrue(r.evalScript("1 + 2") == 3.0)
