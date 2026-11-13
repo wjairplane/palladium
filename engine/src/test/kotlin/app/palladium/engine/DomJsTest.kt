@@ -129,4 +129,17 @@ class DomJsTest {
         """)
         assertEquals(listOf("http://www.w3.org/2000/svg svg DIV [object HTMLElement] [object SVGElement]", "false", "true true", "a", "b a"), o)
     }
+
+    @Test fun selectOptionsAndEqualNode() {
+        val o = run("<select id=s><option value=a>A</option><option value=b selected>B</option><option>C</option></select><div id=x><i a=1></i>t</div><div id=y><i a=1></i>t</div>", """
+            var s = document.getElementById('s'), op = s.options;
+            console.log(op.length, s.selectedIndex, s.value, op[2].value, op[1].selected, op[0].selected);
+            s.value = 'C'; console.log(s.selectedIndex, op[2].selected); op[0].selected = true; console.log(s.value, s.selectedIndex); s.value = 'zz'; console.log(s.selectedIndex);
+            s.multiple = true; console.log(s.hasAttribute('multiple'), s.multiple);
+            var x = document.getElementById('x'), y = document.getElementById('y');
+            y.removeAttribute('id'); x.removeAttribute('id');
+            console.log(x.isEqualNode(y), x === y, x.isSameNode(x), x.isSameNode(y), x.isEqualNode(null)); y.firstChild.setAttribute('a', '2'); console.log(x.isEqualNode(y), x.isEqualNode(x.cloneNode(true)));
+        """)
+        assertEquals(listOf("3 1 b C true false", "2 true", "a 0", "-1", "true true", "true false true false false", "false true"), o)
+    }
 }

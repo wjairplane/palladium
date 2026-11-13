@@ -30,6 +30,11 @@ class ScriptRunnerTest {
         assertTrue(logs.contains("console: hi"))
     }
 
+    @Test fun cryptoGivesRandomValuesAndUuids() {
+        val p = page("<body><script>var u = new Uint8Array(16); var same = crypto.getRandomValues(u) === u; var z = true; for (var i = 0; i < 16; i++) if (u[i]) z = false; document.body.setAttribute('r', same + ',' + z + ',' + /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()))</script></body>")
+        assertEquals("true,false,true", p.doc.body!!.getAttribute("r"))
+    }
+
     @Test fun errorsAreLoggedAndLaterScriptsStillRun() {
         val p = page("<body><script>nope.x</script><script>document.body.setAttribute('ok','1')</script></body>")
         assertEquals("1", p.doc.body!!.getAttribute("ok"))
