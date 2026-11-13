@@ -13,7 +13,16 @@ class MC(var pos: Double = 0.0, var neg: Double = 0.0) {
 }
 
 class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Double, var vh: Double) {
-    companion object { /** Off for the desktop harness that checks the memo changes no geometry. */ @JvmField @Volatile var memoEnabled = true }
+    companion object {
+        /** Off for the desktop harness that checks the memo changes no geometry. */ @JvmField @Volatile var memoEnabled = true
+        /** Called for every block layout that really runs (not one the memo skipped); the desktop harness counts layouts per box and where they were asked from. */
+        @JvmField @Volatile var blockHook: ((BlockBox) -> Unit)? = null
+        /** The desktop harness's check of the memo: called with a box the memo would skip and a text of why it did, laid out for real instead; it compares the subtree before and after. */
+        /** The desktop harness's tally of why a block layout was not skipped: the box and the reason, built only when set. */
+        @JvmField @Volatile var memoMiss: ((BlockBox, String) -> Unit)? = null
+        @JvmField @Volatile var memoVerify: ((BlockBox, String, () -> Unit) -> Unit)? = null
+        private const val ABS_ESCAPES = 1; private const val FIXED = 2; private const val ANY_OOF = 4; private const val COMPUTED = 8; private const val TABLE_BELOW = 16; 
+    }
     /** Work counters for diagnostics: block layouts, inline layouts (paragraphs), lines, tokens tokenized, intrinsic-size computations. */
     @JvmField var nBlocks = 0L; @JvmField var nInline = 0L; @JvmField var nLines = 0L; @JvmField var nToks = 0L; @JvmField var nIntrinsic = 0L
     fun counters() = "$nBlocks block layouts, $nInline inline layouts, $nLines lines, $nToks tokens, $nIntrinsic intrinsic sizes"
@@ -96,11 +105,28 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
      * there. Not for boxes with out-of-flow descendants, which register with containing blocks outside.
      */
     fun layoutBlock(box: BlockBox, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean = false, fixedW: Double? = null, fixedH: Double? = null, shrink: Boolean = false) {
-        val memoable = memoEnabled && forceBfc && pBfcX == 0.0 && pBfcY == 0.0 && bfc.isEmpty() && !hasOutOfFlowBelow(box)
+        // a box that makes its own formatting context (asked to by its parent, or by its style: flex and grid containers, flow-root, overflow, ...) lays
+        // its content out without regard to where it sits; a table, and a box with a table below it, is left out (a table laid out again does not give what it gave
+        // the first time: it reads what the last layout left)
+        val memoable = memoEnabled && bfc.isEmpty() && (if (forceBfc) pBfcX == 0.0 && pBfcY == 0.0 else box.kind != Kind.TABLE && (oofMask(box) and TABLE_BELOW) == 0 && establishesBfc(box)) && (oofMask(box) and FIXED) == 0
         if (memoable) {
             val m = box.memo
-            if (m != null && box.memoSeq == box.touchedSeq && m.cbW == cbW && m.fixedW == BlockMemo.bits(fixedW) && m.fixedH == BlockMemo.bits(fixedH) && m.shrink == shrink && m.sameGeometry(box)) { nMemoSkipped++; return }
+            if (m != null && box.memoSeq == box.touchedSeq && m.cbW == cbW && m.fixedW == BlockMemo.bits(fixedW) && m.shrink == shrink && m.sameGeometry(box)) {
+                val same = m.fixedH == BlockMemo.bits(fixedH)
+                // a grid or flex item is laid out at its column width to find the row's height and again at that width with the row's height
+                // as its own: for a box whose forced height reaches only its own height (not its children's layout) what is below is as it
+                // should be, and only the height changes (out-of-flow boxes below it are placed against its height only if it is their containing block)
+                val heightOnly = !same && heightOnlyOwn(box) && ((oofMask(box) and ANY_OOF) == 0 || !makesContainingBlock(box)) && (fixedH != null || !m.naturalH.isNaN())
+                if (same || heightOnly) {
+                    if (heightOnly) setForcedHeight(box, cbW, fixedW, fixedH, shrink, m)
+                    if ((oofMask(box) and ABS_ESCAPES) != 0) reRegisterAbs(box)
+                    val v = memoVerify
+                    if (v != null) { v(box, "cbW=$cbW fixedW=$fixedW fixedH=$fixedH same=$same shrink=$shrink force=$forceBfc p=($pBfcX,$pBfcY) kind=${box.kind}") { layoutBlockNow(box, cbW, bfc, pBfcX, pBfcY, forceBfc, fixedW, fixedH, shrink) }; return }
+                    nMemoSkipped++; return
+                }
+            }
         }
+        memoMiss?.invoke(box, missReason(box, memoable, cbW, bfc, pBfcX, pBfcY, forceBfc, fixedW, fixedH, shrink))
         layoutBlockNow(box, cbW, bfc, pBfcX, pBfcY, forceBfc, fixedW, fixedH, shrink)
         val d = ++seq
         box.memoSeq = d
@@ -109,16 +135,78 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         box.memo = if (memoable) BlockMemo.of(box, cbW, fixedW, fixedH, shrink) else null
     }
 
-    private fun hasOutOfFlowBelow(b: Box): Boolean {
-        if (b.oofBelow != 0) return b.oofBelow == 2
-        var r = false
-        for (i in b.children.indices) { val c = b.children[i]; if (c.isOutOfFlow || hasOutOfFlowBelow(c)) { r = true; break } }
-        b.oofBelow = if (r) 2 else 1
-        return r
+    private fun missReason(box: BlockBox, memoable: Boolean, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean, fixedW: Double?, fixedH: Double?, shrink: Boolean): String {
+        if (!memoEnabled) return "memo off"
+        if (!memoable) {
+            val mk = oofMask(box)
+            return "not memoable: " + (if (!bfc.isEmpty()) "floats in the parent's context" else if (forceBfc && (pBfcX != 0.0 || pBfcY != 0.0)) "forced but placed in a context" else if (!forceBfc && box.kind == Kind.TABLE) "table"
+                else if (!forceBfc && !establishesBfc(box)) "in the parent's formatting context (${box.kind})" else if (mk and TABLE_BELOW != 0 && !forceBfc) "table below" else if (mk and FIXED != 0) "fixed box below" else "abspos below with its containing block above")
+        }
+        val m = box.memo ?: return "first layout of this box (${box.kind})"
+        if (box.memoSeq != box.touchedSeq) return "something below was laid out since (${box.kind})"
+        if (m.cbW != cbW) return "other containing width (${box.kind}, ${box.parent?.let { (it as? BlockBox)?.kind }} parent)"
+        if (m.fixedW != BlockMemo.bits(fixedW)) return "other forced width (${box.kind}, ${box.parent?.let { (it as? BlockBox)?.kind }} parent, ${if (fixedW == null) "now none" else "now set"})"
+        if (m.shrink != shrink) return "other shrink-to-fit"
+        if (!m.sameGeometry(box)) return "own geometry changed since"
+        if (m.fixedH != BlockMemo.bits(fixedH)) return "other forced height (${box.kind}${if (fixedH == null) ", natural unknown" else ""}${if ((oofMask(box) and ANY_OOF) != 0 && makesContainingBlock(box)) ", containing block of oof below" else ""})"
+        return "?"
+    }
+
+    /** True if [layoutBlockNow] uses a forced height ([fixedH]) only for the box's own height, not for laying out its children (flex and grid boxes pass it on; a table ignores it). */
+    private fun heightOnlyOwn(b: BlockBox) = when (b.kind) {
+        Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.RUBY -> true
+        else -> false
+    }
+    /** What [layoutBlockNow] ends with when the content is already laid out: the border box takes the forced height (never below its padding and borders), or the height the content gave when none is forced. */
+    private fun setForcedHeight(box: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean, m: BlockMemo) {
+        val vPad = box.pt + box.pb + box.bt + box.bb
+        box.h = if (fixedH != null) max(0.0, fixedH - vPad) + vPad else m.naturalH   // forced, or back to what the content gives
+        val d = ++seq
+        box.memoSeq = d
+        var p: Box? = box
+        while (p != null && p.touchedSeq < d) { p.touchedSeq = d; p = p.parent }
+        box.memo = BlockMemo.of(box, cbW, fixedW, fixedH, shrink, m.naturalH)
+    }
+
+    /**
+     * The out-of-flow boxes below [b], as bits ([Box.oofBelow], cached): [ABS_ESCAPES] some absolutely positioned box whose containing block is above [b] (it
+     * registers with that outer box: a skipped layout registers it again, [reRegisterAbs]), [FIXED] some `fixed` box (always placed from the root, by the document position of its
+     * parent), [ANY_OOF] any at all (their geometry may depend on [b]'s own height), [TABLE_BELOW] a table. Absolutely positioned boxes whose containing block is [b] or below are laid out
+     * inside [b]'s own layout and stay as it left them.
+     */
+    private fun oofMask(b: Box): Int {
+        if (b.oofBelow != 0) return b.oofBelow
+        var m = 0
+        for (i in b.children.indices) {
+            val c = b.children[i]
+            if (c.isOutOfFlow) m = m or ANY_OOF or (if (c.style.position == "fixed") FIXED else ABS_ESCAPES)
+            if (c is BlockBox && c.kind == Kind.TABLE) m = m or TABLE_BELOW
+            m = m or (oofMask(c) and (FIXED or ABS_ESCAPES or ANY_OOF or TABLE_BELOW))
+        }
+        if (m and ABS_ESCAPES != 0 && makesContainingBlock(b)) m = m and ABS_ESCAPES.inv()
+        b.oofBelow = m or COMPUTED
+        return b.oofBelow
+    }
+    /**
+     * What a layout of [b] would have done outside [b]: its absolutely positioned descendants whose containing block is above it register
+     * with that block (which lays them out when it is done), with the static position the last layout gave them.
+     */
+    private fun reRegisterAbs(b: Box) {
+        for (c in b.children) {
+            if (c.isOutOfFlow) { if (c.style.position != "fixed") registerAbs(b, c, c.staticX, c.staticY) }
+            else if ((oofMask(c) and ABS_ESCAPES) != 0) reRegisterAbs(c)
+        }
+    }
+    /** The boxes [layoutBlockNow] puts on [cbStack] for their absolutely positioned descendants. */
+    private fun makesContainingBlock(b: Box): Boolean {
+        if (b !is BlockBox) return false
+        val s = b.style
+        return s.isPositioned || s.transform.isNotEmpty() || b.parent == null || s.filter != "none" || s.contain.contains("paint") || s.contain.contains("layout")
     }
 
     private fun layoutBlockNow(box: BlockBox, cbW: Double, bfc: FloatCtx, pBfcX: Double, pBfcY: Double, forceBfc: Boolean, fixedW: Double?, fixedH: Double?, shrink: Boolean) {
         nBlocks++
+        blockHook?.invoke(box)
         val s = box.style
         resolveBox(box, cbW)
         when (box.kind) {

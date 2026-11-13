@@ -24,7 +24,8 @@ fun main(args: Array<String>) {
     val out = args.getOrNull(1) ?: "out.png"
     val dw = args.getOrNull(2)?.toDouble() ?: 412.0
     val maxH = args.getOrNull(3)?.toDouble() ?: 2400.0
-    val page = Page(AwtPlatform, HttpClient())
+    val http = HttpClient(); Snapshot.install(http)
+    val page = Page(AwtPlatform, http)
     page.javascriptEnabled = System.getenv("PALLADIUM_JS") == "1"
     System.getenv("PALLADIUM_JS_MS")?.toLongOrNull()?.let { page.virtualTimerMs = it }   // how many virtual ms of timers to run (default 3000)
     page.deviceWidth = dw; page.deviceHeight = 900.0
@@ -32,7 +33,7 @@ fun main(args: Array<String>) {
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)
     val t1 = System.currentTimeMillis()
     page.layout()
-    page.prefetchCssImages()
+    page.prefetchCssImages(); Snapshot.finish()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()
     System.getenv("PALLADIUM_DEBUG_IMG")?.let { k -> for ((u, v) in page.images) if (k in u) System.err.println("image $u -> ${if (v is app.palladium.engine.layout.ImageInfo) "${v.width}x${v.height}" else v.toString().take(40)}") }
