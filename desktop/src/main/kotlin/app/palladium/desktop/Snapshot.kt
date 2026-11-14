@@ -14,7 +14,9 @@ object Snapshot {
     fun install(http: HttpClient) {
         val dir = System.getenv("SNAP")?.let { File(it).also { d -> d.mkdirs() } } ?: return
         if (File(dir, "COMPLETE").exists()) http.replay = { req ->
-            val k = key(req.url); val meta = File(dir, "$k.meta")
+            var k = key(req.url); var meta = File(dir, "$k.meta")
+            // a request whose query changes on every load (a timestamp, a cache buster) is answered by the one recorded without its query, if any
+            if (!meta.exists() && System.getenv("SNAP_IGNORE_QUERY") == "1") { val qless = key(req.url.substringBefore('?')); File(dir, "$qless.meta").takeIf { it.exists() }?.let { k = qless; meta = it } }
             if (!meta.exists()) throw java.io.IOException("not in the snapshot: ${req.url}")
             val lines = meta.readLines()
             val headers = lines.drop(2).filter { it.contains('\t') }.groupBy({ it.substringBefore('\t') }, { it.substringAfter('\t') })

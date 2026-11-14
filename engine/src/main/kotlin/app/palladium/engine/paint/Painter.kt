@@ -749,31 +749,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
     fun transformMatrix(b: Box): DoubleArray? {
         val s = b.style
         if (s.transform.isEmpty() && s.translate.isEmpty()) return null
-        val w = b.w; val h = b.h
-        val ox = s.transformOriginX.resolve(w); val oy = s.transformOriginY.resolve(h)
-        var m = doubleArrayOf(1.0, 0.0, 0.0, 1.0, ox, oy)
-        fun mul(n: DoubleArray) { val a = m; m = doubleArrayOf(a[0] * n[0] + a[2] * n[1], a[1] * n[0] + a[3] * n[1], a[0] * n[2] + a[2] * n[3], a[1] * n[2] + a[3] * n[3], a[0] * n[4] + a[2] * n[5] + a[4], a[1] * n[4] + a[3] * n[5] + a[5]) }
-        for (t in s.translate + s.transform) {
-            val a = t.args; val ang = t.angles
-            when (t.name) {
-                "translate", "translate3d" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, a.getOrNull(0)?.resolve(w) ?: 0.0, a.getOrNull(1)?.resolve(h) ?: 0.0))
-                "translatex" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, a.getOrNull(0)?.resolve(w) ?: 0.0, 0.0))
-                "translatey" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, 0.0, a.getOrNull(0)?.resolve(h) ?: 0.0))
-                "scale", "scale3d" -> { val sx = a.getOrNull(0)?.resolve(0.0) ?: 1.0; val sy = a.getOrNull(1)?.resolve(0.0) ?: sx; mul(doubleArrayOf(sx, 0.0, 0.0, sy, 0.0, 0.0)) }
-                "scalex" -> mul(doubleArrayOf(a.getOrNull(0)?.resolve(0.0) ?: 1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
-                "scaley" -> mul(doubleArrayOf(1.0, 0.0, 0.0, a.getOrNull(0)?.resolve(0.0) ?: 1.0, 0.0, 0.0))
-                "rotate", "rotatez" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(cos(r), sin(r), -sin(r), cos(r), 0.0, 0.0)) }
-                "rotatex" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(1.0, 0.0, 0.0, cos(r), 0.0, 0.0)) }
-                "rotatey" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(cos(r), 0.0, 0.0, 1.0, 0.0, 0.0)) }
-                "skew" -> { val ax = Math.toRadians(ang.getOrNull(0) ?: 0.0); val ay = Math.toRadians(ang.getOrNull(1) ?: 0.0); mul(doubleArrayOf(1.0, tan(ay), tan(ax), 1.0, 0.0, 0.0)) }
-                "skewx" -> mul(doubleArrayOf(1.0, 0.0, tan(Math.toRadians(ang.firstOrNull() ?: 0.0)), 1.0, 0.0, 0.0))
-                "skewy" -> mul(doubleArrayOf(1.0, tan(Math.toRadians(ang.firstOrNull() ?: 0.0)), 0.0, 1.0, 0.0, 0.0))
-                "matrix" -> if (a.size >= 6) mul(DoubleArray(6) { a[it].resolve(0.0) })
-                "matrix3d" -> if (a.size >= 16) mul(doubleArrayOf(a[0].resolve(0.0), a[1].resolve(0.0), a[4].resolve(0.0), a[5].resolve(0.0), a[12].resolve(0.0), a[13].resolve(0.0)))
-            }
-        }
-        mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, -ox, -oy))
-        return m
+        return app.palladium.engine.paint.cssTransformMatrix(s, b.w, b.h, s.transformOriginX.resolve(b.w), s.transformOriginY.resolve(b.h))
     }
 
     private fun applyTransform(g: Gfx, b: Box) {
@@ -1024,4 +1000,31 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             g.fillPath(PathData().rrect(b.w - b.br - 5, ty, 3.0, th, DoubleArray(8) { 1.5 }), Paint.Solid(0x66000000))
         }
     }
+}
+
+/** The matrix of [s]'s `translate` and `transform` about the point ([ox], [oy]) (percentages resolve against [w] x [h]); shared with SVG shapes ([SvgPainter]). */
+fun cssTransformMatrix(s: ComputedStyle, w: Double, h: Double, ox: Double, oy: Double): DoubleArray {
+    var m = doubleArrayOf(1.0, 0.0, 0.0, 1.0, ox, oy)
+    fun mul(n: DoubleArray) { val a = m; m = doubleArrayOf(a[0] * n[0] + a[2] * n[1], a[1] * n[0] + a[3] * n[1], a[0] * n[2] + a[2] * n[3], a[1] * n[2] + a[3] * n[3], a[0] * n[4] + a[2] * n[5] + a[4], a[1] * n[4] + a[3] * n[5] + a[5]) }
+    for (t in s.translate + s.transform) {
+        val a = t.args; val ang = t.angles
+        when (t.name) {
+            "translate", "translate3d" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, a.getOrNull(0)?.resolve(w) ?: 0.0, a.getOrNull(1)?.resolve(h) ?: 0.0))
+            "translatex" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, a.getOrNull(0)?.resolve(w) ?: 0.0, 0.0))
+            "translatey" -> mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, 0.0, a.getOrNull(0)?.resolve(h) ?: 0.0))
+            "scale", "scale3d" -> { val sx = a.getOrNull(0)?.resolve(0.0) ?: 1.0; val sy = a.getOrNull(1)?.resolve(0.0) ?: sx; mul(doubleArrayOf(sx, 0.0, 0.0, sy, 0.0, 0.0)) }
+            "scalex" -> mul(doubleArrayOf(a.getOrNull(0)?.resolve(0.0) ?: 1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+            "scaley" -> mul(doubleArrayOf(1.0, 0.0, 0.0, a.getOrNull(0)?.resolve(0.0) ?: 1.0, 0.0, 0.0))
+            "rotate", "rotatez" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(cos(r), sin(r), -sin(r), cos(r), 0.0, 0.0)) }
+            "rotatex" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(1.0, 0.0, 0.0, cos(r), 0.0, 0.0)) }
+            "rotatey" -> { val r = Math.toRadians(ang.firstOrNull() ?: 0.0); mul(doubleArrayOf(cos(r), 0.0, 0.0, 1.0, 0.0, 0.0)) }
+            "skew" -> { val ax = Math.toRadians(ang.getOrNull(0) ?: 0.0); val ay = Math.toRadians(ang.getOrNull(1) ?: 0.0); mul(doubleArrayOf(1.0, tan(ay), tan(ax), 1.0, 0.0, 0.0)) }
+            "skewx" -> mul(doubleArrayOf(1.0, 0.0, tan(Math.toRadians(ang.firstOrNull() ?: 0.0)), 1.0, 0.0, 0.0))
+            "skewy" -> mul(doubleArrayOf(1.0, tan(Math.toRadians(ang.firstOrNull() ?: 0.0)), 0.0, 1.0, 0.0, 0.0))
+            "matrix" -> if (a.size >= 6) mul(DoubleArray(6) { a[it].resolve(0.0) })
+            "matrix3d" -> if (a.size >= 16) mul(doubleArrayOf(a[0].resolve(0.0), a[1].resolve(0.0), a[4].resolve(0.0), a[5].resolve(0.0), a[12].resolve(0.0), a[13].resolve(0.0)))
+        }
+    }
+    mul(doubleArrayOf(1.0, 0.0, 0.0, 1.0, -ox, -oy))
+    return m
 }
