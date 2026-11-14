@@ -21,6 +21,7 @@ enum class TAKind(val jsName: String, val size: Int, val isBig: Boolean = false)
 }
 
 class JSTypedArray(proto: JSObject?, val kind: TAKind, val buffer: JSArrayBuffer, val byteOffset: Int, private val fixedLength: Int) : JSObject(proto), TypedArrayLike {
+    init { toDict() }   // own-property lookups are overridden: never shape-cached
     override val className get() = kind.jsName
     val length: Int get() = if (buffer.detached) 0 else fixedLength
 
@@ -105,7 +106,7 @@ class JSTypedArray(proto: JSObject?, val kind: TAKind, val buffer: JSArrayBuffer
         return !(i >= 0 && i < length)
     }
     override fun ownKeys(): List<Any> {
-        val out = ArrayList<Any>(length + props.size)
+        val out = ArrayList<Any>(length + propCount)
         for (i in 0 until length) out.add(i.toString())
         out.addAll(super.ownKeys())
         return out

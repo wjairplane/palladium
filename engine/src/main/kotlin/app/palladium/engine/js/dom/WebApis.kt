@@ -28,6 +28,7 @@ private class UrlObj(proto: JSObject?, var href: String) : JSObject(proto) {
 
 /** A Storage object: its keys are the area's keys, except that what the prototype has (getItem, length, ...) wins, as on the web. */
 private class StorageObj(proto: JSObject?, val area: StorageArea, val quota: (String) -> JSException) : JSObject(proto) {
+    init { toDict() }   // own-property lookups are overridden: never shape-cached
     override val className get() = "Storage"
     private fun named(key: Any): Boolean = key is String && getProto()?.hasProperty(key) != true
     override fun getOwnProperty(key: Any): Prop? = if (named(key)) area.get(key as String)?.let { Prop(it, PWEC) } else super.getOwnProperty(key)

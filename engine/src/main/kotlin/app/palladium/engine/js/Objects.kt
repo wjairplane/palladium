@@ -24,8 +24,13 @@ class Desc(var value: Any? = null, var get: Any? = null, var set: Any? = null, v
     val isData get() = value != null || writable != null
 }
 
+private val NO_SLOTS = arrayOfNulls<Prop>(0)
+
 open class JSObject(@JvmField var proto: JSObject?) {
-    @JvmField val props: LinkedHashMap<Any, Prop> = LinkedHashMap(8)
+    /** Where the named properties are: for a shape ([Shape]) `slots[shape.indexOf(key)]`, in dictionary mode (shape [Shape.DICT]) `dict`. Use [ownProp]/[putProp]/[removeProp], not these. */
+    @JvmField var shape: Shape = Shape.EMPTY
+    @JvmField var slots: Array<Prop?> = NO_SLOTS
+    @JvmField var dict: LinkedHashMap<Any, Prop>? = null
     @JvmField var extensible = true
     open val className: String get() = "Object"
     open val isCallable: Boolean get() = false
@@ -35,8 +40,54 @@ open class JSObject(@JvmField var proto: JSObject?) {
     /** Private class elements. */
     var privates: HashMap<PrivateKey, Prop>? = null
 
+    constructor(proto: JSObject?, shape: Shape) : this(proto) { this.shape = shape }
+
+    // ------------------------------------------------------------------ named property storage
+    fun ownProp(key: Any): Prop? {
+        val d = dict
+        if (d != null) return d[key]
+        val i = shape.indexOf(key)
+        return if (i >= 0) slots[i] else null
+    }
+    fun putProp(key: Any, p: Prop) {
+        val d = dict
+        if (d != null) { d[key] = p; return }
+        val i = shape.indexOf(key)
+        if (i >= 0) { slots[i] = p; return }
+        addProp(key, p)
+    }
+    private fun addProp(key: Any, p: Prop) {
+        var s = shape
+        if (s === Shape.EMPTY && Shape.ENABLED) s = Realm.currentOrNull()?.emptyShape ?: s
+        val next = if (Shape.ENABLED && s !== Shape.EMPTY && !isIndexLike(key)) s.add(key) else null
+        if (next == null) { toDict(); dict!![key] = p; return }
+        val n = s.count
+        if (n == slots.size) slots = slots.copyOf(if (n < 4) 4 else n * 2)
+        slots[n] = p; shape = next
+    }
+    private fun isIndexLike(key: Any) = key is String && key.isNotEmpty() && key[0] <= '9' && key[0] >= '0' && JS.arrayIndex(key) >= 0
+    /** Leaves shape mode for good (deletes, index-like names, too many names, exotic objects). */
+    fun toDict() {
+        if (dict != null) return
+        val s = shape
+        val m = LinkedHashMap<Any, Prop>(if (s.count < 6) 8 else s.count * 2)
+        for (i in 0 until s.count) m[s.keys[i]!!] = slots[i]!!
+        dict = m; shape = Shape.DICT; slots = NO_SLOTS
+    }
+    fun removeProp(key: Any) { if (dict == null && shape.indexOf(key) < 0) return; toDict(); dict!!.remove(key) }
+    val propCount: Int get() = dict?.size ?: shape.count
+    fun clearProps() { dict = null; shape = Shape.EMPTY; slots = NO_SLOTS }
+    /** The names in insertion order (a copy). */
+    fun propKeys(): ArrayList<Any> {
+        val d = dict
+        if (d != null) return ArrayList(d.keys)
+        val s = shape; val out = ArrayList<Any>(s.count)
+        for (i in 0 until s.count) out.add(s.keys[i]!!)
+        return out
+    }
+
     // ------------------------------------------------------------------ internal methods
-    open fun getOwnProperty(key: Any): Prop? = props[key]
+    open fun getOwnProperty(key: Any): Prop? = ownProp(key)
 
     open fun defineOwnProperty(key: Any, d: Desc, throwOnFail: Boolean = false): Boolean {
         val cur = getOwnProperty(key)
@@ -69,7 +120,7 @@ open class JSObject(@JvmField var proto: JSObject?) {
         return true
     }
     protected open fun onPropChanged(key: Any, p: Prop) {}
-    protected open fun putOwn(key: Any, p: Prop) { props[key] = p }
+    protected open fun putOwn(key: Any, p: Prop) { putProp(key, p) }
 
     protected fun fail(t: Boolean, msg: String): Boolean { if (t) throw Realm.current().typeError(msg); return false }
     fun keyStr(k: Any) = if (k is JSSymbol) k.toString() else k.toString()
@@ -134,18 +185,23 @@ open class JSObject(@JvmField var proto: JSObject?) {
         removeOwn(key)
         return true
     }
-    protected open fun removeOwn(key: Any) { props.remove(key) }
+    protected open fun removeOwn(key: Any) { removeProp(key) }
 
     /** Own property keys: integer indices ascending, then strings in insertion order, then symbols. */
     open fun ownKeys(): List<Any> {
+        val all = propKeys()
+        var special = false
+        for (k in all) if (k !is String || (k.isNotEmpty() && k[0] <= '9' && k[0] >= '0' && JS.arrayIndex(k) >= 0)) { special = true; break }
+        if (!special) return all
+        // integer indices ascending first, then strings in insertion order, then symbols
         val ints = ArrayList<String>(); val strs = ArrayList<Any>(); val syms = ArrayList<Any>()
-        for (k in props.keys) when {
+        for (k in all) when {
             k is String && JS.arrayIndex(k) >= 0 -> ints.add(k)
             k is String -> strs.add(k)
             else -> syms.add(k)
         }
         if (ints.size > 1) ints.sortBy { it.toLong() }
-        val out = ArrayList<Any>(ints.size + strs.size + syms.size)
+        val out = ArrayList<Any>(all.size)
         out.addAll(ints); out.addAll(strs); out.addAll(syms)
         return out
     }
@@ -165,7 +221,7 @@ open class JSObject(@JvmField var proto: JSObject?) {
     fun get(key: String): Any? = get(key, this)
     fun put(key: Any, v: Any?): Boolean = set(key, v, this)
     /** Define a data property (non-enumerable by default flags). */
-    fun defineData(key: Any, v: Any?, flags: Int = PWC) { val p = props[key]; if (p != null && getOwnProperty(key) === p) { p.value = v; p.flags = flags; p.getter = null; p.setter = null } else putOwn(key, Prop(v, flags)) }
+    fun defineData(key: Any, v: Any?, flags: Int = PWC) { val p = ownProp(key); if (p != null && getOwnProperty(key) === p) { p.value = v; p.flags = flags; p.getter = null; p.setter = null } else putOwn(key, Prop(v, flags)) }
     fun defineAccessor(key: Any, g: Any?, s: Any?, flags: Int = PC) { putOwn(key, Prop.accessor(g, s, flags)) }
     fun getOwnData(key: Any): Any? { val p = getOwnProperty(key) ?: return null; return if (p.isAccessor) null else p.value }
 
@@ -193,7 +249,7 @@ class JSArray(proto: JSObject?, initial: Int = 0) : JSObject(proto) {
                 return null
             }
         }
-        return props[key]
+        return ownProp(key)
     }
 
     /** Fast element access (no prototype lookup for present elements). */
@@ -273,24 +329,24 @@ class JSArray(proto: JSObject?, initial: Int = 0) : JSObject(proto) {
             makeSparse()
         }
         if (n < sparseLength) {
-            val rm = props.keys.filter { val i = JS.arrayIndex(it); i >= 0 && i >= n }
-            for (k in rm) props.remove(k)
+            val rm = propKeys().filter { val i = JS.arrayIndex(it); i >= 0 && i >= n }
+            for (k in rm) removeProp(k)
         }
         sparseLength = n
     }
 
     private fun makeSparse() {
         if (sparseLength >= 0) return
-        val old = LinkedHashMap(props); props.clear()
-        for ((i, v) in dense.withIndex()) if (v !== Hole) props[i.toString()] = Prop(v, PWEC)
-        props.putAll(old)
+        val old = propKeys().map { it to ownProp(it)!! }; clearProps()
+        for ((i, v) in dense.withIndex()) if (v !== Hole) putProp(i.toString(), Prop(v, PWEC))
+        for ((k, p) in old) putProp(k, p)
         sparseLength = dense.size.toLong()
         dense = ArrayList()
     }
 
     override fun ownKeys(): List<Any> {
         if (sparseLength >= 0) { val k = super.ownKeys().toMutableList(); k.add(k.indexOfFirst { JS.arrayIndex(it) < 0 }.let { if (it < 0) k.size else it }, "length"); return k }
-        val out = ArrayList<Any>(dense.size + props.size + 1)
+        val out = ArrayList<Any>(dense.size + propCount + 1)
         for (i in dense.indices) if (dense[i] !== Hole) out.add(i.toString())
         out.add("length")
         out.addAll(super.ownKeys())

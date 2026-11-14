@@ -84,7 +84,7 @@ object JsonBuiltins {
                 ws(); if (i >= s.length || s[i] != '"') err()
                 val k = str(); ws(); if (i >= s.length || s[i] != ':') err(); i++; ws()
                 val v = value()
-                if (k == "__proto__") o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) else { val ai = JS.arrayIndex(k); o.props[k]?.let { it.value = v } ?: o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
+                if (k == "__proto__") o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) else { val ai = JS.arrayIndex(k); o.ownProp(k)?.let { it.value = v } ?: o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
                 ws(); if (i >= s.length) err()
                 if (s[i] == ',') { i++; continue }
                 if (s[i] == '}') { i++; return o }

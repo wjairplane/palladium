@@ -155,7 +155,7 @@ object Builtins {
 
     /** kind 0 keys, 1 values, 2 entries */
     fun enumerableOwn(r: Realm, o: JSObject, kind: Int): List<Any?> {
-        if (o is JSArray && o.sparseLength < 0 && o.props.isEmpty()) {
+        if (o is JSArray && o.sparseLength < 0 && o.propCount == 0) {
             val out = ArrayList<Any?>(o.dense.size)
             for ((i, v) in o.dense.withIndex()) if (v !== Hole) out.add(when (kind) { 0 -> i.toString(); 1 -> v; else -> r.newArray(listOf(i.toString(), v)) })
             return out
@@ -203,7 +203,7 @@ object Builtins {
             }
         }
         hasInstanceDefault = method(fp, symHasInstance, "[Symbol.hasInstance]", 1) { t, a, _ -> ordinaryHasInstance(t, a.arg(0)) }
-        fp.props[symHasInstance]!!.flags = 0
+        fp.ownProp(symHasInstance)!!.flags = 0
         // GeneratorFunction etc. constructors (not global)
         val gf = nativeCtor("GeneratorFunction", 1) { _, a, nt -> createDynamicFunction(r, a, "generator", nt) }
         gf.setProto(F); gf.defineData("prototype", generatorFunctionProto, 0); generatorFunctionProto.defineData("constructor", gf, PC)
@@ -246,7 +246,7 @@ object Builtins {
         method(proto, "valueOf", 0) { t, _, _ -> thisSym(t) }
         getter(proto, "description") { t, _, _ -> thisSym(t).description ?: Undefined }
         method(proto, symToPrimitive, "[Symbol.toPrimitive]", 1) { t, _, _ -> thisSym(t) }
-        proto.props[symToPrimitive]!!.flags = PC
+        proto.ownProp(symToPrimitive)!!.flags = PC
         proto.defineData(symToStringTag, "Symbol", PC)
     }
 

@@ -22,6 +22,8 @@ class Realm {
     }
 
     val vm = VM(this)
+    /** Root of this realm's shape tree: shapes are per realm so that they die with it and compiled code shared between pages never reaches one. */
+    @JvmField val emptyShape: Shape = Shape.newRoot()
     /** Per-realm lazily made intrinsics of builtin objects (never keep these in static maps keyed by the realm: see StringBuiltins). */
     internal val slots = HashMap<String, Any>()
 
@@ -129,7 +131,7 @@ class Realm {
         throw typeError("${vm.describeCallee(ctor)} is not a constructor")
     }
 
-    fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default))
+    fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default), emptyShape)
     fun protoFromCtor(ctor: JSObject, default: JSObject): JSObject {
         val p = ctor.get("prototype", ctor)
         return if (p is JSObject) p else default
@@ -209,7 +211,7 @@ class Realm {
         c.defineData("name", code.name, PC)
         if (code.isGenerator) c.defineData("prototype", JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto), PW)
         else if (!code.isArrow && !code.isAsync && code.kind == "normal") {
-            val p = JSObject(objectProto)
+            val p = JSObject(objectProto, emptyShape)
             p.defineData("constructor", c, PWC)
             c.defineData("prototype", p, PW)
         }
@@ -229,8 +231,8 @@ class Realm {
     }
 
     fun iterResult(v: Any?, done: Boolean): JSObject {
-        val o = JSObject(objectProto)
-        o.props["value"] = Prop(v, PWEC); o.props["done"] = Prop(done, PWEC)
+        val o = JSObject(objectProto, emptyShape)
+        o.putProp("value", Prop(v, PWEC)); o.putProp("done", Prop(done, PWEC))
         return o
     }
 

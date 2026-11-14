@@ -204,7 +204,7 @@ object DateBuiltins {
             for (m in order) { val f = t.get(m, t); if (JS.isCallable(f)) { val v = call(f, t, NO_ARGS); if (v !is JSObject) { res = v; break } } }
             res ?: throw typeError("Cannot convert object to primitive value")
         }
-        P.props[symToPrimitive]!!.flags = PC
+        P.ownProp(symToPrimitive)!!.flags = PC
     }
 }
 

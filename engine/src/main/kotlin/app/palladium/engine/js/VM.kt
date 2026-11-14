@@ -10,7 +10,7 @@ class Closure(proto: JSObject?, @JvmField val code: FunctionCode, @JvmField val 
     @JvmField var homeObject: JSObject? = null
     var fields: ArrayList<FieldDef>? = null
     var privateMethods: ArrayList<PrivMethod>? = null
-    init { this.realm = realm }
+    init { this.realm = realm; this.shape = realm.emptyShape }
     override val isConstructor: Boolean get() = !code.isArrow && !code.isAsync && !code.isGenerator && (code.kind == "normal" || code.isClassConstructor)
     override fun call(thisArg: Any?, args: Array<Any?>): Any? = realm!!.vm.callFunction(this, thisArg, args)
     override fun construct(args: Array<Any?>, newTarget: JSObject): Any? = realm!!.vm.constructFunction(this, args, newTarget)
@@ -408,7 +408,7 @@ class VM(val realm: Realm) {
                 Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a - 1 else { f.pc = pc; val n = JS.toNumeric(a); if (n is BigInteger) n.subtract(BigInteger.ONE) else (n as Double) - 1 } }
                 Op.TO_NUMERIC -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumeric(a) } }
 
-                Op.OBJECT -> f.push(JSObject(realm.objectProto))
+                Op.OBJECT -> f.push(JSObject(realm.objectProto, realm.emptyShape))
                 Op.ARRAY -> { pc++; f.push(JSArray(realm.arrayProto)) }
                 Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
                 Op.DEFINE_PROP -> { val k = consts[code[pc++]]!!; val v = f.stack[--f.sp]; f.pc = pc; (f.stack[f.sp - 1] as JSObject).defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
@@ -853,7 +853,7 @@ class VM(val realm: Realm) {
     fun copyDataProps(target: JSObject, src: Any?, excluded: Set<Any>) {
         if (JS.isNullish(src)) return
         val from = JS.toObject(src)
-        if (from is JSArray && from.sparseLength < 0 && from.props.isEmpty() && excluded.isEmpty()) {
+        if (from is JSArray && from.sparseLength < 0 && from.propCount == 0 && excluded.isEmpty()) {
             for ((i, v) in from.dense.withIndex()) if (v !== Hole) target.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true))
             return
         }

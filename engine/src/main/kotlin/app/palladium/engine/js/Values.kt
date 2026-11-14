@@ -311,7 +311,7 @@ object JS {
     }
 
     /** Fast property read without invoking getters (diagnostics). */
-    fun getSimple(o: JSObject, key: String): Any? { var x: JSObject? = o; while (x != null) { val p = x.props[key]; if (p != null) return if (p.isAccessor) null else p.value; x = x.proto }; return null }
+    fun getSimple(o: JSObject, key: String): Any? { var x: JSObject? = o; while (x != null) { val p = x.ownProp(key); if (p != null) return if (p.isAccessor) null else p.value; x = x.proto }; return null }
 
     /** Array index from a property key string, or -1. */
     fun arrayIndex(key: Any?): Int {

@@ -15,6 +15,7 @@ internal fun kebab(k: String): String = when {
 
 /** element.style: a live view over the inline `style` attribute. */
 class StyleObj(proto: JSObject?, val el: Element) : JSObject(proto) {
+    init { toDict() }   // own-property lookups are overridden: never shape-cached
     override val className get() = "CSSStyleDeclaration"
     fun decls(): List<Declaration> = CssParser.parseDeclarations(el.getAttribute("style") ?: "")
     private fun write(l: List<Declaration>) { el.setAttribute("style", l.joinToString(" ") { "${it.prop}: ${it.value}${if (it.important) " !important" else ""};" }) }
@@ -26,13 +27,14 @@ class StyleObj(proto: JSObject?, val el: Element) : JSObject(proto) {
         write(l)
     }
     fun setCss(css: String) = el.setAttribute("style", css)
-    private fun member(key: Any) = key !is String || props.containsKey(key) || proto?.hasProperty(key) == true || key.toIntOrNull() != null
+    private fun member(key: Any) = key !is String || ownProp(key) != null || proto?.hasProperty(key) == true || key.toIntOrNull() != null
     override fun get(key: Any, receiver: Any?): Any? = if (!member(key)) getProp(kebab(key as String)) else super.get(key, receiver)
     override fun set(key: Any, value: Any?, receiver: Any?): Boolean =
         if (!member(key)) { setProp(kebab(key as String), if (JS.isNullish(value)) "" else JS.toStringSafe(value)); true } else super.set(key, value, receiver)
 }
 
 private class DatasetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
+    init { toDict() }   // own-property lookups are overridden: never shape-cached
     override val className get() = "DOMStringMap"
     private fun attr(k: String) = "data-" + kebab(k)
     override fun getOwnProperty(key: Any): Prop? = if (key is String) el.getAttribute(attr(key))?.let { Prop(it, PWEC) } else super.getOwnProperty(key)
