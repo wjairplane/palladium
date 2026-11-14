@@ -240,5 +240,18 @@
   }
   Object.assign(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
 
+  // img.decode(): resolves once the image is decoded, rejects with EncodingError if it is broken (sites wait on it before showing an image)
+  if (g.Element) def(g.Element.prototype, {
+    decode() {
+      const img = this;
+      return new Promise((resolve, reject) => {
+        const done = () => (img.complete && img.naturalWidth > 0) ? resolve() : reject(new DOMException('The source image cannot be decoded.', 'EncodingError'));
+        if (!(img instanceof g.HTMLImageElement) || img.complete) { done(); return; }
+        const on = () => { img.removeEventListener('load', on); img.removeEventListener('error', on); done(); };
+        img.addEventListener('load', on); img.addEventListener('error', on);
+      });
+    },
+  });
+
   def(g, { DOMException, TextEncoder, TextDecoder, Blob, File, Headers, FormData, AbortSignal, AbortController, Request, Response, ProgressEvent, XMLHttpRequest, fetch: fetchImpl });
 })(globalThis);

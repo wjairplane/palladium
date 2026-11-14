@@ -180,7 +180,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         sheetsSeenVersion = doc.version; sheetsReady = true
         val t0 = System.nanoTime()
         // a page whose images are still on their way is shown now; they appear as they arrive and the load ends with a layout
-        if (startImages(apply = !javascriptEnabled).any { !it.isDone }) showNow()   // no scripts to see srcset choices: the layout uses them
+        if (startImages().any { !it.isDone }) showNow()
         inLoad = true
         try { prefetchImages() } finally { inLoad = false }
         timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
@@ -288,57 +288,67 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /**
      * Start downloading the document's `<img>` sources on the pool (document order, so roughly the first screen first) and return
-     * their futures; doesn't wait. [apply]: also write the chosen srcset candidate into `src` (done once scripts have run, so they
-     * see the attributes the page set).
+     * their futures; doesn't wait.
      */
-    fun startImages(apply: Boolean = false): List<Future<*>> {
+    fun startImages(): List<Future<*>> {
         val urls = LinkedHashSet<String>()
         val root = doc.documentElement ?: return emptyList()
         for (e in root.descendants()) {
-            if (e.isHtml("img") || (e.isHtml("input") && e.getAttribute("type")?.lowercase() == "image")) {
-                val src = pickSrc(e, apply) ?: continue
-                urls.add(UrlUtil.resolve(doc.url, src))
-            }
+            if (e.isHtml("img")) imageChoice(e)?.let { urls.add(it.url) }
+            else if (e.isHtml("input") && e.getAttribute("type")?.lowercase() == "image") e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { urls.add(UrlUtil.resolve(doc.url, it)) }
         }
         val out = ArrayList<Future<*>>()
         for (u in urls) {
             if (out.size >= 150) break
             val cur = images[u]
             if (cur is ImageInfo || cur === MISSING) continue
-            try { out.add(imageFetches.computeIfAbsent(u) { pool.submit { loadImage(u) } }) } catch (e: RejectedExecutionException) { break }   // page shut down
+            requestImage(u)?.let { out.add(it) } ?: break
         }
         return out
     }
 
     /** Fetch <img> sources in parallel so layout has intrinsic sizes; waits at most [timeoutMs]. */
     fun prefetchImages(timeoutMs: Long = 15000) {
-        val futures = startImages(apply = true)
+        val futures = startImages()
         val deadline = System.currentTimeMillis() + timeoutMs
         for (f in futures) try { f.get(maxOf(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); break } catch (e: Exception) {}
     }
 
-    /** Choose an image source honoring srcset / lazy-loading data attributes. */
-    fun pickSrc(e: Element, apply: Boolean = true): String? {
-        val srcset = e.getAttribute("srcset") ?: e.getAttribute("data-srcset")
-        var src = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("data:image/gif;base64,R0lGOD") && !it.startsWith("data:image/svg+xml;base64,PHN2Zy") && it != "#" }
-        if (src == null) src = e.getAttribute("data-src") ?: e.getAttribute("data-lazy-src") ?: e.getAttribute("data-original")
-        if (srcset != null) {
-            val cands = srcset.split(SRCSET_SEP).mapNotNull { c -> val p = Scan.words(c); if (p.isEmpty() || p[0].isEmpty()) null else p[0] to (p.getOrNull(1) ?: "1x") }
-            val dpr = 2.0
-            val target = deviceWidth * dpr
-            val pick = cands.filter { it.second.endsWith("w") }.sortedBy { it.second.dropLast(1).toDoubleFast() ?: 0.0 }.let { ws -> ws.firstOrNull { (it.second.dropLast(1).toDoubleFast() ?: 0.0) >= target / 2 } ?: ws.lastOrNull() }
-                ?: cands.firstOrNull { it.second == "2x" } ?: cands.firstOrNull()
-            if (pick != null && (src == null || e.getAttribute("src").isNullOrBlank() || pick.second.endsWith("w"))) src = pick.first
-        }
-        if (apply && src != null && e.getAttribute("src") != src && e.isHtml("img")) { e.attrs["src"] = src; sheetsVersion++ }   // a tree built before has another image here
-        return src
+    /** Start fetching the image at [u] unless it is on its way or done; the future of its download (null once the page is shut down). */
+    fun requestImage(u: String): Future<*>? =
+        try { imageFetches.computeIfAbsent(u) { pool.submit { loadImage(u) } } } catch (e: RejectedExecutionException) { null }   // page shut down
+
+    /** An image settled (decoded, or failed for good): the script runner fires `load`/`error` on the `<img>`s that waited for it. */
+    @Volatile var onImageSettled: ((String) -> Unit)? = null
+    /** 1 decoded, 2 failed, 0 not asked for yet or still on its way. */
+    fun imageState(u: String): Int = when (images[u]) { is ImageInfo -> 1; MISSING -> 2; else -> 0 }
+
+    private val choices = java.util.IdentityHashMap<Element, ImageChoice?>()
+    private var choicesVersion = -1
+    private var choicesKey = ""
+    /**
+     * What this `<img>` shows now: the choice HTML's source selection makes ([ImageSelect]) for this viewport and pixel ratio. Kept per
+     * element until the DOM or the viewport changes, since layout asks for every image on every pass.
+     */
+    @Synchronized override fun imageChoice(img: Element, baseUrl: String): ImageChoice? {
+        val key = "$layoutWidth/$layoutHeight/$devicePixelRatio/$baseUrl"
+        if (choicesVersion != doc.version || choicesKey != key) { choices.clear(); choicesVersion = doc.version; choicesKey = key }
+        if (choices.containsKey(img)) return choices[img]
+        val env = Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+        val c = ImageSelect.choose(img, ImageSelect.Context(env, baseUrl, imageTypes))
+        choices[img] = c
+        return c
     }
+    fun imageChoice(img: Element): ImageChoice? = imageChoice(img, doc.url)
+    private val imageTypes by lazy { ImageSelect.typesOf(platform.imageAccept) }
 
     fun loadImage(u: String): ImageInfo? {
         val cur = images[u]
         if (cur is ImageInfo) return cur
         if (cur === MISSING) return null
-        return fetchingNow { loadImageNow(u) }
+        val r = fetchingNow { loadImageNow(u) }
+        if (imageState(u) != 0) onImageSettled?.invoke(u)
+        return r
     }
     private fun loadImageNow(u: String): ImageInfo? {
         return try {
@@ -587,7 +597,6 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
         /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */
         @JvmField @Volatile var defaultScriptBudgetMs = 5000L
-        private val SRCSET_SEP = Regex(",\\s+")
         private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
         private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)
         private val CSS_URL = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)")

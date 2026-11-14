@@ -2,6 +2,7 @@ package app.palladium.engine.js.dom
 
 import app.palladium.engine.browser.Forms
 import app.palladium.engine.css.CssParser
+import app.palladium.engine.css.Scan
 import app.palladium.engine.dom.Comment
 import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.DocumentFragment
@@ -41,6 +42,18 @@ object DomBindings {
         }
     }
 
+    /** What the page knows about `<img>` downloads, for `complete`, `naturalWidth`/`naturalHeight` and `currentSrc`. */
+    interface ImageApi {
+        fun currentSrc(e: Element): String
+        fun complete(e: Element): Boolean
+        fun natural(e: Element): Pair<Double, Double>
+    }
+    private val NoImages = object : ImageApi {
+        override fun currentSrc(e: Element) = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { UrlUtil.resolve(e.document?.url ?: "", it) } ?: ""
+        override fun complete(e: Element) = true
+        override fun natural(e: Element) = 0.0 to 0.0
+    }
+
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
         var readyState = "loading"; var currentScript: Element? = null
         var log: (String) -> Unit = {}
@@ -51,6 +64,7 @@ object DomBindings {
         /** Layout geometry for this realm's scripts (see [ScriptLayout]). */
         val geo = GeoCache(layout)
         var rects: DomRects? = null
+        var images: ImageApi = NoImages
     }
 
     fun install(r: Realm, doc: Document, layout: ScriptLayout = NoLayout): Host = with(r) {
@@ -273,8 +287,22 @@ object DomBindings {
             el(t).let { e -> if (e.namespace == Element.HTML_NS) e.setAttribute(name, str(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
         }
         htmlString("lang"); htmlString("title"); htmlString("dir") { v -> v?.lowercase()?.takeIf { it == "ltr" || it == "rtl" || it == "auto" } ?: "" }
-        reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img")); reflect("integrity", setOf("script", "link"))
+        reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img", "video", "audio")); reflect("integrity", setOf("script", "link"))
         reflect("rel", setOf("link", "a", "area")); reflect("media", setOf("link", "style", "source")); reflect("as", setOf("link"))
+        // <img>: the state of its download (`complete` is how React's hydration tells that an image loaded before its listeners were there)
+        // and the strings the page sets to change what it shows; other elements read them as undefined, as on the web
+        reflect("srcset", setOf("img", "source")); reflect("sizes", setOf("img", "source")); reflect("alt", setOf("img", "area", "input"))
+        reflect("loading", setOf("img", "iframe")); reflect("decoding", setOf("img")); reflect("fetchPriority", setOf("img", "link", "script"), "fetchpriority"); reflect("referrerPolicy", setOf("img", "a", "area", "link", "script", "iframe"), "referrerpolicy")
+        fun imgGet(name: String, get: (Element) -> Any?) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.isHtml("img")) get(e) else Undefined } }) { t, _, _ -> if (el(t).isHtml("img")) Undefined else { (t as JSObject).defineData(name, Undefined, PWEC); Undefined } }
+        imgGet("complete") { e -> host.images.complete(e) }
+        imgGet("naturalWidth") { e -> Math.floor(host.images.natural(e).first) }
+        imgGet("naturalHeight") { e -> Math.floor(host.images.natural(e).second) }
+        imgGet("currentSrc") { e -> host.images.currentSrc(e) }
+        // width/height: the attribute if it has one, else the image's own size; set, they write the attribute
+        for (dim in listOf("width", "height")) accessor(elementProto, dim, { t, _, _ ->
+            val e = el(t)
+            if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
         val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")
         accessor(elementProto, "type", { t, _, _ ->
             val e = el(t)

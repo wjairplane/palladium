@@ -189,12 +189,14 @@ class BoxBuilder(
         rb.inlineLevel = isInlineDisplay(disp) || disp == "inline" || disp == "list-item" && false
         boxOf[c] = rb
         if (kind == ReplacedKind.IMAGE) {
-            val src = c.getAttribute("src")
+            val choice = res.imageChoice(c, doc.url)
             rb.alt = c.getAttribute("alt")
-            if (src != null) {
-                val abs = UrlUtil.resolve(doc.url, src.trim())
+            if (choice != null) {
+                val abs = choice.url
+                rb.imageUrl = abs
                 rb.image = res.image(abs)
-                rb.intrinsicW = rb.image?.width; rb.intrinsicH = rb.image?.height
+                // an image picked for a denser screen is that many times smaller on the page (`2x`, or `480w` for a slot narrower than 480 px)
+                rb.intrinsicW = rb.image?.let { it.width / choice.density }; rb.intrinsicH = rb.image?.let { it.height / choice.density }
             }
             if (rb.image == null) {
                 // broken image: if alt non-empty and no explicit dimensions, render as inline text
@@ -221,8 +223,8 @@ class BoxBuilder(
         if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
             // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives
             val aw = c.getAttribute("width")?.trim()?.toDoubleFast(); val ah = c.getAttribute("height")?.trim()?.toDoubleFast()
-            if (aw != null && ah != null && aw > 0 && ah > 0 && c.getAttribute("src") != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
-            c.getAttribute("src")?.let { res.imageSizeGuessed(UrlUtil.resolve(doc.url, it.trim()), rb.intrinsicW!!, rb.intrinsicH!!) }
+            if (aw != null && ah != null && aw > 0 && ah > 0 && rb.imageUrl != null) { rb.intrinsicW = aw; rb.intrinsicH = ah } else { rb.intrinsicW = 0.0; rb.intrinsicH = 0.0 }
+            rb.imageUrl?.let { res.imageSizeGuessed(it, rb.intrinsicW!!, rb.intrinsicH!!) }
         }
         return rb
     }

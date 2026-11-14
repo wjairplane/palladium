@@ -811,8 +811,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val e = r.element
         when (r.kind) {
             ReplacedKind.IMAGE -> {
-                val src = e?.getAttribute("src")
-                val url = src?.let { UrlUtil.resolve(tree.doc.url, it.trim()) }
+                val url = r.imageUrl ?: e?.getAttribute("src")?.let { UrlUtil.resolve(tree.doc.url, it.trim()) }
                 if (url != null) host.svgImage(url)?.let { svg -> drawObjectFit(g, r, null, cx, cy, cw, ch) { dx, dy, dw, dh -> g.save(); g.clipRect(cx, cy, cw, ch); SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, dx, dy, dw, dh); g.restore() }; return }
                 val img = url?.let { host.image(it) } ?: r.image?.handle?.takeIf { it !is Element }
                 if (img != null) {
