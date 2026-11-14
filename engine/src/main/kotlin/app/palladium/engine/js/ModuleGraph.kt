@@ -31,6 +31,8 @@ class ModuleRecord(val url: String, val fileName: String, val code: FunctionCode
     internal var capability: PromiseCapability? = null
     internal val asyncParents = ArrayList<ModuleRecord>()
     internal var pendingAsyncDeps = 0
+    /** [ModuleSystem.evaluate] has been asked for (a second script for the same URL only fires `load`). */
+    val evaluationRequested get() = capability != null || status >= EVALUATING
     val statusName get() = arrayOf("unlinked", "linking", "linked", "evaluating", "evaluating-async", "evaluated")[status]
     override fun toString() = "Module($url)"
 }
@@ -92,6 +94,7 @@ class ModuleSystem(private val realm: Realm) {
     var host: ModuleHost? = null
     private var asyncCounter = 0L
 
+    fun unregister(rec: ModuleRecord) { if (map[rec.url] === rec) map.remove(rec.url); if (byFile[rec.fileName] === rec) byFile.remove(rec.fileName) }
     fun register(rec: ModuleRecord) { if (!rec.inline) map.putIfAbsent(rec.url, rec); byFile.putIfAbsent(rec.fileName, rec) }
     fun forFile(fileName: String): ModuleRecord? = byFile[fileName]
 

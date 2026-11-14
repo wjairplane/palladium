@@ -41,12 +41,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * (a live page only for [LIVE_LOAD_WAIT_MS]); a deterministic page runs them in insertion order, waiting for each, so the
  * result never depends on network timing.
  *
- * Module scripts (`type=module`) run when they need no module graph: no static `import`, no `export ... from`, no top-level `await`
- * ([Modules]). They are deferred (inline ones too, unless `async`), so they run after the classic scripts, in document order with the
- * `defer` ones, before DOMContentLoaded; a script-inserted one is async like any inserted script. Others are skipped with a
- * `js: module skipped (...)` line. `nomodule` scripts don't run in a document whose modules can run; but if any static module script
- * of the document had to be skipped (the page may rely on its `nomodule` fallback), the document is treated as a browser without
- * modules, see [legacy].
+ * Module scripts (`type=module`, inline or external) run with their whole static import graph: the graph is fetched in parallel on the
+ * page's pool (each module compiled there, its imports requested as soon as it arrives), then built into the realm's module map on the
+ * script thread, linked and evaluated ([ModuleSystem]). They are deferred (inline ones too, unless `async`), so they run after the classic
+ * scripts, in document order with the `defer` ones, before DOMContentLoaded; a script-inserted one is async like any inserted script.
+ * `import()` fetches its graph the same way but never blocks the script thread (a deterministic page waits for it before moving virtual
+ * time on). `nomodule` scripts never run. Import maps (`<script type=importmap>`) are read before any module is loaded.
  */
 class ScriptRunner(private val page: Page) {
     private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?, val nesting: Int) { var runs = 0 }
@@ -54,8 +54,6 @@ class ScriptRunner(private val page: Page) {
     /** A script-inserted external script: fetched on the page's pool, run on the script thread. */
     private class Dyn(val el: Element, val url: String, val inOrder: Boolean, val module: Boolean = false) { @Volatile var result: Fetched? = null; var future: Future<Fetched>? = null }
     private class Fetched(val code: String?, val error: String?)
-    /** A module script ready to run: what it fetched and compiled to, or why it can't run ([reason]: needs the module graph; [parseError]: a SyntaxError to report when its turn comes). */
-    private class Prepared(val res: Fetched?, val rec: ModuleRecord?, val parseError: JSException?, val reason: String?)
     private enum class Kind { NONE, CLASSIC, MODULE }
     /** [Fetched.error] of a download cut short by closing the page: not a failure to report. */
     private val CANCELLED = "cancelled"
@@ -109,7 +107,7 @@ class ScriptRunner(private val page: Page) {
 
     // Counters for the "scripts:" summary line and the error cap.
     private var nFound = 0; private var nRun = 0; private var nFetchFailed = 0; private var nSkippedType = 0
-    private var nModulesRun = 0; private var nSkippedModule = 0; private var nSkippedLegacy = 0; private var nSkippedNoModule = 0
+    private var nModulesRun = 0; private var nModulesFailed = 0; private var nSkippedNoModule = 0
     private var nDynamic = 0; private var nDynamicRun = 0; private var nErrors = 0; private var nNotShown = 0; private var nBudget = 0
     private var deadlineHit = false
     /** A live page's load stopped waiting for its scripts, which went on. */
@@ -173,8 +171,6 @@ class ScriptRunner(private val page: Page) {
         for (e in all) { e.scriptStarted = true; e.parserInserted = true; e.forceAsync = false }
         val scripts = all.filter { kindOf(it) != Kind.NONE }
         nFound = all.size; nSkippedType = all.size - scripts.size
-        staticModules = scripts.filter { kindOf(it) == Kind.MODULE }
-        staticNoModule = scripts.any { kindOf(it) == Kind.CLASSIC && it.hasAttribute("nomodule") }
         if (scripts.isEmpty()) { stopped = true; executor.shutdown(); page.platform.log("scripts: ${summary(t0)}"); return }
         // classic scripts in document order (async ones included: deterministic), then `defer` ones, as after parsing in a browser
         // (a module is deferred whatever its attributes, unless async; `defer` means nothing on one)
@@ -200,10 +196,10 @@ class ScriptRunner(private val page: Page) {
         if (nDynamic > 0) parts.add("$nDynamic inserted by scripts ($nDynamicRun run${if (dynQueue.isNotEmpty()) ", ${dynQueue.size} still loading" else ""})")
         if (nFetchFailed > 0) parts.add("$nFetchFailed failed to fetch")
         if (nSkippedType > 0) parts.add("$nSkippedType skipped (type)")
-        if (nSkippedModule > 0) parts.add("$nSkippedModule skipped (module imports)")
-        if (nSkippedLegacy > 0) parts.add("$nSkippedLegacy skipped (module fallback)")
         if (nSkippedNoModule > 0) parts.add("$nSkippedNoModule skipped (nomodule)")
         parts.add("$nErrors error${if (nErrors == 1) "" else "s"}" + if (nNotShown > 0) " ($nNotShown not shown)" else "")
+        if (nModulesFailed > 0) parts.add("$nModulesFailed modules failed")
+        realm?.let { if (it.moduleMap.isNotEmpty()) parts.add("${it.moduleMap.size} module files") }
         if (nBudget > 0) parts.add("$nBudget stopped by the time budget")
         if (deadlineHit) parts.add(if (loadOutlasted) "load deadline passed, scripts go on" else "load deadline hit")
         if (realm != null && !stopped) { parts.add("${pending.size} timers pending"); parts.add(if (page.liveScripts) "live" else "deterministic") }
@@ -239,6 +235,8 @@ class ScriptRunner(private val page: Page) {
         stopped = true; live = false
         realm?.interrupted = true
         while (true) (inflight.poll() ?: break).cancel(true)   // abandoned: a fetch that still finishes posts nothing
+        for (f in modFetches.values) f.completeExceptionally(java.util.concurrent.CancellationException())
+        modFetches.clear(); importReady.clear()
         executor.shutdownNow()
         if (!was && realm != null) page.platform.log("scripts: stopped ($reason)" + if (nNotShown > 0) ", $nNotShown more errors not shown" else "")
     }
@@ -262,7 +260,7 @@ class ScriptRunner(private val page: Page) {
         try { executor.execute {
             if (changed && live && !stopped) page.platform.log(if (v) "scripts: timers resumed (page visible)" else "scripts: timers paused (page hidden, ${pending.size} pending)")
             if (visible && held.isNotEmpty()) { val tasks = ArrayList(held); held.clear(); for (t in tasks) runTask(t) }
-            if (visible && dynHeld) { dynHeld = false; pumpDynamic(false); afterTask() }
+            if (visible && dynHeld) { dynHeld = false; pumpDynamic(false); pumpImports(false); afterTask() }
             rearm()
         } } catch (e: RejectedExecutionException) {}
     }
@@ -414,7 +412,7 @@ class ScriptRunner(private val page: Page) {
     }
     private fun runnable(e: Element) = kindOf(e) != Kind.NONE
     private fun isModule(e: Element) = kindOf(e) == Kind.MODULE
-    private fun skippedTotal() = nSkippedType + nSkippedModule + nSkippedLegacy + nSkippedNoModule
+    private fun skippedTotal() = nSkippedType + nSkippedNoModule
 
     /** Called on the script thread (between scripts) once the render-blocking parser scripts have run: the page can be shown. */
     @Volatile var onRenderBlockingDone: (() -> Unit)? = null
@@ -434,11 +432,20 @@ class ScriptRunner(private val page: Page) {
     /** Start downloading the document's external scripts now (the page can do other work, such as showing itself, meanwhile). Loading thread. */
     fun prefetch() {
         val root = page.doc.documentElement ?: return
-        val all = (sequenceOf(root) + root.descendants()).filter { it.isHtml("script") && runnable(it) }.toList()
-        // `nomodule` scripts don't run beside modules that run: they are fetched only if the document turns out to be a legacy one ([legacy])
-        val withModules = all.any { isModule(it) }
-        for (s in all) if (s !in fetches && !(withModules && !isModule(s) && s.hasAttribute("nomodule")))
-            s.getAttribute("src")?.takeIf { it.isNotBlank() }?.let { src -> startFetch(UrlUtil.resolve(page.doc.url, src.trim()), moduleMode(s))?.let { fetches[s] = it } }
+        val every = (sequenceOf(root) + root.descendants()).toList()
+        readImportMap(every)
+        val all = every.filter { it.isHtml("script") && runnable(it) }
+        // `nomodule` scripts never run (this engine runs modules), so they aren't fetched
+        for (s in all) if (s !in fetches && !(!isModule(s) && s.hasAttribute("nomodule"))) {
+            val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
+            if (src != null) {
+                val url = UrlUtil.resolve(page.doc.url, src.trim())
+                if (isModule(s)) requestModule(url, moduleMode(s) == true)
+                else startFetch(url)?.let { fetches[s] = it }
+            } else if (isModule(s)) prefetchInlineModule(s.textContent, moduleMode(s) == true)
+        }
+        for (l in every) if (l.isHtml("link") && (l.getAttribute("rel") ?: "").split(' ').any { it.equals("modulepreload", true) })
+            l.getAttribute("href")?.takeIf { it.isNotBlank() }?.let { requestModule(UrlUtil.resolve(page.doc.url, it.trim()), l.getAttribute("crossorigin").equals("use-credentials", true)) }
     }
 
     private fun runAll(scripts: List<Element>) {
@@ -456,6 +463,7 @@ class ScriptRunner(private val page: Page) {
         JsShell.installConsole(r) { console(it) }
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
+        r.modules.host = moduleHost
         h.log = { page.platform.log("js: $it") }
         WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
         if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
@@ -478,7 +486,7 @@ class ScriptRunner(private val page: Page) {
             if (!page.liveScripts && loadDeadline != 0L && System.nanoTime() > loadDeadline) { deadlineHit = true; page.platform.log("js: page took too long to load, skipping the remaining scripts"); break }
             val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
             if (isModule(s)) { runStaticModule(s, src?.let { UrlUtil.resolve(page.doc.url, it.trim()) }); runSoon(); parserIndex++; continue }
-            if (s.hasAttribute("nomodule") && !legacy(true)) { nSkippedNoModule++; parserIndex++; continue }
+            if (s.hasAttribute("nomodule")) { nSkippedNoModule++; parserIndex++; continue }
             if (src != null) {
                 val url = UrlUtil.resolve(page.doc.url, src.trim())
                 val res = awaitFetch(fetches[s] ?: startFetch(url), url, if (page.liveScripts) 0L else loadDeadline)
@@ -496,6 +504,7 @@ class ScriptRunner(private val page: Page) {
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         // `load` waits for the scripts inserted so far (a live page only briefly: later ones run as they arrive)
         if (dynQueue.isNotEmpty()) pumpDynamic(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
+        if (pendingImports.get() > 0) pumpImports(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
         fire(r, h, "load", target = r.global, state = "complete")
         if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
         else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }
@@ -597,13 +606,21 @@ class ScriptRunner(private val page: Page) {
     }
 
     // ------------------------------------------------------------------ module scripts
-    /** The document's own `<script type=module>`s, whether any classic script of it has `nomodule`, and what the modules said (see [legacy]). */
-    private var staticModules: List<Element> = emptyList()
-    private var staticNoModule = false
-    private var staticNeedsGraph = false
-    private var legacyDecision: Boolean? = null
-    private val prepared = HashMap<Element, Prepared>()
+    /** What fetching and compiling one module gave: its code, or why there is none ([error]: fetch; [parseError]; [retry]: compile again on the script thread, the pool thread's stack was too small). */
+    private class ModSource(val fc: FunctionCode?, val error: String?, val parseError: SyntaxErrorEx?, val retry: Boolean, val code: String?)
+    /** A module graph that can't be built: [kind] "fetch", "resolve" or "parse"; [value] the JS error to report, if any. */
+    private class GraphError(val kind: String, val url: String, val value: Any?, val msg: String) : Exception(msg)
+
+    /** Every module of the page by URL (failures too: as in a browser, a failed fetch is remembered). One download and one compile per URL. */
+    private val modFetches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<ModSource>>()
+    @Volatile private var importMap = ImportMap.EMPTY
+    private var importMapSeen = false
+    /** `import()`s and script-inserted modules whose graph is still downloading, and the continuations of those that arrived. */
+    private val pendingImports = java.util.concurrent.atomic.AtomicInteger()
+    private val importReady = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+    private var pumpingImports = false
     private val moduleNames = HashMap<Element, String>()
+    private val schemeRe = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
 
     /** How an element's module fetch carries credentials: true for `crossorigin=use-credentials`, false otherwise (same-origin only); null for a classic script. */
     private fun moduleMode(e: Element): Boolean? = if (isModule(e)) e.getAttribute("crossorigin").equals("use-credentials", true) else null
@@ -611,103 +628,207 @@ class ScriptRunner(private val page: Page) {
     /** What a module is called in errors and logs: its URL, or `inline-module#N` for inline ones of the document. */
     private fun moduleName(s: Element, url: String?): String = url ?: moduleNames.getOrPut(s) { "inline-module#${moduleNames.size + 1}" }
 
+    private val moduleHost = object : ModuleHost {
+        override fun resolve(specifier: String, referrerUrl: String): String =
+            try { importMap.resolve(specifier, referrerUrl) } catch (e: ResolveError) { throw (realm ?: Realm.current()).typeError(e.message ?: "cannot resolve module") }
+        override fun baseUrl(fileName: String) = if (schemeRe.containsMatchIn(fileName)) fileName else page.doc.url
+        override fun loadGraph(url: String, referrerUrl: String, done: (ModuleRecord?, Any?) -> Unit) {
+            pendingImports.incrementAndGet()
+            whenGraphReady(url, false) {
+                importReady.offer {
+                    pendingImports.decrementAndGet()
+                    val r = realm
+                    if (r != null) {
+                        var rec: ModuleRecord? = null; var err: Any? = null
+                        try { rec = buildGraph(url, false) }
+                        catch (g: GraphError) { err = g.value ?: r.typeError("Failed to fetch dynamically imported module: $url" + if (g.msg != CANCELLED) " (${g.msg})" else "").value; noteFailure(g, "import()") }
+                        guarded(SCRIPT_BUDGET_MS, "import()") { done(rec, err); r.runMicrotasks() }
+                    }
+                }
+                postImports()
+            }
+        }
+    }
+
+    // ---- import maps
+    private fun readImportMap(all: List<Element>) {
+        if (importMapSeen) return
+        for (e in all) if (e.isHtml("script") && (e.getAttribute("type") ?: "").trim().equals("importmap", true) && e.getAttribute("src").isNullOrBlank()) { importMapSeen = true; applyImportMap(e.textContent); return }
+    }
+    private fun applyImportMap(text: String) {
+        try { importMap = ImportMap.parse(text, page.doc.url) } catch (e: IllegalArgumentException) { page.platform.log("js: import map ignored: ${e.message}") }
+    }
+    /** An import map inserted by script counts only if no module was requested yet and the document has none. */
+    private fun lateImportMap(text: String) {
+        if (importMapSeen || modFetches.isNotEmpty()) { page.platform.log("js: import map ignored (inserted after a module was requested, or the document already has one)"); return }
+        importMapSeen = true; applyImportMap(text)
+    }
+
+    // ---- fetching the graph (pool threads)
+    private fun compileSource(code: String, name: String): ModSource = try { ModSource(Modules.compile(code, name), null, null, false, code) }
+        catch (e: SyntaxErrorEx) { ModSource(null, null, e, false, code) }
+        catch (e: IllegalStateException) { ModSource(null, null, SyntaxErrorEx(e.message ?: "Syntax error", 0, 0), false, code) }
+        catch (e: StackOverflowError) { ModSource(null, null, null, true, code) }
+
+    /** Start (once) downloading and compiling the module at [url]; its imports are requested as soon as it is compiled. */
+    private fun requestModule(url: String, creds: Boolean): java.util.concurrent.CompletableFuture<ModSource> {
+        val f = java.util.concurrent.CompletableFuture<ModSource>()
+        modFetches.putIfAbsent(url, f)?.let { return it }
+        if (stopped) { f.cancel(true); return f }
+        try {
+            inflight.add(page.submitFetch {
+                val res = fetchScript(url, creds)
+                val ms = if (res.code == null) ModSource(null, res.error ?: "failed", null, false, null) else compileSource(res.code, url)
+                if (!stopped) { f.complete(ms); prefetchImports(ms, url, creds) }
+            })
+        } catch (e: RejectedExecutionException) { f.cancel(true) }
+        return f
+    }
+    private fun prefetchImports(ms: ModSource, url: String, creds: Boolean) {
+        val reqs = ms.fc?.module?.requests ?: return
+        for (spec in reqs) try { requestModule(importMap.resolve(spec, url), creds) } catch (e: ResolveError) {}
+    }
+    private fun prefetchInlineModule(text: String, creds: Boolean) {
+        if (text.isBlank() || !text.contains("import") && !text.contains("export")) return
+        try { inflight.add(page.submitFetch { prefetchImports(compileSource(text, "inline-module-prefetch"), page.doc.url, creds) }) } catch (e: RejectedExecutionException) {}
+    }
+
+    /** Calls [cb] on a pool thread once [url] and everything it imports (transitively) has been fetched, or failed. */
+    private fun whenGraphReady(url: String, creds: Boolean, cb: () -> Unit) {
+        val pending = java.util.concurrent.atomic.AtomicInteger(1)
+        val seen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        fun visit(u: String) {
+            if (!seen.add(u)) return
+            pending.incrementAndGet()
+            requestModule(u, creds).whenComplete { ms, _ ->
+                ms?.fc?.module?.requests?.forEach { spec -> try { visit(importMap.resolve(spec, u)) } catch (e: ResolveError) {} }
+                if (pending.decrementAndGet() == 0) cb()
+            }
+        }
+        visit(url)
+        if (pending.decrementAndGet() == 0) cb()
+    }
+
+    // ---- building the graph (script thread)
+    private fun awaitModule(f: java.util.concurrent.CompletableFuture<ModSource>, url: String): ModSource {
+        val deadline = if (page.liveScripts) 0L else loadDeadline
+        val w0 = System.nanoTime()
+        try { return f.get(if (deadline == 0L) 60_000L else maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) }
+        catch (e: TimeoutException) { deadlineHit = true; page.platform.log("js: gave up waiting for $url (load deadline)"); throw GraphError("fetch", url, null, "timed out") }
+        catch (e: InterruptedException) { Thread.currentThread().interrupt(); throw GraphError("fetch", url, null, CANCELLED) }
+        catch (e: Exception) { throw GraphError("fetch", url, null, CANCELLED) }
+        finally { fetchWaitNanos += System.nanoTime() - w0 }
+    }
+
+    /** The module record of [url] with its whole static graph built into the realm's module map (what is already there is reused); throws [GraphError]. */
+    private fun buildGraph(url: String, creds: Boolean): ModuleRecord {
+        val r = realm ?: throw GraphError("fetch", url, null, CANCELLED)
+        val created = ArrayList<ModuleRecord>()
+        val prev = Realm.enter(r)
+        try { return buildModule(r, url, creds, created) }
+        catch (e: Throwable) { for (m in created) r.modules.unregister(m); throw e }
+        finally { Realm.leave(prev) }
+    }
+    private fun buildModule(r: Realm, url: String, creds: Boolean, created: ArrayList<ModuleRecord>): ModuleRecord {
+        r.moduleMap[url]?.let { return it }
+        val ms = awaitModule(requestModule(url, creds), url)
+        if (ms.error != null) throw GraphError("fetch", url, null, ms.error)
+        var fc = ms.fc
+        if (fc == null) {
+            val again = if (ms.retry) compileSource(ms.code!!, url) else ms
+            fc = again.fc ?: throw GraphError("parse", url, again.parseError?.let { r.syntaxErrorAt(it, url).value } ?: r.syntaxError("stack overflow while parsing").value, again.parseError?.message ?: "stack overflow while parsing")
+        }
+        val rec = ModuleRecord(url, url, fc)
+        r.modules.register(rec); created.add(rec)
+        buildImports(r, rec, creds, created)
+        return rec
+    }
+    private fun buildImports(r: Realm, rec: ModuleRecord, creds: Boolean, created: ArrayList<ModuleRecord>) {
+        val reqs = rec.info.requests
+        for (i in reqs.indices) {
+            val u = try { importMap.resolve(reqs[i], rec.url) } catch (e: ResolveError) { throw GraphError("resolve", rec.url, r.typeError(e.message ?: "cannot resolve module").value, "${e.message} (imported by ${rec.url})") }
+            rec.requested[i] = buildModule(r, u, creds, created)
+        }
+    }
+
+    private fun noteFailure(g: GraphError, what: String) {
+        nModulesFailed++
+        if (g.msg == CANCELLED) return
+        if (g.kind == "fetch") { nFetchFailed++; page.platform.log("js: fetch failed ${g.url}: ${g.msg}") }
+        else page.platform.log("js: module failed (${g.kind}, $what): ${g.url}: ${g.msg}")
+    }
+
     /**
-     * The per-document rule for `nomodule`. Browsers with modules skip `nomodule` scripts, so a page can ship a module bundle and a
-     * classic fallback. We run only modules that need no graph, so a document whose module scripts include one that does (a static
-     * import, a re-export, top-level await) would run neither. Then the document is "legacy": it behaves as a browser without module
-     * support: every module script is skipped, `nomodule` scripts run (what Palladium did for all pages before modules). Taken once, the
-     * first time it matters: when a `nomodule` script is reached (after fetching and compiling every static module of the document,
-     * because the answer depends on all of them) or, in a document that has one, before any module runs. A static module that fails to
-     * fetch or parse doesn't count (a browser would run nothing of it either). With [wait] false (a script-inserted `nomodule`
-     * script, in a task that must not block) modules still downloading don't count. A document with no static `nomodule` script
-     * never asks, and its modules are judged one by one. A module script inserted by script can't change a decision already taken,
-     * and is skipped if the decision was legacy.
+     * Run a module script: build its graph, then link and evaluate it as a script task and fire `load` (also if it threw, as browsers do);
+     * a graph that can't be built fires `error` (a syntax error in the script's own text is reported and `load` follows). A URL that was
+     * already evaluated only fires `load`. [nested]: called inside a task that already has its budget (an inline module inserted by script).
      */
-    private fun legacy(wait: Boolean): Boolean {
-        legacyDecision?.let { return it }
-        for (s in staticModules) {
-            if (stopped) break
-            if (s in prepared) continue
-            val src = s.getAttribute("src")?.takeIf { it.isNotBlank() }
-            val url = src?.let { UrlUtil.resolve(page.doc.url, it.trim()) }
-            prepareModule(s, url, moduleName(s, url), wait)
+    private fun runModuleScript(e: Element, url: String?, name: String, text: String?, creds: Boolean, nested: Boolean = false, dynamic: Boolean = false) {
+        val r = realm ?: return
+        var rec: ModuleRecord? = null
+        var rootParseError: Any? = null
+        try {
+            if (url != null) rec = buildGraph(url, creds)
+            else {
+                val prev = Realm.enter(r)
+                val created = ArrayList<ModuleRecord>()
+                try {
+                    rec = try { r.parseModule(text ?: "", name, page.doc.url, inline = true) } catch (x: JSException) { rootParseError = x.value; null }
+                    if (rec != null) { r.modules.register(rec); created.add(rec); try { buildImports(r, rec, creds, created) } catch (g: Throwable) { for (m in created) r.modules.unregister(m); throw g } }
+                } finally { Realm.leave(prev) }
+            }
+        } catch (g: GraphError) {
+            noteFailure(g, name)
+            if (g.kind == "parse") guarded(CALLBACK_BUDGET_MS, "module error") { r.reportError(g.value); r.runMicrotasks() }
+            guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(e, if (g.kind == "parse" && g.url == url) "load" else "error") }
+            return
         }
-        val legacy = staticNeedsGraph
-        legacyDecision = legacy
-        if (legacy) {
-            page.platform.log("scripts: a module script of this page needs the module loader (not supported yet): module scripts are skipped and nomodule scripts run, as in a browser without modules")
-            val root = page.doc.documentElement
-            if (root != null) for (e in sequenceOf(root) + root.descendants()) if (e.isHtml("script") && kindOf(e) == Kind.CLASSIC && e.hasAttribute("nomodule") && e !in fetches)
-                e.getAttribute("src")?.takeIf { it.isNotBlank() }?.let { src -> startFetch(UrlUtil.resolve(page.doc.url, src.trim()))?.let { fetches[e] = it } }
+        if (rec == null) {
+            nModulesFailed++
+            guarded(CALLBACK_BUDGET_MS, "module error") { r.reportError(rootParseError); r.runMicrotasks() }
+            guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(e, "load") }
+            return
         }
-        return legacy
-    }
-
-    /** Fetch (an external one) and compile static module [s] once; null only if [wait] is false and the download isn't done. */
-    private fun prepareModule(s: Element, url: String?, name: String, wait: Boolean): Prepared? {
-        prepared[s]?.let { return it }
-        var res: Fetched? = null
-        if (url != null) {
-            val f = fetches[s] ?: startFetch(url, moduleMode(s))?.also { fetches[s] = it }
-            if (!wait && f != null && !f.isDone) return null
-            res = awaitFetch(f, url, if (page.liveScripts) 0L else loadDeadline)
+        val again = rec.evaluationRequested
+        if (!again) {
+            nModulesRun++; if (dynamic) nDynamicRun++
+            if (nested) { val h = host; val prev = h?.currentScript; h?.currentScript = null; try { r.runModule(rec) } finally { h?.currentScript = prev }; nRun++ }
+            else runScriptTask(null, name) { r.runModule(rec) }
         }
-        val p = compileModule(res, if (url != null) res?.code else s.textContent, name, url)
-        if (p.reason != null) staticNeedsGraph = true
-        prepared[s] = p
-        return p
+        guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(e, "load") }
     }
-
-    /** Parse [code] as a module ([res]: what the fetch gave, for an external one). A module that needs a graph is [Prepared.reason]; a syntax error waits for the module's turn. */
-    private fun compileModule(res: Fetched?, code: String?, name: String, url: String?): Prepared {
-        val r = realm
-        if (code == null || r == null) return Prepared(res, null, null, null)
-        return try { r.parseModule(code, name, url ?: page.doc.url, inline = url == null).let { Prepared(res, it, null, null) } }
-            catch (e: JSException) { Prepared(res, null, e, null) }
-            catch (e: StackOverflowError) { page.platform.log("js: $name: stack overflow while parsing"); Prepared(res, null, null, null) }
-            catch (e: OutOfMemoryError) { outOfMemory(name); Prepared(res, null, null, null) }
-    }
-
-    /** `js: module skipped (static import): <url>`; counted for the summary. */
-    private fun skipModule(p: Prepared, name: String) { nSkippedModule++; page.platform.log("js: module skipped (${p.reason}): $name") }
 
     /** The document's own module script [s], at its turn after parsing ([url] null: inline). */
     private fun runStaticModule(s: Element, url: String?) {
         val name = moduleName(s, url)
-        val asked = if (staticNoModule) legacy(true) else legacyDecision == true
-        if (asked) {   // the modules that needed the graph say so (they caused it); the others were skipped because of it
-            val why = prepared[s]
-            if (why?.reason != null) skipModule(why, name) else { nSkippedLegacy++; page.platform.log("js: module skipped (legacy fallback): $name") }
-            return
-        }
-        val p = prepareModule(s, url, name, true) ?: return
-        if (url != null && p.res?.code == null) {
-            if (p.res != null && p.res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed $url: ${p.res.error}") }
-            guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(s, "error") }
-            return
-        }
-        runPrepared(s, p, name, url)
-        prepared[s] = Prepared(null, null, null, p.reason)   // the code is no longer needed (staticNeedsGraph is already set)
+        runModuleScript(s, url, name, if (url == null) s.textContent else null, moduleMode(s) == true)
     }
 
-    /**
-     * Evaluate a prepared module as a script task and fire `load` (also if it threw, as browsers do; `error` is only for failed fetches).
-     * A module that needs a graph is skipped (no event). Evaluated once per URL: a second script for a URL the realm already has only fires `load`.
-     * Returns true if the module ran.
-     */
-    private fun runPrepared(e: Element, p: Prepared, name: String, url: String?): Boolean {
-        val r = realm ?: return false
-        if (p.reason != null) { skipModule(p, name); return false }
-        val again = url != null && r.moduleMap.containsKey(url)
-        if (!again) { nModulesRun++; runScriptTask(null, name) { runModuleNow(p) } }
-        guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(e, "load") }
-        return !again
+    private fun postImports() {
+        if (stopped || !page.liveScripts) return
+        try { executor.execute { if (stopped) return@execute; if (!visible) { dynHeld = true; return@execute }; pumpImports(false); afterTask() } } catch (e: RejectedExecutionException) {}
     }
 
-    /** Evaluate (inside a task): a syntax error is reported now, like an exception, and microtasks run after. */
-    private fun runModuleNow(p: Prepared) {
-        val r = realm ?: return
-        if (p.rec != null) r.runModule(p.rec) else { p.parseError?.let { r.reportError(it.value) }; r.runMicrotasks() }
+    /** Run the continuations of `import()`s and inserted modules whose graph arrived; with [wait], until none is pending or [deadline] (nanoTime, 0 = 60 s). */
+    private fun pumpImports(wait: Boolean, deadline: Long = 0L) {
+        if (pumpingImports) return
+        pumpingImports = true
+        val end = if (deadline != 0L) deadline else System.nanoTime() + 60_000_000_000L
+        try {
+            while (!stopped) {
+                var t = importReady.poll()
+                if (t == null) {
+                    if (!wait || pendingImports.get() <= 0) break
+                    val left = (end - System.nanoTime()) / 1_000_000
+                    if (left <= 0) break
+                    val w0 = System.nanoTime()
+                    t = try { importReady.poll(left, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt(); null }
+                    fetchWaitNanos += System.nanoTime() - w0
+                    if (t == null) break
+                }
+                t(); runSoon()
+            }
+        } finally { pumpingImports = false }
     }
 
     // ------------------------------------------------------------------ images
@@ -757,9 +878,12 @@ class ScriptRunner(private val page: Page) {
         val src = e.getAttribute("src")
         if (src == null && e.textContent.isEmpty()) return   // waits for its src or text
         val kind = kindOf(e)
-        if (kind == Kind.NONE) return
+        if (kind == Kind.NONE) {
+            if (src == null && (e.getAttribute("type") ?: "").trim().equals("importmap", true)) { e.scriptStarted = true; lateImportMap(e.textContent) }
+            return
+        }
         e.scriptStarted = true
-        if (kind == Kind.CLASSIC && e.hasAttribute("nomodule") && !legacy(false)) { nFound++; nSkippedNoModule++; return }
+        if (kind == Kind.CLASSIC && e.hasAttribute("nomodule")) { nFound++; nSkippedNoModule++; return }
         nFound++; nDynamic++
         val h = host ?: return
         if (kind == Kind.MODULE) { prepareDynamicModule(e, src); return }
@@ -783,44 +907,25 @@ class ScriptRunner(private val page: Page) {
         if (d.future == null) dynQueue.remove(d)
     }
 
-    /** Module scripts are async when inserted by script ([Dyn.inOrder] false unless `async = false`); inline ones run as their own step after the inserting code. */
+    /** Module scripts are async when inserted by script; an inline one runs as its own step after the inserting code. */
     private fun prepareDynamicModule(e: Element, src: String?) {
-        if (legacyDecision == true) { nSkippedLegacy++; page.platform.log("js: module skipped (legacy fallback): ${src ?: "inline module"}"); return }
         if (src == null) {
             val name = "inline-module#d$nDynamic"
-            soon.add {
-                val r = realm; val h = host
-                if (r != null && h != null) {
-                    val p = compileModule(null, e.textContent, name, null)
-                    if (p.reason != null) skipModule(p, name)
-                    else { val prev = h.currentScript; h.currentScript = null; try { runModuleNow(p) } finally { h.currentScript = prev }; nRun++; nDynamicRun++; nModulesRun++; elementEvent(e, "load") }
-                }
-            }
+            soon.add { if (realm != null) runModuleScript(e, null, name, e.textContent, moduleMode(e) == true, nested = true, dynamic = true) }
             return
         }
-        if (src.isBlank() || nDynamic > page.maxInsertedScripts || dynBytes > page.maxInsertedScriptBytes) {
+        if (src.isBlank() || nDynamic > page.maxInsertedScripts) {
             if (src.isNotBlank()) capReached()
             soon.add { elementEvent(e, "error") }
             return
         }
         val url = UrlUtil.resolve(page.doc.url, src.trim())
+        val creds = moduleMode(e) == true
         val d = Dyn(e, url, inOrder = !e.forceAsync && !e.hasAttribute("async"), module = true)
+        val gf = java.util.concurrent.CompletableFuture<Fetched>()
+        d.future = gf
         dynQueue.add(d)
-        d.future = startFetch(url, moduleMode(e)) { res -> d.result = res; arrivals.offer(d); postPump() }
-        if (d.future == null) dynQueue.remove(d)
-    }
-
-    private fun runDynamicModule(d: Dyn, res: Fetched) {
-        val code = res.code
-        if (code == null) { if (res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed ${d.url}: ${res.error}") } }
-        else if (dynBytes + code.length > page.maxInsertedScriptBytes) capReached()
-        else if (legacyDecision == true) { nSkippedLegacy++; page.platform.log("js: module skipped (legacy fallback): ${d.url}"); return }
-        else {
-            dynBytes += code.length
-            if (runPrepared(d.el, compileModule(res, code, d.url, d.url), d.url, d.url)) nDynamicRun++
-            return
-        }
-        guarded(CALLBACK_BUDGET_MS, "script error event") { elementEvent(d.el, "error") }
+        whenGraphReady(url, creds) { gf.complete(Fetched("", null)); d.result = Fetched("", null); arrivals.offer(d); postPump() }
     }
 
     private fun capReached() {
@@ -870,7 +975,7 @@ class ScriptRunner(private val page: Page) {
     }
 
     private fun runDynamic(d: Dyn, res: Fetched) {
-        if (d.module) { runDynamicModule(d, res); return }
+        if (d.module) { runModuleScript(d.el, d.url, d.url, null, moduleMode(d.el) == true, dynamic = true); return }
         val code = res.code
         if (code == null) { if (res.error != CANCELLED) { nFetchFailed++; page.platform.log("js: fetch failed ${d.url}: ${res.error}") } }
         else if (dynBytes + code.length > page.maxInsertedScriptBytes) capReached()
@@ -885,6 +990,7 @@ class ScriptRunner(private val page: Page) {
 
     /** Deterministic page: scripts that timers or clicks inserted run before virtual time moves on (waiting for their fetch). */
     private fun drainDynamicDeterministic() {
+        if (!page.liveScripts && pendingImports.get() > 0) pumpImports(true, if (loadDeadline != 0L) loadDeadline else System.nanoTime() + page.scriptTimeoutMs * 1_000_000)
         if (page.liveScripts || dynQueue.isEmpty()) return
         pumpDynamic(true, if (loadDeadline != 0L) loadDeadline else System.nanoTime() + page.scriptTimeoutMs * 1_000_000)
         if (dynQueue.isNotEmpty()) { page.platform.log("js: ${dynQueue.size} script-inserted scripts did not arrive in time, dropped"); dynQueue.forEach { it.future?.cancel(true) }; dynQueue.clear() }
