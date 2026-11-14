@@ -13,6 +13,7 @@ fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 class Realm {
     companion object {
         const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
+        const val GRACE_NANOS = 100_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
@@ -291,6 +292,24 @@ class Realm {
         deadlineNanos = if (h != 0L && d + add - h > 0) maxOf(d, h) else d + add
     }
     fun clearBudget() { deadlineNanos = 0L }
+    /** `finally` blocks of a script the budget ended get this long (see VM.unwindTerminated). */
+    fun grantGrace() { extender = null; if (deadlineNanos != 0L) deadlineNanos = System.nanoTime() + GRACE_NANOS }
+    /**
+     * Asked when the deadline has passed: true lets the script go on (the callback moved [deadlineNanos]), false ends it. Set by the
+     * page's script runner for work that is making progress on a visible page.
+     */
+    @JvmField var extender: ((Realm) -> Boolean)? = null
+    /** Harness: imitate a script thread this many times slower by sleeping in proportion to the time run between checks (`PROFILE_THROTTLE`). */
+    @JvmField var throttle = 1.0
+    private var throttleLast = 0L; private var throttleOwed = 0L
+    private fun throttleSleep() {
+        val now = System.nanoTime()
+        if (throttleLast != 0L && now - throttleLast < 100_000_000L) {
+            throttleOwed += ((now - throttleLast) * (throttle - 1.0)).toLong()
+            if (throttleOwed > 3_000_000L) { try { Thread.sleep(throttleOwed / 1_000_000L, (throttleOwed % 1_000_000L).toInt()) } catch (e: InterruptedException) { throw ScriptTerminated("script stopped") }; throttleOwed = 0 }
+        }
+        throttleLast = System.nanoTime()
+    }
     private var pollCount = 0
     /** Amortized [checkInterrupt] for native loops that run no script (array methods, regex matching). */
     fun poll() { if ((++pollCount and 0x3FF) == 0) checkInterrupt() }
@@ -301,8 +320,11 @@ class Realm {
     @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
+        if (throttle > 1.0) throttleSleep()
         val d = deadlineNanos
-        if (d != 0L && System.nanoTime() - d > 0) {   // say where, so a phone log shows which loop it was
+        if (d != 0L && System.nanoTime() - d > 0) {
+            if (extender?.invoke(this) == true) return
+            // say where, so a phone log shows which loop it was
             val at = vm.jsStack(3).joinToString(" < ") { l -> (if (l.fn.isEmpty()) "" else l.fn + " ") + (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}" }
             throw ScriptTerminated("script ran too long" + if (at.isEmpty()) "" else " (at $at)")
         }
