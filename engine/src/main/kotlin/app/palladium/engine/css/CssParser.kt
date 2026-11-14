@@ -198,6 +198,15 @@ class SelectorParser(private val s: String) {
             if (compounds.isEmpty()) thisComb = Comb.NONE
             val parts = compound()
             if (parts.isEmpty()) throw IllegalArgumentException("empty compound at $i in '$s'")
+            val special = parts.lastOrNull()?.let { it as? Simple.Pseudo }?.takeIf { it.name == "-slotted" || it.name == "-part" }
+            if (special != null) {
+                // `slot::slotted(.x)` and `host::part(name)`: what stands before is the slot (or the host), the pseudo-element's argument the subject
+                val before = parts.subList(0, parts.size - 1).ifEmpty { listOf(Simple.Universal) }
+                compounds.add(Compound(before, thisComb))
+                compounds.add(Compound(listOf(special), if (special.name == "-slotted") Comb.SLOT else Comb.PART))
+                comb = Comb.NONE
+                continue
+            }
             compounds.add(Compound(parts, thisComb))
             comb = Comb.NONE
         }
@@ -259,6 +268,15 @@ class SelectorParser(private val s: String) {
         val dbl = i < s.length && s[i] == ':'
         if (dbl) i++
         val name = ident().lowercase()
+        if (dbl && (name == "slotted" || name == "part") && i < s.length && s[i] == '(') {
+            i++
+            val st = i
+            var depth = 1
+            while (i < s.length && depth > 0) { when (s[i]) { '(' -> depth++; ')' -> depth-- }; i++ }
+            val arg = s.substring(st, i - 1)
+            // ::slotted(compound) takes a selector, ::part(a b) a list of part names
+            return if (name == "slotted") Simple.Pseudo("-slotted", arg, SelectorParser(arg).parseList()) else Simple.Pseudo("-part", arg.trim())
+        }
         if (dbl || name in setOf("before", "after", "first-line", "first-letter")) return Simple.PseudoElement(name)
         if (i < s.length && s[i] == '(') {
             i++
@@ -267,7 +285,7 @@ class SelectorParser(private val s: String) {
             while (i < s.length && depth > 0) { when (s[i]) { '(' -> depth++; ')' -> depth-- }; i++ }
             val arg = s.substring(st, i - 1)
             return when (name) {
-                "not", "is", "where", "matches", "has", "-webkit-any", "-moz-any" -> Simple.Pseudo(name, arg, SelectorParser(arg).parseList())
+                "not", "is", "where", "matches", "has", "-webkit-any", "-moz-any", "host", "host-context" -> Simple.Pseudo(name, arg, SelectorParser(arg).parseList())
                 "nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type" -> {
                     val (a, b) = parseNth(arg.substringBefore(" of ").trim())
                     Simple.Pseudo(name, arg, null, a, b)

@@ -45,27 +45,51 @@ private class DatasetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
     override fun ownKeys(): List<Any> = el.attrs.keys.filter { it.startsWith("data-") }.map { k -> k.substring(5).replace(DATA_DASH) { it.groupValues[1].uppercase() } }
 }
 
-/** A `<style>`/`<link>` element's CSSStyleSheet, minimally: rules are kept as text in the `<style>` element itself, which layout reads. */
-private class SheetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
-    override val className get() = "CSSStyleSheet"
-    /** Top-level rules of the element's text, split at braces (strings and comments skipped). */
-    fun rules(): MutableList<String> {
-        if (!el.isHtml("style")) return ArrayList()
-        val t = el.textContent; val out = ArrayList<String>(); var depth = 0; var start = 0; var i = 0
-        while (i < t.length) {
-            val c = t[i]
-            when {
-                c == '/' && i + 1 < t.length && t[i + 1] == '*' -> { i = t.indexOf("*/", i + 2).let { if (it < 0) t.length else it + 1 } }
-                c == '"' || c == '\'' -> { i++; while (i < t.length && t[i] != c) { if (t[i] == '\\') i++; i++ } }
-                c == '{' -> depth++
-                c == '}' -> { depth--; if (depth == 0) { out.add(t.substring(start, i + 1).trim()); start = i + 1 } }
-                c == ';' && depth == 0 -> { out.add(t.substring(start, i + 1).trim()); start = i + 1 }   // @import, @charset
-            }
-            i++
+/** Top-level rules of a stylesheet's text, split at braces (strings and comments skipped); `@import`-like statements end at their `;`. */
+internal fun splitRules(t: String): MutableList<String> {
+    val out = ArrayList<String>(); var depth = 0; var start = 0; var i = 0
+    while (i < t.length) {
+        val c = t[i]
+        when {
+            c == '/' && i + 1 < t.length && t[i + 1] == '*' -> { i = t.indexOf("*/", i + 2).let { if (it < 0) t.length else it + 1 } }
+            c == '"' || c == '\'' -> { i++; while (i < t.length && t[i] != c) { if (t[i] == '\\') i++; i++ } }
+            c == '{' -> depth++
+            c == '}' -> { depth--; if (depth == 0) { out.add(t.substring(start, i + 1).trim()); start = i + 1 } }
+            c == ';' && depth == 0 -> { out.add(t.substring(start, i + 1).trim()); start = i + 1 }   // @import, @charset
         }
-        return out.filter { it.isNotEmpty() }.toMutableList()
+        i++
     }
-    fun write(l: List<String>) { el.children.toList().forEach { el.removeChild(it) }; el.appendChild((el.document ?: return).createTextNode(l.joinToString("\n"))) }
+    return out.filter { it.isNotEmpty() }.toMutableList()
+}
+
+/** A CSSStyleSheet: the rules as text, which `insertRule`/`deleteRule` change and layout reads. */
+internal abstract class SheetBase(proto: JSObject?) : JSObject(proto) {
+    override val className get() = "CSSStyleSheet"
+    abstract fun rules(): MutableList<String>
+    abstract fun write(l: List<String>)
+    /** Whether the sheet's rules can be changed through `insertRule`/`deleteRule` (a `<link>`'s cannot, here). */
+    open val editable get() = true
+}
+
+/** A `<style>`/`<link>` element's CSSStyleSheet, minimally: rules are kept as text in the `<style>` element itself, which layout reads. */
+internal class SheetObj(proto: JSObject?, val el: Element) : SheetBase(proto) {
+    override fun rules(): MutableList<String> = if (!el.isHtml("style")) ArrayList() else splitRules(el.textContent)
+    override fun write(l: List<String>) { el.children.toList().forEach { el.removeChild(it) }; el.appendChild((el.document ?: return).createTextNode(l.joinToString("\n"))) }
+    override val editable get() = el.isHtml("style")
+}
+
+/**
+ * `new CSSStyleSheet()`: a sheet no element owns. It applies where it is adopted (`adoptedStyleSheets` of a document or shadow root); the page parses
+ * [text] when it styles, and [onChange] tells the document its rules changed ([Document.sheetsChanged]).
+ */
+internal class ConstructedSheet(proto: JSObject?, override var media: String, override var disabled: Boolean, val base: String) : SheetBase(proto), app.palladium.engine.dom.SheetSource {
+    private var list = ArrayList<String>()
+    var onChange: (() -> Unit)? = null
+    override val text: String get() = list.joinToString("\n")
+    override fun rules(): MutableList<String> = ArrayList(list)
+    override fun write(l: List<String>) { list = ArrayList(l); onChange?.invoke() }
+    fun replace(t: String) { list = ArrayList(splitRules(t).filter { !it.startsWith("@import") }); onChange?.invoke() }
+    fun changed() { onChange?.invoke() }
 }
 
 private class ClassListObj(proto: JSObject?, val el: Element) : JSObject(proto) { override val className get() = "DOMTokenList" }
@@ -125,22 +149,45 @@ object ElementApis {
         val ruleProto = JSObject(objectProto)
         val sheets = java.util.WeakHashMap<Element, SheetObj>()
         fun sheetOf(e: Element) = sheets.getOrPut(e) { SheetObj(sheetProto, e) }
-        fun sh(t: Any?) = t as? SheetObj ?: throw typeError("Illegal invocation")
+        fun sh(t: Any?) = t as? SheetBase ?: throw typeError("Illegal invocation")
         getter(sheetProto, "cssRules") { t, _, _ -> newArray(sh(t).rules().map { txt -> JSObject(ruleProto).also { it.defineData("cssText", txt, PWEC); it.defineData("selectorText", txt.substringBefore('{').trim(), PWEC) } }) }
         getter(sheetProto, "rules") { t, _, _ -> val s = sh(t); s.get("cssRules", s) }
-        getter(sheetProto, "ownerNode") { t, _, _ -> wrapObj(sh(t).el) }
-        getter(sheetProto, "href") { t, _, _ -> sh(t).el.getAttribute("href") ?: JSNull }
-        getter(sheetProto, "disabled") { _, _, _ -> false }
+        getter(sheetProto, "ownerNode") { t, _, _ -> (sh(t) as? SheetObj)?.let { wrapObj(it.el) } ?: JSNull }
+        getter(sheetProto, "href") { t, _, _ -> (sh(t) as? SheetObj)?.el?.getAttribute("href") ?: JSNull }
+        accessor(sheetProto, "disabled", { t, _, _ -> (sh(t) as? ConstructedSheet)?.disabled ?: false }) { t, a, _ -> (sh(t) as? ConstructedSheet)?.let { it.disabled = JS.toBoolean(a.arg(0)); it.changed() }; Undefined }
         getter(sheetProto, "type") { _, _, _ -> "text/css" }
+        getter(sheetProto, "ownerRule") { _, _, _ -> JSNull }
+        getter(sheetProto, "parentStyleSheet") { _, _, _ -> JSNull }
+        getter(sheetProto, "media") { t, _, _ -> (sh(t) as? ConstructedSheet)?.media ?: (sh(t) as? SheetObj)?.el?.getAttribute("media") ?: "" }
         method(sheetProto, "insertRule", 2) { t, a, _ ->
             val s = sh(t); val l = s.rules(); val i = if (a.arg(1) === Undefined) 0 else JS.toNumber(a.arg(1)).toInt()
-            if (i < 0 || i > l.size) throw makeException(errorProto, "IndexSizeError: Failed to execute 'insertRule': The index provided ($i) is larger than the maximum index (${l.size}).")
-            if (s.el.isHtml("style")) { l.add(i, str(a.arg(0))); s.write(l) }
+            if (i < 0 || i > l.size) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ($i) is larger than the maximum index (${l.size}).", "IndexSizeError")
+            if (s.editable) { l.add(i, str(a.arg(0))); s.write(l) }
             i.toDouble()
         }
+        method(sheetProto, "addRule", 3) { t, a, _ ->
+            val s = sh(t); val l = s.rules(); val i = if (a.arg(2) === Undefined) l.size else JS.toNumber(a.arg(2)).toInt().coerceIn(0, l.size)
+            if (s.editable) { l.add(i, str(a.arg(0)) + " { " + str(a.arg(1)) + " }"); s.write(l) }
+            -1.0
+        }
+        // new CSSStyleSheet({media, disabled, baseURL}), replaceSync(text), replace(text) -> Promise<sheet>: a sheet no element owns (adopted by a document or shadow root)
+        val sheetCtor = ctor("CSSStyleSheet", 0, sheetProto) { _, a, nt ->
+            if (nt == null) throw typeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this object constructor cannot be called as a function.")
+            val o = a.arg(0) as? JSObject
+            val media = o?.get("media", o)?.let { if (it === Undefined) "" else str(it) } ?: ""
+            ConstructedSheet(protoFromCtor(nt, sheetProto), media, o?.let { JS.toBoolean(it.get("disabled", it)) } == true, o?.get("baseURL", o)?.let { if (it === Undefined) "" else str(it) } ?: "")
+        }
+        fun constructed(t: Any?, what: String) = t as? ConstructedSheet ?: throw domError("Failed to execute '$what' on 'CSSStyleSheet': Can't $what a non-constructed stylesheet.", "NotAllowedError")
+        method(sheetProto, "replaceSync", 1) { t, a, _ -> constructed(t, "replaceSync").replace(str(a.arg(0))); Undefined }
+        method(sheetProto, "replace", 1) { t, a, _ ->
+            val cap = newPromiseCapability()
+            try { constructed(t, "replace").replace(str(a.arg(0))); cap.resolve(t) } catch (e: JSException) { cap.reject(e.value) }
+            cap.promise
+        }
+        method(sheetProto, "removeRule", 1) { t, a, _ -> val s = sh(t); val l = s.rules(); val i = if (a.arg(0) === Undefined) 0 else JS.toNumber(a.arg(0)).toInt(); if (i in l.indices) { l.removeAt(i); s.write(l) }; Undefined }
         method(sheetProto, "deleteRule", 1) { t, a, _ ->
             val s = sh(t); val l = s.rules(); val i = JS.toNumber(a.arg(0)).toInt()
-            if (i !in l.indices) throw makeException(errorProto, "IndexSizeError: Failed to execute 'deleteRule': The index provided ($i) is larger than the maximum index (${l.size - 1}).")
+            if (i !in l.indices) throw domError("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided ($i) is larger than the maximum index (${l.size - 1}).", "IndexSizeError")
             l.removeAt(i); s.write(l); Undefined
         }
         getter(elementProto, "sheet") { t, _, _ -> val e = el(t); if (e.isHtml("style") || (e.isHtml("link") && (e.getAttribute("rel") ?: "").lowercase().split(' ').contains("stylesheet"))) sheetOf(e) else if (e.isHtml("style", "link")) JSNull else Undefined }
@@ -152,7 +199,7 @@ object ElementApis {
         getter(elementProto, "dataset") { t, _, _ -> el(t).let { e -> sets.getOrPut(e) { DatasetObj(dsProto, e) } } }
 
         // ---- misc element behaviour and layout stubs (no layout information is exposed to scripts yet)
-        method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent")); Undefined }
+        method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent", composed = true)); Undefined }
         for (n in listOf("focus", "blur")) method(elementProto, n, 0) { _, _, _ -> Undefined }
         GeometryApis.install(r, elementProto, host, wrapObj)
         /** ParentNode methods work on elements and on fragments. */

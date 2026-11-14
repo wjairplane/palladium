@@ -409,7 +409,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintText(g: Gfx, f: TextFragment) {
         val s = f.style
-        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
+        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent.let { if (it is app.palladium.engine.dom.ShadowRoot) it.host else it } ?: f.box.node)
         if (s.visibility != "visible" || hitOnly) return
         val font = fontOf(s)
         val baseline = f.y + f.ascent

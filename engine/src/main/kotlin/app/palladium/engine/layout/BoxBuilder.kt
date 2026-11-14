@@ -54,8 +54,8 @@ class BoxBuilder(
         // ::before
         pseudo(e, cs, "before")?.let { items.addAll(it) }
         if (e.isHtml("details") && !e.hasAttribute("open")) {
-            for (c in e.children) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
-        } else for (c in e.children) {
+            for (c in e.flatChildren()) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
+        } else for (c in e.flatChildren()) {
             when (c) {
                 is Text -> if (c.data.isNotEmpty()) items.add(TextBox(textStyle(cs), c, c.data))
                 is Element -> items.addAll(childBoxes(c, cs, container))
@@ -74,7 +74,7 @@ class BoxBuilder(
         if (disp == "contents") {
             val out = ArrayList<Box>()
             val saved = enterCounters(c, cs)
-            for (g in c.children) when (g) {
+            for (g in c.flatChildren()) when (g) {
                 is Text -> if (g.data.isNotEmpty()) out.add(TextBox(textStyle(cs), g, g.data))
                 is Element -> out.addAll(childBoxes(g, cs, container))
                 else -> {}

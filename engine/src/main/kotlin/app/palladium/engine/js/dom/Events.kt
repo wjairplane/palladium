@@ -1,6 +1,7 @@
 package app.palladium.engine.js.dom
 
 import app.palladium.engine.dom.Node
+import app.palladium.engine.dom.ShadowRoot
 import app.palladium.engine.js.*
 import java.util.IdentityHashMap
 
@@ -15,6 +16,12 @@ class EventObj(proto: JSObject?, val time: Double) : JSObject(proto) {
     var stopped = false
     var stoppedNow = false
     var dispatching = false
+    /** The `composed` flag: the event also crosses shadow roots on its way up. */
+    var composed = false
+    /** `relatedTarget` of mouse and focus events (retargeted for each listener that sits outside a shadow tree it comes from). */
+    var relatedTarget: Any? = JSNull
+    /** The event path while dispatching (for `composedPath()`). */
+    internal var path: List<EventHub.PathItem> = emptyList()
     /** Arguments for the target's `on<type>` property instead of the event (window.onerror gets message, source, line, column, error). */
     var handlerArgs: Array<Any?>? = null
     override val className get() = "Event"
@@ -27,15 +34,84 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     private val listeners = IdentityHashMap<JSObject, ArrayList<Listener>>()
     private val protos = HashMap<String, JSObject>()
 
-    fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event"): EventObj =
-        EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable }
+    fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event", composed: Boolean = false): EventObj =
+        EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable; it.composed = composed }
 
-    private fun pathOf(target: JSObject): List<JSObject> {
-        if (target !is NodeObj) return listOf(target)
+    /**
+     * One entry of an event path (DOM Standard 2.9 "event path"): where listeners are looked for, the target they see when it differs from the real one
+     * ([adjusted], non-null only where the event is "at target": the real target, or a shadow host standing for it), and whether the entry is the root of a
+     * closed shadow tree or a slot in one (`composedPath()` hides what a closed tree keeps private).
+     */
+    internal class PathItem(val obj: JSObject, val adjusted: JSObject?, val rootOfClosedTree: Boolean, val slotInClosedTree: Boolean)
+
+    private fun nodeObj(n: Node): JSObject = wrap(n) as JSObject
+    /** The DOM's "retarget": [a], or the host of the shadow tree it is in, repeatedly, until it is in a tree that contains [b] (shadow-including). */
+    private fun retarget(a0: Node?, b: Node?): Node? {
+        var a = a0
+        while (a != null) {
+            val root = a.treeRoot()
+            if (root !is ShadowRoot) return a
+            var x: Node? = b
+            while (x != null && x !== root) x = x.parent ?: (x as? ShadowRoot)?.host
+            if (x === root) return a
+            a = root.host
+        }
+        return null
+    }
+    private fun closedRoot(n: Node) = n is ShadowRoot && n.mode == "closed"
+
+    /** The event path of [ev] at [target] ([ev] itself says whether it is composed), as the DOM Standard's dispatch algorithm builds it. */
+    private fun buildPath(target: JSObject, ev: EventObj): ArrayList<PathItem> {
+        val path = ArrayList<PathItem>()
+        if (target !is NodeObj) { path.add(PathItem(target, target, false, false)); return path }
+        val tnode = target.node
+        val related = (ev.relatedTarget as? NodeObj)?.node
+        path.add(PathItem(target, target, closedRoot(tnode), false))
+        if (tnode is app.palladium.engine.dom.Document && ev.type != "load") path.add(PathItem(r.global, null, false, false))   // the document's parent is the window
+        var slotInClosed = false
+        var slottable: Node? = if (tnode.assignedSlotNode() != null) tnode else null
+        val plain = (tnode.document?.shadowCount ?: 0) == 0
+        var cur: Node = tnode   // the spec's `target` variable: moves to a shadow host when the path leaves a shadow tree
+        fun parentOf(n: Node): Node? = n.assignedSlotNode() ?: if (n is ShadowRoot) (if (!ev.composed && n === tnode.treeRoot()) null else n.host) else n.parent
+        var parent: Node? = parentOf(tnode)
+        while (parent != null) {
+            if (slottable != null) { slottable = null; slotInClosed = (parent.treeRoot() as? ShadowRoot)?.mode == "closed" }
+            if (parent.assignedSlotNode() != null) slottable = parent
+            var inTree = plain   // without shadow roots every ancestor is in the target's tree
+            if (!plain) run { var x: Node? = parent; val root = cur.treeRoot(); while (x != null) { if (x === root) { inTree = true; break }; x = x.parent ?: (x as? ShadowRoot)?.host } }
+            if (inTree) path.add(PathItem(nodeObj(parent), null, closedRoot(parent), slotInClosed))
+            else if (parent === related) parent = null
+            else { cur = parent; path.add(PathItem(nodeObj(parent), nodeObj(parent), closedRoot(parent), slotInClosed)) }
+            if (parent != null) {
+                if (parent is app.palladium.engine.dom.Document) { if (ev.type != "load") path.add(PathItem(r.global, null, false, false)); parent = null }
+                else parent = parentOf(parent)
+            }
+            slotInClosed = false
+        }
+        return path
+    }
+
+    /** `composedPath()` while [ev] is dispatched: the path as seen from `currentTarget`, without what a closed shadow tree hides (DOM Standard "composedPath"). */
+    internal fun composedPath(ev: EventObj): List<JSObject> {
+        val path = ev.path; val cur = ev.currentTarget
+        if (path.isEmpty() || cur !is JSObject) return emptyList()
+        var idx = -1; var hidden = 0
+        run { var i = path.size - 1; while (i >= 0) { if (path[i].rootOfClosedTree) hidden++; if (path[i].obj === cur) { idx = i; return@run }; if (path[i].slotInClosedTree) hidden--; i-- } }
+        if (idx < 0) return emptyList()
         val out = ArrayList<JSObject>()
-        var n: Node? = target.node
-        while (n != null) { (wrap(n) as? JSObject)?.let { out.add(it) }; n = n.parent }
-        if (out.lastOrNull().let { it is NodeObj && it.node is app.palladium.engine.dom.Document }) out.add(r.global)
+        var level = hidden; var max = hidden
+        for (i in idx - 1 downTo 0) {
+            if (path[i].rootOfClosedTree) level++
+            if (level <= max) out.add(0, path[i].obj)
+            if (path[i].slotInClosedTree) { level--; if (level < max) max = level }
+        }
+        out.add(cur)
+        level = hidden; max = hidden
+        for (i in idx + 1 until path.size) {
+            if (path[i].slotInClosedTree) level++
+            if (level <= max) out.add(path[i].obj)
+            if (path[i].rootOfClosedTree) { level--; if (level < max) max = level }
+        }
         return out
     }
 
@@ -75,16 +151,39 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         return fn
     }
 
-    /** Dispatch [ev] at [target]; returns false if a listener called preventDefault on a cancelable event. */
+    /**
+     * Dispatch [ev] at [target]; returns false if a listener called preventDefault on a cancelable event. The path crosses shadow roots as the event's
+     * `composed` flag allows, listeners see `target` (and `relatedTarget`) retargeted to their own tree, and an entry that is the target itself or a host
+     * standing for it is "at target": its capture listeners run in the capture pass, the others in the bubble pass (also for events that don't bubble).
+     */
     fun dispatch(target: JSObject, ev: EventObj): Boolean {
         if (ev.dispatching) throw r.makeException(r.errorProto, "InvalidStateError: event is already being dispatched")
         ev.dispatching = true; ev.stopped = false; ev.stoppedNow = false; ev.target = target
+        val related0 = ev.relatedTarget
         try {
-            val path = pathOf(target)
-            for (i in path.size - 1 downTo 1) { if (ev.stopped) break; ev.phase = 1; invoke(path[i], ev, true) }
-            if (!ev.stopped) { ev.phase = 2; invoke(path[0], ev, null) }
-            if (ev.bubbles) for (i in 1 until path.size) { if (ev.stopped) break; ev.phase = 3; invoke(path[i], ev, false) }
-        } finally { ev.phase = 0; ev.currentTarget = JSNull; ev.dispatching = false }
+            val path = buildPath(target, ev)
+            ev.path = path
+            // the target (and relatedTarget) each entry shows its listeners: those of the nearest entry at or before it that is at target
+            val shownTarget = arrayOfNulls<JSObject>(path.size); val shownRelated = arrayOfNulls<Any>(path.size)
+            val relatedNode = (related0 as? NodeObj)?.node
+            run { var t: JSObject = target
+                for (i in path.indices) {
+                    path[i].adjusted?.let { a -> t = a }
+                    shownTarget[i] = t
+                    // relatedTarget is retargeted against each entry itself (the window counts as outside every tree)
+                    if (relatedNode != null) shownRelated[i] = retarget(relatedNode, (path[i].obj as? NodeObj)?.node)?.let { x -> nodeObj(x) } ?: JSNull else shownRelated[i] = related0
+                } }
+            fun show(i: Int) { ev.target = shownTarget[i]; ev.relatedTarget = shownRelated[i] ?: JSNull }
+            for (i in path.size - 1 downTo 0) { if (ev.stopped) break; ev.phase = if (path[i].adjusted != null) 2 else 1; show(i); invoke(path[i].obj, ev, true) }
+            for (i in path.indices) {
+                if (ev.stopped) break
+                if (path[i].adjusted != null) ev.phase = 2 else { if (!ev.bubbles) continue; ev.phase = 3 }
+                show(i); invoke(path[i].obj, ev, false)
+            }
+            // the last target a listener saw stays, unless it was inside a shadow tree: then it is hidden again (the DOM's "clear targets")
+            val clear = path.lastOrNull { it.adjusted != null }?.adjusted.let { a -> a is NodeObj && a.node.treeRoot() is ShadowRoot } || (relatedNode != null && relatedNode.treeRoot() is ShadowRoot)
+            if (clear) { ev.target = JSNull; ev.relatedTarget = JSNull } else ev.relatedTarget = related0
+        } finally { ev.phase = 0; ev.currentTarget = JSNull; ev.dispatching = false; ev.path = emptyList() }
         return !ev.defaultPrevented
     }
 
@@ -132,7 +231,8 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         method(base, "preventDefault", 0) { t, _, _ -> ev(t).let { if (it.cancelable) it.defaultPrevented = true }; Undefined }
         method(base, "stopPropagation", 0) { t, _, _ -> ev(t).stopped = true; Undefined }
         method(base, "stopImmediatePropagation", 0) { t, _, _ -> ev(t).let { it.stopped = true; it.stoppedNow = true }; Undefined }
-        method(base, "composedPath", 0) { t, _, _ -> (ev(t).target as? JSObject)?.let { newArray(pathOf(it)) } ?: newArray() }
+        getter(base, "composed") { t, _, _ -> ev(t).composed }
+        method(base, "composedPath", 0) { t, _, _ -> newArray(composedPath(ev(t))) }
 
         fun define(name: String, parent: JSObject) {
             val proto = if (name == "Event") base else JSObject(parent)
@@ -141,8 +241,11 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
                 if (nt == null) throw typeError("Failed to construct '$name': Please use the 'new' operator")
                 val e = EventObj(protoFromCtor(nt, proto), nowMillis()); e.type = JS.toStringSafe(a.arg(0))
                 (a.arg(1) as? JSObject)?.let { init ->
-                    e.bubbles = JS.toBoolean(init.get("bubbles", init)); e.cancelable = JS.toBoolean(init.get("cancelable", init))
-                    for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.getOwnProperty(k)?.enumerable == true) e.defineData(k, init.get(k, init), PWEC)
+                    e.bubbles = JS.toBoolean(init.get("bubbles", init)); e.cancelable = JS.toBoolean(init.get("cancelable", init)); e.composed = JS.toBoolean(init.get("composed", init))
+                    for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.getOwnProperty(k)?.enumerable == true) {
+                        val v = init.get(k, init)
+                        if (k == "relatedTarget" && (v is NodeObj || JS.isNullish(v))) { e.relatedTarget = if (v is NodeObj) v else JSNull } else e.defineData(k, v, PWEC)
+                    }
                 }
                 e
             }
@@ -152,6 +255,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         for (n in listOf("CustomEvent", "UIEvent", "ErrorEvent", "PromiseRejectionEvent", "PopStateEvent", "HashChangeEvent")) define(n, base)
         for (n in listOf("MouseEvent", "KeyboardEvent", "FocusEvent", "InputEvent")) define(n, protos.getValue("UIEvent"))
         define("PointerEvent", protos.getValue("MouseEvent"))
+        for (n in listOf("MouseEvent", "FocusEvent")) getter(protos.getValue(n), "relatedTarget") { t, _, _ -> ev(t).relatedTarget }
         getter(protos.getValue("CustomEvent"), "detail") { t, _, _ -> (t as JSObject).getOwnProperty("detail")?.value ?: JSNull }
         installTargetMethods(global)
     }

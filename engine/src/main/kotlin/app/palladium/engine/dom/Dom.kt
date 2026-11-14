@@ -52,7 +52,7 @@ abstract class Node {
 
     private fun adopt(c: Node) {
         val d = if (this is Document) this else document
-        fun go(n: Node) { n.document = d; n.children.forEach(::go) }
+        fun go(n: Node) { n.document = d; if (n is Element) n.shadow?.let { go(it) }; n.children.forEach(::go) }
         go(c)
     }
 
@@ -69,7 +69,43 @@ abstract class Node {
     }
 
     /** In a document's tree (not detached, not only in a fragment). */
-    val isConnected: Boolean get() { var x: Node = this; while (true) x = x.parent ?: return x is Document }
+    val isConnected: Boolean get() { var x: Node = this; while (true) x = x.parent ?: (x as? ShadowRoot)?.host ?: return x is Document }
+
+    /** The root of this node's own tree (a [ShadowRoot] for a node inside one, else the top of the light tree): `getRootNode()`. */
+    fun treeRoot(): Node { var x: Node = this; while (true) x = x.parent ?: return x }
+    /** The root across shadow boundaries (`getRootNode({composed: true})`): through each shadow root to its host's tree. */
+    fun composedRoot(): Node { var x: Node = this; while (true) { val r = x.treeRoot(); x = (r as? ShadowRoot)?.host ?: return r } }
+    /** The slot [this] is assigned to, if its parent is a shadow host (whatever the shadow root's mode). */
+    fun assignedSlotNode(): Element? { val p = parent as? Element ?: return null; return p.shadow?.assignedSlot(this) }
+    /**
+     * The parent in the flat tree / event path: the assigned slot for a slotted node, the host for a shadow root's children's parent (the root itself),
+     * otherwise the parent. A host's light child that no slot takes has none (not rendered).
+     */
+    fun composedParent(): Node? {
+        val p = parent
+        if (p == null) return (this as? ShadowRoot)?.host
+        if (p is Element && p.shadow != null) return p.shadow!!.assignedSlot(this)
+        return p
+    }
+    /** [this] is [o] or an ancestor of it in the flat tree (hover and focus-within across shadow boundaries). */
+    fun flatContains(o: Node?): Boolean { var x = o; while (x != null) { if (x === this) return true; x = x.composedParent() }; return false }
+    /**
+     * The nodes layout, style and painting see below this one (the flat tree): the shadow root's children for a shadow host (a slot there
+     * shows what is assigned to it), a slot's assigned nodes or else its own children as fallback content, otherwise the children.
+     * Costs one field read for a node of a page without shadow DOM.
+     */
+    fun flatChildren(): List<Node> {
+        if (this is Element) {
+            val sr = shadow
+            if (sr != null) return sr.children
+            val d = document
+            if (d != null && d.shadowCount > 0 && localName == "slot" && namespace == Element.HTML_NS) {
+                val root = treeRoot() as? ShadowRoot
+                if (root != null) { val a = root.assignedNodes(this); if (a.isNotEmpty()) return a }
+            }
+        }
+        return children
+    }
 
     fun contains(o: Node?): Boolean { var x = o; while (x != null) { if (x === this) return true; x = x.parent }; return false }
 
@@ -93,10 +129,64 @@ class DocumentType(val name: String) : Node() {
     override fun cloneNode(deep: Boolean) = DocumentType(name)
 }
 
-class DocumentFragment : Node() {
+open class DocumentFragment : Node() {
     override val nodeName = "#document-fragment"; override val nodeType = 11
-    override fun cloneNode(deep: Boolean) = cloneKids(DocumentFragment(), deep)
+    override fun cloneNode(deep: Boolean): Node = cloneKids(DocumentFragment(), deep)
 }
+
+/**
+ * A shadow root (DOM Standard, "shadow trees"): a [DocumentFragment] that is a host element's shadow tree. Its [parent] stays null (the host is reached
+ * through [host]), so selectors and `contains` never cross it; the flat tree does ([Node.flatChildren]). Slot assignment ("assign slottables") is
+ * worked out when asked and kept while the document's [Document.version] stays the same.
+ */
+class ShadowRoot(val host: Element, val mode: String, val delegatesFocus: Boolean = false, val slotAssignment: String = "named", val clonable: Boolean = false, val serializable: Boolean = false) : DocumentFragment() {
+    /** `CSSStyleSheet`s adopted by script (`adoptedStyleSheets`), opaque here: the page reads them as [SheetSource]s. */
+    @JvmField var adopted: List<Any> = emptyList()
+    /** What [assignmentSnapshot] said when `slotchange` was last worked out (host binding state). */
+    @JvmField var lastSlotted: Map<Element, List<Node>>? = null
+    private var assignedVersion = -1
+    private val slotOf = java.util.IdentityHashMap<Node, Element>()
+    private val assigned = java.util.IdentityHashMap<Element, ArrayList<Node>>()
+    private var slotList: List<Element> = emptyList()
+    override fun cloneNode(deep: Boolean): Node = throw UnsupportedOperationException("a shadow root can't be cloned")
+
+    @Synchronized private fun refresh() {
+        val d = document
+        if (d != null && assignedVersion == d.version) return
+        assignedVersion = d?.version ?: -1
+        slotOf.clear(); assigned.clear()
+        // the slots, in tree order, not looking into nested shadow trees (they are other roots')
+        val slots = ArrayList<Element>()
+        fun scan(n: Node) { for (c in n.children) if (c is Element) { if (c.localName == "slot" && c.namespace == Element.HTML_NS) slots.add(c); scan(c) } }
+        scan(this)
+        slotList = slots
+        if (slots.isEmpty()) return
+        val byName = HashMap<String, Element>()
+        for (s in slots) byName.putIfAbsent(s.getAttribute("name") ?: "", s)
+        for (c in host.children) {
+            val name = if (c is Element) c.getAttribute("slot") ?: "" else if (c is Text) "" else continue
+            val slot = byName[name] ?: continue
+            slotOf[c] = slot; assigned.getOrPut(slot) { ArrayList() }.add(c)
+        }
+    }
+    /** Slots in this tree, in tree order. */
+    fun slots(): List<Element> { refresh(); return slotList }
+    /** The nodes assigned to [slot] (not flattened), in the host's child order. */
+    @Synchronized fun assignedNodes(slot: Element): List<Node> { refresh(); return assigned[slot] ?: emptyList() }
+    @Synchronized fun assignedSlot(n: Node): Element? { refresh(); return slotOf[n] }
+    /** `assignedNodes({flatten: true})`: an assigned slot is replaced by its own flattened nodes, or its fallback children when it has none. */
+    fun flattenedNodes(slot: Element, out: ArrayList<Node> = ArrayList(), depth: Int = 0): ArrayList<Node> {
+        val a = assignedNodes(slot)
+        if (a.isEmpty()) { for (c in slot.children) if (c is Element && c.localName == "slot" && c.namespace == Element.HTML_NS && depth < 50) (c.treeRoot() as? ShadowRoot)?.flattenedNodes(c, out, depth + 1) ?: out.add(c) else out.add(c) }
+        else for (n in a) if (n is Element && n.localName == "slot" && n.namespace == Element.HTML_NS && depth < 50) (n.treeRoot() as? ShadowRoot)?.flattenedNodes(n, out, depth + 1) ?: out.add(n) else out.add(n)
+        return out
+    }
+    /** The assignment as it stands, for `slotchange` to compare with the next one: each slot with its nodes. */
+    fun assignmentSnapshot(): Map<Element, List<Node>> { refresh(); val m = LinkedHashMap<Element, List<Node>>(); for (s in slotList) m[s] = assigned[s]?.toList() ?: emptyList(); return m }
+}
+
+/** A stylesheet made by script (`new CSSStyleSheet()`): its text and whether it applies; the page parses [text] (cached) when it styles. */
+interface SheetSource { val text: String; val media: String; val disabled: Boolean }
 
 class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     val attrs = LinkedHashMap<String, String>()
@@ -154,6 +244,11 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     /** Descendant elements in tree order (an explicit stack: no coroutine per level). */
     fun descendants(): Sequence<Element> = Sequence { DescendantIterator(this) }
+    /** Shadow-including descendant elements in shadow-including tree order: a host's shadow tree comes before its light children. */
+    fun deepDescendants(): Sequence<Element> = Sequence { DescendantIterator(this, true) }
+
+    /** This element's shadow root, if it is a shadow host. */
+    @JvmField var shadow: ShadowRoot? = null
 
     /** Pending form/input state owned by the engine. */
     var formValue: String? = null
@@ -183,12 +278,12 @@ internal fun splitClasses(s: String): List<String> {
 }
 private fun Char.isClassSpace() = this == ' ' || this == '\t' || this == '\n' || this == '\r' || this == '\u000c'
 
-private class DescendantIterator(root: Element) : Iterator<Element> {
+private class DescendantIterator(root: Element, private val deep: Boolean = false) : Iterator<Element> {
     // (parent, next child index) pairs; children are read live and the next element is found only when asked for, as the old lazy sequence did
     private val parents = ArrayList<Node>(); private val idx = ArrayList<Int>()
     private var next: Element? = null
     private var ready = false
-    init { parents.add(root); idx.add(0) }
+    init { parents.add(root); idx.add(0); if (deep) root.shadow?.let { parents.add(it); idx.add(0) } }
     private fun advance() {
         ready = true; next = null
         while (parents.isNotEmpty()) {
@@ -197,7 +292,11 @@ private class DescendantIterator(root: Element) : Iterator<Element> {
             if (i >= p.children.size) { parents.removeAt(top); idx.removeAt(top); continue }
             idx[top] = i + 1
             val c = p.children[i]
-            if (c is Element) { next = c; parents.add(c); idx.add(0); return }
+            if (c is Element) {
+                next = c; parents.add(c); idx.add(0)
+                if (deep) c.shadow?.let { parents.add(it); idx.add(0) }   // visited before c's own children
+                return
+            }
         }
     }
     override fun hasNext(): Boolean { if (!ready) advance(); return next != null }
@@ -264,12 +363,27 @@ class Document : Node() {
      */
     @Volatile var styleFeatures: StyleFeatures? = null
 
+    /** How many shadow roots were ever attached in this document (0: nothing below takes the shadow-aware paths). */
+    @Volatile @JvmField var shadowCount = 0
+    /** `adoptedStyleSheets` of the document, opaque ([SheetSource]s). */
+    @JvmField var adopted: List<Any> = emptyList()
+    /** Called after a shadow root was attached or its slot assignment can have changed: the flat tree is different. */
+    @JvmField var shadowListener: ((Node) -> Unit)? = null
+    /** Something that is not a node changed what the styles or the layout depend on (an adopted stylesheet's rules): restyle everything and redraw. */
+    fun sheetsChanged(why: String = "stylesheet changed") {
+        version++; renderVersion++
+        styleChange { c -> c.all = true; c.why = why; c.clear() }
+    }
+    /** [e] got a shadow root. */
+    fun shadowAttached(e: Element) { shadowCount++; version++; if (e.isConnected) { renderVersion++; styleChange { c -> c.all = true; c.why = "shadow root attached"; c.clear() } } }
+
     init { document = this }
     private companion object { const val MAX_STYLE_CHANGES = 20000 }
 
     /** [n]'s content changed: its text, or its children ([child] inserted or removed). */
     fun mutated(n: Node, child: Node? = null, removedAt: Int = -1) {
         version++
+        if (shadowCount > 0) shadowListener?.invoke(n)
         if (removedAt >= 0 && child != null) removalListener?.invoke(n, child, removedAt)
         if (affectsRendering(n, child)) {
             renderVersion++
@@ -288,6 +402,7 @@ class Document : Node() {
     }
     fun attributeChanged(e: Element, name: String, old: String? = null) {
         version++
+        if (shadowCount > 0) shadowListener?.invoke(e)
         if (attributeAffectsRendering(e, name.lowercase(), old)) { renderVersion++; styleChange { it.attrs.add(e); it.attrNames.add(name.lowercase()); it.attrOld.add(old) }; attributeListener?.invoke(e, name) }
         insertionHook?.attributeSet(e, name.lowercase())
     }
@@ -309,6 +424,7 @@ class Document : Node() {
             val now = e.classList; val before = old?.let { splitClasses(it) } ?: emptyList()
             return now.any { it !in before && it in f.classes } || before.any { it !in now && it in f.classes }
         }
+        if (shadowCount > 0 && (name == "slot" || name == "name" || name == "part")) return true   // slot assignment and ::part() matching
         if (name.startsWith("data-") || name.startsWith("aria-")) return f.attrFunction || name in f.attributes
         return true
     }

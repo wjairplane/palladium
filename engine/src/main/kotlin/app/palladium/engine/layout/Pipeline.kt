@@ -13,28 +13,34 @@ object Pipeline {
     /** Collect author stylesheets embedded in the document (<style> and inline); linked sheets must be supplied by [extra]. */
     fun embeddedStyles(doc: Document, engine: StyleEngine) {
         val head = doc.documentElement ?: return
+        fun isCss(e: Element) = e.isHtml("style") && (e.getAttribute("type")?.lowercase().let { it == null || it == "" || it == "text/css" })
         for (e in sequenceOf(head) + head.descendants()) {
-            if (e.isHtml("style") && (e.getAttribute("type")?.lowercase().let { it == null || it == "" || it == "text/css" })) {
+            if (isCss(e)) {
                 val media = e.getAttribute("media") ?: ""
                 engine.add(CssParser.parse(e.textContent), 1, media)
             }
         }
+        // `<style>`s in shadow trees apply to their own tree only
+        if (doc.shadowCount > 0) for (h in head.deepDescendants()) h.shadow?.let { sr ->
+            fun go(n: Node) { for (c in n.children) if (c is Element) { if (isCss(c)) engine.addScoped(sr, CssParser.parse(c.textContent), c.getAttribute("media") ?: ""); go(c) } }
+            go(sr)
+        }
     }
 
     fun layout(doc: Document, vw: Double, vh: Double, measurer: TextMeasurer, res: Resources = NoResources, env: Env = Env(vw, vh), extraSheets: List<Pair<Stylesheet, String>> = emptyList(), useEmbedded: Boolean = true,
-               styleCache: StyleCache? = null, stats: LayoutStats? = null): RenderTree {
+               styleCache: StyleCache? = null, stats: LayoutStats? = null, scoped: List<ScopedSheet> = emptyList()): RenderTree {
         val t0 = System.nanoTime(); val a0 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
         var styledElements = -1   // -1: styles kept whole
         var why = "kept"
         val cache = if (useEmbedded) null else styleCache
         // only a cache's owner takes the document's changes (another layout of it would leave the cache without them)
         val (v, changes) = if (cache != null) doc.takeStyleChanges(cache) else doc.styleVersion to Document.StyleChanges().also { it.all = true }
-        val cached = cache?.get(doc, env, extraSheets)
+        val cached = cache?.get(doc, env, extraSheets, scoped)
         var se: StyleEngine? = null; var styles: MutableMap<Element, ComputedStyle>? = null
         try {
             if (cached != null && cached.version == v) { se = cached.engine; styles = cached.styles }
             else if (cached != null && !changes.all) { why = "restyle ${changes.size} changes"; cached.engine.restyle(doc, cached.styles, changes)?.let { se = cached.engine; styles = it; styledElements = cached.engine.restyled } }
-            else if (cached == null && !changes.all) cache?.earlier(doc, env, extraSheets)?.let { (prev, added) ->
+            else if (cached == null && !changes.all && scoped.isEmpty()) cache?.earlier(doc, env, extraSheets)?.let { (prev, added) ->
                 why = "sheets added (${added.size}), ${changes.size} changes"
                 // sheets were added to the ones the last pass used (a script's <style> or <link>): restyle what their rules can reach
                 val e = newEngine(doc, env, extraSheets)
@@ -43,11 +49,11 @@ object Pipeline {
             }
             if (styles == null) {
                 why = "full: " + (if (cache == null) "no cache" else if (cached == null && changes.all) "first pass or sheets/env changed (${changes.why.ifEmpty { "taker's first" }})" else if (cached == null) "sheets or environment changed" else if (changes.all) "too many or unknown changes (${changes.why})" else "restyle gave up (:has walk)") + (if (why != "kept") "; was $why" else "")
-                val e = newEngine(doc, env, extraSheets, useEmbedded); se = e
+                val e = newEngine(doc, env, extraSheets, useEmbedded, scoped); se = e
                 styles = e.computeTree(doc)
                 styledElements = styles.size
             }
-            if (styledElements >= 0) { propagateOverflow(doc, styles!!); cache?.put(doc, v, env, extraSheets, se!!, styles) }
+            if (styledElements >= 0) { propagateOverflow(doc, styles!!); cache?.put(doc, v, env, extraSheets, se!!, styles, scoped) }
         } catch (e: Throwable) { cache?.clear(); throw e }
         se!!; styles!!
         val t1 = System.nanoTime(); val a1 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
@@ -60,11 +66,12 @@ object Pipeline {
         return RenderTree(doc, styles, root, se, le, builder.boxOf)
     }
 
-    private fun newEngine(doc: Document, env: Env, extraSheets: List<Pair<Stylesheet, String>>, useEmbedded: Boolean = false): StyleEngine {
+    private fun newEngine(doc: Document, env: Env, extraSheets: List<Pair<Stylesheet, String>>, useEmbedded: Boolean = false, scoped: List<ScopedSheet> = emptyList()): StyleEngine {
         val e = StyleEngine(env)
         if (doc.quirks) e.add(UserAgent.quirksSheet, 0)
         if (useEmbedded) embeddedStyles(doc, e)
         for ((s, m) in extraSheets) e.add(s, 1, m)
+        for (x in scoped) e.addScoped(x.root, x.sheet, x.media)
         return e
     }
 
@@ -98,12 +105,17 @@ object FixedMeasurer : TextMeasurer {
  * is restyled ([StyleEngine.restyle]). Each cache takes the document's changes for itself; callers of one cache serialize on the page.
  */
 class StyleCache {
-    class Entry(val doc: Document, val version: Int, val env: Env, val sheets: List<Pair<Stylesheet, String>>, val engine: StyleEngine, val styles: MutableMap<Element, ComputedStyle>)
+    class Entry(val doc: Document, val version: Int, val env: Env, val sheets: List<Pair<Stylesheet, String>>, val engine: StyleEngine, val styles: MutableMap<Element, ComputedStyle>, val scoped: List<ScopedSheet> = emptyList())
     private var entry: Entry? = null
     /** The last pass if it was made for [d] with these sheets and environment (its [Entry.version] says whether [d] changed since). */
-    fun get(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Entry? {
+    fun get(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>, scoped: List<ScopedSheet> = emptyList()): Entry? {
         val x = entry ?: return null
-        return if (x.doc === d && sameEnv(x.env, e) && sameSheets(x.sheets, sh)) x else null
+        return if (x.doc === d && sameEnv(x.env, e) && sameSheets(x.sheets, sh) && sameScoped(x.scoped, scoped)) x else null
+    }
+    private fun sameScoped(a: List<ScopedSheet>, b: List<ScopedSheet>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) if (a[i].root !== b[i].root || a[i].sheet !== b[i].sheet || a[i].media != b[i].media) return false
+        return true
     }
     /**
      * The last pass and the sheets added since, if it was made for [d] and [e] with sheets that are all in [sh], in the same order,
@@ -112,12 +124,12 @@ class StyleCache {
      */
     fun earlier(d: Document, e: Env, sh: List<Pair<Stylesheet, String>>): Pair<Entry, List<Pair<Stylesheet, String>>>? {
         val x = entry ?: return null
-        if (x.doc !== d || !sameEnv(x.env, e) || x.sheets.size >= sh.size) return null
+        if (x.doc !== d || !sameEnv(x.env, e) || x.sheets.size >= sh.size || x.scoped.isNotEmpty()) return null
         val added = ArrayList<Pair<Stylesheet, String>>(); var i = 0
         for (s in sh) { val o = x.sheets.getOrNull(i); if (o != null && o.first === s.first && o.second == s.second) i++ else added.add(s) }
         return if (i == x.sheets.size) x to added else null
     }
-    fun put(d: Document, v: Int, e: Env, sh: List<Pair<Stylesheet, String>>, se: StyleEngine, st: MutableMap<Element, ComputedStyle>) { entry = Entry(d, v, e, ArrayList(sh), se, st) }
+    fun put(d: Document, v: Int, e: Env, sh: List<Pair<Stylesheet, String>>, se: StyleEngine, st: MutableMap<Element, ComputedStyle>, scoped: List<ScopedSheet> = emptyList()) { entry = Entry(d, v, e, ArrayList(sh), se, st, ArrayList(scoped)) }
     fun clear() { entry = null }
     private fun sameEnv(a: Env, b: Env) = a.vw == b.vw && a.vh == b.vh && a.darkMode == b.darkMode && a.resolution == b.resolution && a.rootFontSize == b.rootFontSize && a.deviceW == b.deviceW && a.deviceH == b.deviceH && a.scripting == b.scripting
     private fun sameSheets(a: List<Pair<Stylesheet, String>>, b: List<Pair<Stylesheet, String>>): Boolean {

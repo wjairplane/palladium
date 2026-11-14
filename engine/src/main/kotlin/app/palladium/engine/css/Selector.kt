@@ -1,8 +1,10 @@
 package app.palladium.engine.css
 
 import app.palladium.engine.dom.Element
+import app.palladium.engine.dom.ShadowRoot
 
-enum class Comb { NONE, DESCENDANT, CHILD, NEXT, SUBSEQUENT }
+/** SLOT: the compound on the left matches the slot the subject is assigned to (`::slotted()`); PART: the host of the shadow tree the subject is in (`::part()`). */
+enum class Comb { NONE, DESCENDANT, CHILD, NEXT, SUBSEQUENT, SLOT, PART }
 
 sealed class Simple {
     data class Type(val name: String) : Simple() { val lower = name.lowercase() }
@@ -27,6 +29,9 @@ class Selector(val compounds: List<Compound>) {
                 is Simple.Type -> c++
                 is Simple.Pseudo -> when (p.name) {
                     "where" -> {}
+                    "-slotted" -> { c++; p.inner?.maxByOrNull { it.specificity }?.let { sel -> val sp = sel.specificity; a += sp shr 20; b += (sp shr 10) and 0x3ff; c += sp and 0x3ff } }
+                    "-part" -> c++
+                    "host", "host-context" -> { b++; p.inner?.maxByOrNull { it.specificity }?.let { sel -> val sp = sel.specificity; a += sp shr 20; b += (sp shr 10) and 0x3ff; c += sp and 0x3ff } }
                     "is", "not", "has" -> p.inner?.maxByOrNull { it.specificity }?.let { sel -> val sp = sel.specificity; a += sp shr 20; b += (sp shr 10) and 0x3ff; c += sp and 0x3ff }
                     else -> b++
                 }
@@ -56,6 +61,13 @@ class Selector(val compounds: List<Compound>) {
         out.toIntArray()
     }
 
+    /** For each compound: whether it names `:host` (its element may be the host of the shadow tree the compound on its right is in). */
+    private val hostAt: BooleanArray = BooleanArray(compounds.size) { k -> compounds[k].parts.any { it is Simple.Pseudo && (it.name == "host" || it.name == "host-context") } }
+    /** The selector says `:host`, `::slotted()` or `::part()`: it needs a shadow tree around it ([StyleEngine] files it apart). */
+    val isHostRule: Boolean get() = hostAt.any { it }
+    val isSlottedRule: Boolean = compounds.last().parts.any { it is Simple.Pseudo && it.name == "-slotted" }
+    val isPartRule: Boolean = compounds.last().parts.any { it is Simple.Pseudo && it.name == "-part" }
+
     fun matches(e: Element, ctx: MatchContext = MatchContext.NONE): Boolean {
         val f = ctx.ancestors
         if (f != null && f.top === e) for (k in ancestorKeys.indices) if (!f.mayContain(ancestorKeys[k])) return false
@@ -67,8 +79,10 @@ class Selector(val compounds: List<Compound>) {
         if (!matchCompound(c.parts, e, ctx)) return false
         if (i == 0) return true
         return when (c.comb) {
-            Comb.CHILD -> (e.parent as? Element)?.let { matchFrom(i - 1, it, ctx) } ?: false
-            Comb.DESCENDANT -> { var p = e.parent as? Element; while (p != null) { if (matchFrom(i - 1, p, ctx)) return true; p = p.parent as? Element }; false }
+            Comb.CHILD -> up(e, hostAt[i - 1])?.let { matchFrom(i - 1, it, ctx) } ?: false
+            Comb.DESCENDANT -> { val toHost = hostAt[i - 1]; var p = up(e, toHost); while (p != null) { if (matchFrom(i - 1, p, ctx)) return true; p = up(p, toHost) }; false }
+            Comb.SLOT -> e.assignedSlotNode()?.let { matchFrom(i - 1, it, ctx) } ?: false
+            Comb.PART -> ((e.treeRoot() as? ShadowRoot)?.host)?.let { matchFrom(i - 1, it, ctx) } ?: false
             Comb.NEXT -> prevElement(e)?.let { matchFrom(i - 1, it, ctx) } ?: false
             Comb.SUBSEQUENT -> { var p = prevElement(e); while (p != null) { if (matchFrom(i - 1, p, ctx)) return true; p = prevElement(p) }; false }
             Comb.NONE -> false
@@ -76,6 +90,10 @@ class Selector(val compounds: List<Compound>) {
     }
 
     companion object {
+        /** The parent element; across a shadow root to its host only when the compound sought is a `:host` one. */
+        private fun up(e: Element, toHost: Boolean): Element? { val p = e.parent; return if (p is Element) p else if (toHost && p is ShadowRoot) p.host else null }
+        /** [n] is under (or is) [e] for `:hover` and the like: through the flat tree on a page with shadow DOM. */
+        private fun inside(e: Element, n: Element): Boolean = if ((e.document?.shadowCount ?: 0) > 0) e.flatContains(n) else e.contains(n)
         fun prevElement(e: Element): Element? {
             val p = e.parent ?: return null
             val ch = p.children
@@ -169,10 +187,14 @@ class Selector(val compounds: List<Compound>) {
             "read-only" -> !(e.isHtml("input", "textarea") && !e.hasAttribute("readonly") && !e.hasAttribute("disabled"))
             "read-write" -> e.isHtml("input", "textarea") && !e.hasAttribute("readonly") && !e.hasAttribute("disabled")
             "placeholder-shown" -> e.isHtml("input", "textarea") && e.hasAttribute("placeholder") && (e.formValue ?: e.getAttribute("value") ?: "").isEmpty()
-            "hover" -> ctx.hover === e || ctx.hover?.let { e.contains(it) } == true
-            "active" -> ctx.active === e || ctx.active?.let { e.contains(it) } == true
+            "hover" -> ctx.hover === e || ctx.hover?.let { inside(e, it) } == true
+            "active" -> ctx.active === e || ctx.active?.let { inside(e, it) } == true
             "focus" -> ctx.focus === e
-            "focus-within" -> ctx.focus?.let { e.contains(it) } == true
+            "focus-within" -> ctx.focus?.let { inside(e, it) } == true
+            "host" -> ctx.scope?.host === e && (p.inner == null || p.inner.any { it.matches(e, ctx) })
+            "host-context" -> ctx.scope?.host === e && p.inner != null && run { var x: app.palladium.engine.dom.Node? = e; var ok = false; while (x != null) { if (x is Element && p.inner.any { it.matches(x as Element, ctx) }) { ok = true; break }; x = x.composedParent() }; ok }
+            "-slotted" -> e.assignedSlotNode() != null && (p.inner?.any { it.matches(e, ctx) } ?: true)
+            "-part" -> p.arg != null && e.getAttribute("part")?.let { v -> p.arg.split(' ', '\t', '\n').filter { it.isNotEmpty() }.all { n -> hasToken(v, n) } } == true
             "focus-visible" -> ctx.focus === e
             "visited", "target", "fullscreen", "modal", "indeterminate", "autofill", "-webkit-autofill" -> false
             "defined" -> e.namespace != Element.HTML_NS || e.customState == 1 || !app.palladium.engine.dom.CustomNames.isValid(e.localName)
@@ -193,6 +215,16 @@ class Selector(val compounds: List<Compound>) {
  */
 class MatchContext(val hover: Element? = null, val active: Element? = null, val focus: Element? = null, val has: HasMemo? = null, val ancestors: AncestorFilter? = null) {
     private var plain: MatchContext? = null
+    /** The shadow root whose stylesheet's rule is being matched: `:host` is the element that has it. Null for the document's own rules. */
+    @JvmField var scope: ShadowRoot? = null
+    private var scoped: java.util.IdentityHashMap<ShadowRoot, MatchContext>? = null
+    /** This context for rules of [root]'s sheets (a copy sharing the pass's memo and filter; the shared [NONE] is never changed). */
+    @Synchronized fun scoped(root: ShadowRoot?): MatchContext {
+        if (root === scope) return this
+        val m = scoped ?: java.util.IdentityHashMap<ShadowRoot, MatchContext>().also { scoped = it }
+        return m.getOrPut(root ?: return base()) { MatchContext(hover, active, focus, has, ancestors).also { it.scope = root } }
+    }
+    private fun base(): MatchContext = if (scope == null) this else MatchContext(hover, active, focus, has, ancestors)
     fun withoutAncestors(): MatchContext = if (ancestors == null) this else plain ?: MatchContext(hover, active, focus, has).also { plain = it }
     companion object { val NONE = MatchContext() }
 }

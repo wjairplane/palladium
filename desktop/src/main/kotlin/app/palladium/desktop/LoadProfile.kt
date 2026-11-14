@@ -131,9 +131,33 @@ object LoadProfile {
             Thread {
                 try {
                     Thread.sleep(at)
-                    val el = tab.page.doc.documentElement?.descendants()?.firstOrNull { (it.getAttribute("class") ?: "").contains(cls) }
+                    val el = tab.page.doc.documentElement?.deepDescendants()?.firstOrNull { (it.getAttribute("class") ?: "").contains(cls) }   // also inside shadow trees
                     if (el == null) platform.log("profile tap: no element with class containing '$cls'") else ui.execute { tab.click(el, "profile-tap") }
                 } catch (e: Throwable) { platform.log("profile tap failed: $e") }
+            }.also { it.isDaemon = true; it.start() }
+        }
+        // PROFILE_TAPS="sel@ms;sel@ms": taps in turn (sel: a class substring, or `tag=name` / `part=name`; also inside shadow trees); after each one the page is
+        // given PROFILE_TAP_WAIT ms (2500), laid out and, with PROFILE_TAP_PNG=<prefix>, written to <prefix>-<n>.png. The `tap:` lines of the log say what the handlers and the default action did.
+        System.getenv("PROFILE_TAPS")?.let { specs ->
+            Thread {
+                for ((n, spec) in specs.split(';').withIndex()) try {
+                    val sel = spec.substringBefore('@'); val at = spec.substringAfter('@').toLongOrNull() ?: 3000L
+                    Thread.sleep(at)
+                    val el = tab.page.doc.documentElement?.deepDescendants()?.firstOrNull { e ->
+                        when { sel.startsWith("tag=") -> e.localName == sel.substring(4); sel.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel.substring(5)); else -> (e.getAttribute("class") ?: "").contains(sel) } }
+                    if (el == null) { platform.log("profile taps #$n: no element for '$sel'"); continue }
+                    val v0 = tab.page.doc.renderVersion
+                    platform.log("profile taps #$n: tapping <${el.localName}> class='${el.getAttribute("class")}' in ${if (el.treeRoot() is app.palladium.engine.dom.ShadowRoot) "a shadow tree" else "the document"}")
+                    ui.execute { tab.click(el, "profile-tap-$n") }
+                    Thread.sleep(System.getenv("PROFILE_TAP_WAIT")?.toLongOrNull() ?: 2500L)
+                    platform.log("profile taps #$n: DOM render version ${v0} -> ${tab.page.doc.renderVersion}")
+                    System.getenv("PROFILE_TAP_PNG")?.let { prefix ->
+                        val pg = tab.page; val tr = pg.ensureLayout(); val sc = pg.initialScale; val hh = minOf(3000.0, pg.contentHeight * sc).toInt().coerceAtLeast(100)
+                        val im = BufferedImage(dw.toInt(), hh, BufferedImage.TYPE_INT_ARGB); val g2 = im.createGraphics(); val gfx = AwtGfx(g2, im.width, im.height)
+                        gfx.save(); gfx.concat(sc, 0.0, 0.0, sc, 0.0, 0.0); pg.paintTree(tr, gfx, PaintOptions(0.0, 0.0, pg.layoutWidth, hh / sc)); gfx.restore()
+                        javax.imageio.ImageIO.write(im, "png", java.io.File("$prefix-$n.png"))
+                    }
+                } catch (e: Throwable) { platform.log("profile taps failed: $e") }
             }.also { it.isDaemon = true; it.start() }
         }
         t0 = System.currentTimeMillis()

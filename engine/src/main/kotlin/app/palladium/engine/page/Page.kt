@@ -219,6 +219,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 entries.add(f to (e.getAttribute("media") ?: ""))
             }
         }
+        for (a in adoptedDocSheets()) entries.add(CompletableFuture.completedFuture(a.first) to a.second)
         val start = System.nanoTime()
         val deadline = start + CSS_WAIT_MS * 1_000_000
         try { waitSheets(entries, out, deadline) } finally { timing.stylesMs += (System.nanoTime() - start) / 1_000_000 }
@@ -466,6 +467,41 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun dropCaches() {
         styleTexts.clear(); styleCache.clear(); platform.measurer.trim(); http.cache.dropMemory(); Memory.dropShared()
     }
+    /** The document's `adoptedStyleSheets` (script-made sheets), parsed, after all its own sheets, as the cascade orders them. */
+    internal fun adoptedDocSheets(): List<Pair<Stylesheet, String>> =
+        if (doc.adopted.isEmpty()) emptyList() else doc.adopted.mapNotNull { (it as? SheetSource)?.takeIf { s -> !s.disabled }?.let { s -> parsedStyle(s.text) to s.media } }
+
+    /**
+     * The stylesheets of the document's shadow trees, for the style engine to apply inside each tree only: for every shadow root reachable from the
+     * document, its `<style>` elements and the stylesheet `<link>`s it holds (a link not fetched yet is asked for, and the page laid out when it arrives),
+     * then its adopted sheets. Empty, and free, for a page that never made a shadow root.
+     */
+    internal fun scopedSheets(): List<ScopedSheet> {
+        if (doc.shadowCount == 0) return emptyList()
+        val root = doc.documentElement ?: return emptyList()
+        val out = ArrayList<ScopedSheet>()
+        for (h in sequenceOf(root) + root.deepDescendants()) {
+            val sr = h.shadow ?: continue
+            fun go(n: app.palladium.engine.dom.Node) {
+                for (e in n.children) if (e is Element) {
+                    if (e.isHtml("style")) out.add(ScopedSheet(sr, parsedStyle(e.textContent), e.getAttribute("media") ?: ""))
+                    else if (e.isHtml("link")) {
+                        val rel = (e.getAttribute("rel") ?: "").lowercase().let { Scan.splitWs(it) }
+                        if ("stylesheet" in rel && "alternate" !in rel && !e.hasAttribute("disabled")) e.getAttribute("href")?.let { href ->
+                            val abs = UrlUtil.resolve(doc.url, href.trim())
+                            val have = cssCache[abs]
+                            if (have != null) out.add(ScopedSheet(sr, have, e.getAttribute("media") ?: ""))
+                            else try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; dirty = true; onInvalidate?.invoke() } } } } catch (x: RejectedExecutionException) {}
+                        }
+                    }
+                    go(e)
+                }
+            }
+            go(sr)
+            for (a in sr.adopted) (a as? SheetSource)?.takeIf { !it.disabled }?.let { out.add(ScopedSheet(sr, parsedStyle(it.text), it.media)) }
+        }
+        return out
+    }
     /** The load's stylesheets are collected: from here on, [refreshSheets] follows what scripts add. */
     @Volatile private var sheetsReady = false
     private var sheetsSeenVersion = -1
@@ -492,6 +528,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
             }
         }
+        out.addAll(adoptedDocSheets())
         if (out.size == sheets.size && out.indices.all { out[it].first === sheets[it].first && out[it].second == sheets[it].second }) return
         sheets.clear(); sheets.addAll(out); sheetsVersion++
     }
@@ -502,7 +539,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val env = env()
         val sv = sheetsVersion
         layoutMisses.clear(); layoutThread = Thread.currentThread()
-        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats) } finally { layoutThread = null }
+        val scoped = scopedSheets()
+        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
         tree = t; treeSheetsVersion = sv
         layoutDocVersion = v
         dirty = false

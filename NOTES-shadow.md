@@ -1,0 +1,37 @@
+# Shadow DOM: running notes
+
+Branch `claude/vibrant-pascal-rjo805`, base 8550d96. Goal: real, scoped Shadow DOM so developer.mozilla.org's Lit components (`mdn-*`: search,
+theme and user-menu buttons, dropdowns, language switcher) work and `CSSStyleSheet is not defined` goes away.
+Hand-over file: kept current at every commit (done, next, design, known gaps).
+
+## State
+- [x] Step 1 DOM: `Element.attachShadow`, `shadowRoot`, `ShadowRoot` (`dom/Dom.kt`; a `DocumentFragment` subclass with `host`, `mode`, `delegatesFocus`, `slotAssignment`, `innerHTML`, queries), `getRootNode({composed})`, `isConnected` through hosts, declarative shadow DOM in the parser.
+- [x] Step 2 slots: named/default slots, fallback content, `assignedNodes({flatten})`, `assignedElements`, `assignedSlot`, `slotchange`, `slot`/`name` properties.
+- [x] Step 3 rendering: style, box building and painting walk the flat tree (`Node.flatChildren()`); hit testing finds elements in shadow trees; invalidation.
+- [x] Step 4 style scoping: `<style>`/`<link>` in a shadow root scoped to it; `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`; UA rules still apply everywhere.
+- [x] Step 5 `CSSStyleSheet` constructor (`replace`, `replaceSync`, `insertRule`, `deleteRule`, `cssRules`), `adoptedStyleSheets` on Document and ShadowRoot (one live array each; `push`/`pop`/`shift`/`unshift`/`splice`/`sort`/`reverse`/`fill`/`copyWithin` and assignment tell the engine; `arr[i] = x` and `arr.length = n` are not observed)
+- [x] Step 6 events: path with retargeting, `composed`, `composedPath()` (open and closed roots), `relatedTarget`, UA clicks composed, at-target phases as the modern DOM has them (capture listeners in the capture pass)
+- [ ] Step 7 whatever Lit and MDN then hit
+- [ ] Step 8 "In this article" black box
+
+## Design
+- Tree structure: a `ShadowRoot` has `parent == null`; its `host` is reached through the field. So selectors, `contains`, `descendants()`, `document.querySelector` and the like never cross it; `isConnected`, `getRootNode`, event paths and the flat tree do (`Node.composedParent()`, `treeRoot()`, `composedRoot()`, `Element.deepDescendants()`).
+- Flat tree: `Node.flatChildren()` is the one place that says what is below a node for style, box building and painting: a host shows its shadow root's children, a `<slot>` its assigned nodes (else its own children as fallback), everything else its children. Costs one field read on a page without shadow DOM. A light child that no slot takes is not in the flat tree: not styled, no box.
+- Slot assignment (`ShadowRoot.refresh`) is computed when asked and kept while `Document.version` is unchanged; first slot with a name in tree order takes the nodes with that `slot` value. `slotchange` is worked out in a microtask after DOM changes (`ShadowApis.fireSlotChanges`) by comparing with the last assignment of each root.
+- Style scoping: `StyleEngine` keeps the document's rules in `main`/`pseudos` and each shadow root's in `scoped[root]` (a pair of indexes). With `Document.shadowCount == 0` (no shadow root ever attached) `collectRules` is the old code. Otherwise an element is matched by the UA's rules, by the rules of its own tree (the document's or its root's), plus: a host by its root's `:host` rules, a node a host's slot takes by that root's `::slotted()` rules, a part by the `::part()` rules of the tree its host is in. `Selector` got `Comb.SLOT` and `Comb.PART` (the parser splits `a::slotted(b)` into `a`, SLOT, `-slotted(b)`), `MatchContext.scope` (the root whose rule is matched; `:host` is the element that has it) and the `:host` step across a shadow root in descendant/child combinators.
+- Cascade between contexts: `Indexed.level`/`Match.level` between the specificity and the order: normal declarations of the outer context (document rules on a host, `::part()`) beat inner ones (`:host`, `::slotted`), important ones the other way round, inline style on top.
+- Sheets: `Page.scopedSheets()` collects each reachable root's `<style>`, stylesheet `<link>`s (fetched on demand, relayout on arrival) and adopted sheets into `ScopedSheet`s that go to `Pipeline.layout(..., scoped)`; `StyleCache` compares them. `Pipeline.embeddedStyles` does the same for `<style>`s (tests, `layoutHtml`).
+- Restyle: `StyleEngine.restyle` returns null (a full restyle) when the document has shadow roots; the reach of a change through slots and shadow trees is not worked out. Pages without shadow DOM keep the incremental path.
+
+## Known gaps
+- Slot assignment `manual` (`slot.assign()`) is stored but treated as `named`.
+- `::part()` only through one level (no `exportparts`, no `::part()` on a nested host's parts); `::slotted()` takes one compound; `::slotted` of a slot assigned to a slot of another tree matches only the first assignment.
+- `delegatesFocus` is stored and read back; focus is not tracked per tree (`document.activeElement` is the body, `shadowRoot.activeElement` is null).
+- `:host(:hover)`-style dynamic states on a host follow the flat tree (`flatContains`), `:focus-within` too, but `focus` is not tracked into shadow trees.
+- `ShadowRoot.cloneNode` is unsupported; `clonable`/`serializable` are stored only; `getHTML({serializableShadowRoots})` ignores shadow roots.
+
+## Tests (steps 1-6)
+`ShadowDomTest` (10), `ShadowRenderTest` (12), `ConstructedSheetTest` (3), `ShadowEventsTest` (10), `LitStyleComponentTest` (3: a Lit-style component end to end with layout, scoped style, slot, composed event and painted text). Node has no DOM: expected values are derived from the DOM / HTML / CSS Scoping / CSSOM standards by hand, not recorded from Node or from this engine. Engine suite: 489 tests, all green.
+
+## Behaviour changes outside shadow DOM
+- Event dispatch now follows the modern DOM at the target: capture listeners of the target run in the capture pass, the others in the bubble pass (before: all in registration order at the target). A bubbling-less event at the document now reaches nothing above it; `window` is in the path of events at the document or below it (as before).

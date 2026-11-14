@@ -306,7 +306,7 @@ class ScriptRunner(private val page: Page) {
                     if (!claimed.compareAndSet(false, true)) return@guarded
                     ran = true
                     if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
-                    val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent").also { ev = it }
+                    val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent", composed = true).also { ev = it }
                     h.hub.dispatch(h.wrap(target) as JSObject, e)
                     r.runMicrotasks()
                 }

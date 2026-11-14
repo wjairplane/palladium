@@ -58,8 +58,9 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val v = doc.renderVersion
         val t0 = System.nanoTime()
         val sh = sheets()
-        noteFeatures(doc, sh)
-        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats) } }
+        val scoped = page.scopedSheets()
+        noteFeatures(doc, if (scoped.isEmpty()) sh else sh + scoped.map { it.sheet to it.media })
+        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats, scoped) } }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
@@ -101,6 +102,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
                 page.cssCache[UrlUtil.resolve(page.doc.url, href.trim())]?.let { out.add(it to (e.getAttribute("media") ?: "")) }
             }
         }
+        out.addAll(page.adoptedDocSheets())
         return out
     }
 

@@ -8,6 +8,7 @@ import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.DocumentFragment
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
+import app.palladium.engine.dom.ShadowRoot
 import app.palladium.engine.dom.Text
 import app.palladium.engine.html.Html
 import app.palladium.engine.layout.UrlUtil
@@ -73,11 +74,12 @@ object DomBindings {
         val textProto = JSObject(nodeProto)
         val docProto = JSObject(nodeProto)
         val fragProto = JSObject(nodeProto)
+        val shadowProto = JSObject(fragProto)
 
         fun wrap(n: Node?): Any? {
             if (n == null) return JSNull
             (n.userData as? NodeObj)?.let { return it }
-            val proto = when (n) { is Element -> elementProto; is Document -> docProto; is DocumentFragment -> fragProto; else -> textProto }
+            val proto = when (n) { is Element -> elementProto; is Document -> docProto; is ShadowRoot -> shadowProto; is DocumentFragment -> fragProto; else -> textProto }
             return NodeObj(proto, n).also { n.userData = it }
         }
         fun nodeOf(v: Any?): Node = (v as? NodeObj)?.node ?: throw typeError("Argument is not a Node")
@@ -150,7 +152,6 @@ object DomBindings {
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
         method(nodeProto, "cloneNode", 1) { t, a, _ -> val c = self(t).cloneNode(JS.toBoolean(a.arg(0))); ce.upgradeTree(c); wrap(c) }
         getter(nodeProto, "isConnected") { t, _, _ -> self(t).isConnected }
-        method(nodeProto, "getRootNode", 0) { t, _, _ -> var x = self(t); while (true) x = x.parent ?: break; wrap(x) }
 
         // ---- CharacterData (Text, Comment): what clocks and counters write to; each change bumps the document version (redraw)
         fun dataOf(n: Node): String? = when (n) { is Text -> n.data; is Comment -> n.data; else -> null }
@@ -413,6 +414,9 @@ object DomBindings {
         method(fragProto, "querySelectorAll", 1) { t, a, _ -> list(select(frag(t), str(a.arg(0)))) }
         method(fragProto, "getElementById", 1) { t, a, _ -> val id = str(a.arg(0)); wrap(frag(t).children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }.firstOrNull { it.id == id }) }
         for (n in listOf("append", "prepend")) fragProto.defineData(n, elementProto.get(n, elementProto), PWC)
+        val shadow = ShadowApis(r, doc, host, ::wrap)
+        shadow.install(nodeProto, elementProto, fragProto, shadowProto, docProto, hub, ::select, ::list)
+        doc.documentElement?.let { root -> (sequenceOf(root) + root.deepDescendants()).forEach { e -> e.shadow?.let { shadow.adopt(it) } } }   // roots made by the parser (declarative shadow DOM)
         // template.content: the fragment the parser (and innerHTML) filled; other elements read undefined, as on the web
         accessor(elementProto, "content", { t, _, _ -> el(t).let { e -> e.templateContent?.let { wrap(it) } ?: if (e.isHtml("meta")) e.getAttribute("content") ?: "" else Undefined } }) { t, a, _ ->
             el(t).let { e -> if (e.isHtml("meta")) e.setAttribute("content", str(a.arg(0))) else (t as JSObject).defineData("content", a.arg(0), PWEC) }; Undefined

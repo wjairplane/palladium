@@ -32,7 +32,7 @@ class CustomElementsImpl(private val r: Realm, private val doc: Document, privat
     private fun enqueue(e: Element, rx: Reaction) { perElement.getOrPut(e) { queue.addLast(e); ArrayDeque() }.addLast(rx) }
 
     private fun str(v: Any?) = JS.toStringSafe(v)
-    private fun elements(root: Node): Sequence<Element> = if (root is Element) sequenceOf(root) + root.descendants() else emptySequence()
+    private fun elements(root: Node): Sequence<Element> = if (root is Element) sequenceOf(root) + (if ((root.document?.shadowCount ?: 0) > 0) root.deepDescendants() else root.descendants()) else emptySequence()
 
     // ---- reactions
 
@@ -155,7 +155,7 @@ class CustomElementsImpl(private val r: Realm, private val doc: Document, privat
             defs[name] = def; byCtor[ctor] = def
             doc.customElements = this@CustomElementsImpl
             // elements already in the document with this name are upgraded, in tree order
-            doc.documentElement?.let { root -> (sequenceOf(root) + root.descendants()).filter { it.namespace == Element.HTML_NS && it.localName == name && it.customState == 0 }.toList() }
+            doc.documentElement?.let { root -> (sequenceOf(root) + root.deepDescendants()).filter { it.namespace == Element.HTML_NS && it.localName == name && it.customState == 0 }.toList() }
                 ?.forEach { enqueue(it, Reaction(def, null, NO_ARGS)) }
             flush()
             whenDefined.remove(name)?.resolve(ctor)

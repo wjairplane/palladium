@@ -146,12 +146,26 @@ object MediaEval {
     }
 }
 
-private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int)
+/**
+ * [scope]: the shadow root whose sheet the rule is from (null: the document's, or the UA's). [level]: for the cascade between contexts: a
+ * normal declaration from the outer context (the document's rules on a host, `::part()` rules) beats an inner one (`:host`, `::slotted()`),
+ * an important one loses to it; rules of one context all have the same level, so it only matters where both apply to one element.
+ */
+private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int, val scope: ShadowRoot? = null, val level: Int = 1)
+
+/** A stylesheet that belongs to a shadow tree (a `<style>`, a stylesheet `<link>` or an adopted sheet in it): its rules apply there only. */
+class ScopedSheet(val root: ShadowRoot, val sheet: Stylesheet, val media: String)
 
 class StyleEngine(var env: Env) {
     /** Rules by the key of their last compound; those for pseudo-elements apart, so an element's own pass never scans them and its `::before`/`::after` passes scan only them. */
-    private class Index { val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0 }
+    private class Index {
+        val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0
+        /** Rules with `:host` as their subject, `::slotted()` and `::part()`: tried only where a shadow tree makes them possible. */
+        val host = ArrayList<Indexed>(); val slotted = ArrayList<Indexed>(); val parts = ArrayList<Indexed>()
+    }
     private val main = Index(); private val pseudos = Index()
+    /** Rules of shadow roots' sheets by root: ([main]-like, pseudo-element) indexes. A root's rules only match inside its tree (and its host, slotted nodes and parts). */
+    private val scoped = java.util.IdentityHashMap<ShadowRoot, Pair<Index, Index>>()
     /** Pseudo-element styles by element: (pseudo, parent style, result), for the parent style they were computed under. */
     private val pseudoMemo = java.util.IdentityHashMap<Element, ArrayList<Any?>>()
     private var seq = 0
@@ -168,12 +182,18 @@ class StyleEngine(var env: Env) {
         addRules(sheet.rules, origin)
     }
 
-    private fun addRules(rules: List<Rule>, origin: Int) {
+    /** The rules of a stylesheet in [root]'s shadow tree (a `<style>`, a `<link>`, an adopted sheet). */
+    fun addScoped(root: ShadowRoot, sheet: Stylesheet, media: String = "") {
+        if (media.isNotBlank() && !media(media)) return
+        addRules(sheet.rules, 1, root)
+    }
+
+    private fun addRules(rules: List<Rule>, origin: Int, scope: ShadowRoot? = null) {
         for (r in rules) when (r) {
-            is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++))
-            is MediaRule -> if (media(r.query)) addRules(r.rules, origin)
-            is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin)
-            is LayerRule -> addRules(r.rules, origin)
+            is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++, scope, if (scope == null || s.isPartRule) 1 else 0))
+            is MediaRule -> if (media(r.query)) addRules(r.rules, origin, scope)
+            is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin, scope)
+            is LayerRule -> addRules(r.rules, origin, scope)
             is FontFaceRule -> fontFaces.add(r)
             is KeyframesRule -> keyframes[r.name] = r
             is ImportRule -> imports.add(r)
@@ -257,11 +277,19 @@ class StyleEngine(var env: Env) {
     }
 
     private fun index(ix: Indexed) {
+        val sc = ix.scope
+        // `:host` and `::slotted()` mean nothing in the document's own sheets
+        if (sc == null && (ix.sel.isHostRule || ix.sel.isSlottedRule)) return
         noteSelector(ix.sel)
-        put(if (ix.sel.pseudoElement != null) pseudos else main, ix)
+        val pair = if (sc == null) null else scoped.getOrPut(sc) { Index() to Index() }
+        val pe = ix.sel.pseudoElement != null
+        put(if (pair != null) (if (pe) pair.second else pair.first) else if (pe) pseudos else main, ix)
     }
     private fun put(t: Index, ix: Indexed) {
         t.size++
+        if (ix.sel.isPartRule) { t.parts.add(ix); return }
+        if (ix.sel.isSlottedRule) { t.slotted.add(ix); return }
+        if (ix.sel.isHostRule && ix.sel.compounds.last().parts.any { it is Simple.Pseudo && (it.name == "host" || it.name == "host-context") }) { t.host.add(ix); return }
         val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
         val last = ix.sel.compounds.last().parts
         val id = last.filterIsInstance<Simple.Id>().firstOrNull()
@@ -273,27 +301,62 @@ class StyleEngine(var env: Env) {
         universal.add(ix)
     }
 
-    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean)
+    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean, val level: Int = 1)
+
+    /** The shadow root [e] is in, or null for the document's tree (and detached trees). */
+    private fun scopeOf(e: Element): ShadowRoot? { var x: Node = e; while (true) x = x.parent ?: return x as? ShadowRoot }
 
     /** The rules whose selectors match [e] (as [pseudo]), into [out]: what its style is built from, besides hints and inline style. */
     private fun collectRules(e: Element, pseudo: String?, out: ArrayList<Indexed>) {
+        val d = e.document
+        if (d != null && d.shadowCount > 0) { collectScoped(e, pseudo, out, d); return }
         val t = if (pseudo == null) main else pseudos
+        if (t.size == 0) return
+        collectFrom(t, e, pseudo, out, ctx)
+    }
+    private fun collectFrom(t: Index, e: Element, pseudo: String?, out: ArrayList<Indexed>, c: MatchContext, uaOnly: Boolean = false) {
         if (t.size == 0) return
         fun consider(list: List<Indexed>?) {
             if (list == null) return
-            for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, ctx)) out.add(ix)
+            for (ix in list) if ((!uaOnly || ix.origin == 0) && ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c)) out.add(ix)
         }
         if (e.id.isNotEmpty()) consider(t.byId[e.id])
-        for (c in e.classList) consider(t.byClass[c])
+        for (cl in e.classList) consider(t.byClass[cl])
         consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
         consider(t.universal)
+    }
+    private fun collectList(list: List<Indexed>, e: Element, pseudo: String?, out: ArrayList<Indexed>, c: MatchContext) {
+        for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c)) out.add(ix)
+    }
+    /**
+     * [collectRules] on a page with shadow DOM: an element is matched by the rules of its own tree only (the document's, or its shadow root's);
+     * besides, a host by `:host` rules of its own root, a node a host's slot takes by that root's `::slotted()` rules, and a part by the `::part()`
+     * rules of the tree its host is in.
+     */
+    private fun collectScoped(e: Element, pseudo: String?, out: ArrayList<Indexed>, d: Document) {
+        val scope = scopeOf(e)
+        if (scope == null) collectFrom(if (pseudo == null) main else pseudos, e, pseudo, out, ctx)
+        else {
+            // the user agent's rules apply everywhere; the document's author rules don't reach into a shadow tree
+            collectFrom(if (pseudo == null) main else pseudos, e, pseudo, out, ctx, uaOnly = true)
+            scoped[scope]?.let { collectFrom(if (pseudo == null) it.first else it.second, e, pseudo, out, ctx.scoped(scope)) }
+        }
+        e.shadow?.let { sr -> scoped[sr]?.let { collectList((if (pseudo == null) it.first else it.second).host, e, pseudo, out, ctx.scoped(sr)) } }
+        val p = e.parent
+        if (p is Element) p.shadow?.let { sr -> scoped[sr]?.let { collectList((if (pseudo == null) it.first else it.second).slotted, e, pseudo, out, ctx.scoped(sr)) } }
+        if (scope != null) {
+            val hostScope = scopeOf(scope.host)
+            val t = if (hostScope == null) (if (pseudo == null) main else pseudos) else scoped[hostScope]?.let { if (pseudo == null) it.first else it.second }
+            if (t != null) collectList(t.parts, e, pseudo, out, ctx.scoped(hostScope))
+        }
     }
 
     private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): List<Match> {
         val out = ArrayList<Match>()
-        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
-        for (d in hints) out.add(Match(d, 1, -1, -1, false))
-        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
+        // important: the outer context loses (level 0), the inner wins (1); normal: the other way round
+        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important, if (d.important) 1 - ix.level else ix.level))
+        for (d in hints) out.add(Match(d, 1, -1, -1, false, 0))
+        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important, 2)) }
         return out
     }
 
@@ -356,7 +419,7 @@ class StyleEngine(var env: Env) {
     private fun buildStyle(e: Element, parent: ComputedStyle?, pseudo: String?, matches: List<Match>): ComputedStyle? {
         if (pseudo != null && matches.isEmpty()) return null
         // sort: normal before important; within, origin then specificity then order
-        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
+        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.level }, { it.spec }, { it.order }))
         // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
         var custom: Map<String, String> = parent?.customProps ?: emptyMap()
         if (sorted.any { it.decl.prop.startsWith("--") }) {
@@ -440,6 +503,7 @@ class StyleEngine(var env: Env) {
      * restyled with its subtree). Null when that would walk too much: the caller restyles everything. [restyled] counts matched elements.
      */
     fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges, newRules: ((Element) -> Boolean)? = null): MutableMap<Element, ComputedStyle>? {
+        if (doc.shadowCount > 0) return null   // the reach of a change goes through slots and shadow trees: restyle everything (see NOTES-shadow.md)
         val subtree = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         val self = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         fun allChildren(p: Node) { for (c in p.children) if (c is Element) subtree.add(c) }
@@ -512,7 +576,7 @@ class StyleEngine(var env: Env) {
             map[e] = cs
             if (cs.display == "none") return
             f.push(e)
-            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
+            for ((i, c) in e.flatChildren().withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
             f.pop()
         }
         try { doc.documentElement?.let { walk(it, null, true, false) } } finally { ctx = base }
@@ -554,7 +618,7 @@ class StyleEngine(var env: Env) {
             map[e] = cs
             if (cs.display == "none") return
             f.push(e)
-            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
+            for ((i, c) in e.flatChildren().withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
             f.pop()
         }
         doc.documentElement?.let { walk(it, null) }
