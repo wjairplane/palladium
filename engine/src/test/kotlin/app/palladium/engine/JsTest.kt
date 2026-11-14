@@ -43,6 +43,9 @@ class JsTest {
     /** Number-to-string, rounding methods and number parsing against Node 22: the digits must not depend on the JVM's Double.toString. */
     @Test fun numberFormattingAndParsingMatchNode() = matchesNode("numbers")
 
+    /** Key order, attributes, accessors, prototype changes after warm-up, freeze/seal, Proxy, calls, arguments, numbers, strings and arrays against Node 22 (props.expected). */
+    @Test fun propertiesCallsNumbersStringsArraysMatchNode() = matchesNode("props")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()
