@@ -70,9 +70,10 @@ object DomBindings {
         fun el(t: Any?): Element = self(t) as? Element ?: throw typeError("Illegal invocation")
         fun list(l: List<Node>) = newArray(l.map { wrap(it) })
         fun str(v: Any?) = JS.toStringSafe(v)
+        /** The parsed selector list, or a SyntaxError for text that isn't one (an ad script asks `matches('@media ...')`). */
+        fun selectors(q: String) = (try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }).ifEmpty { throw makeException(syntaxErrorProto, "'$q' is not a valid selector") }
         fun select(root: Node, q: String): List<Element> {
-            val sels = try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }
-            if (sels.isEmpty()) throw makeException(syntaxErrorProto, "'$q' is not a valid selector")
+            val sels = selectors(q)
             val all = when (root) { is Element -> root.descendants(); else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
@@ -337,9 +338,9 @@ object DomBindings {
         method(elementProto, "getElementsByTagName", 1) { t, a, _ -> val n = str(a.arg(0)).lowercase(); list(el(t).descendants().filter { n == "*" || it.localName == n }.toList()) }
         method(elementProto, "querySelector", 1) { t, a, _ -> wrap(select(el(t), str(a.arg(0))).firstOrNull()) }
         method(elementProto, "querySelectorAll", 1) { t, a, _ -> list(select(el(t), str(a.arg(0)))) }
-        method(elementProto, "matches", 1) { t, a, _ -> val e = el(t); CssParser.parseSelectorList(str(a.arg(0))).any { it.matches(e) } }
+        method(elementProto, "matches", 1) { t, a, _ -> val e = el(t); selectors(str(a.arg(0))).any { it.matches(e) } }
         method(elementProto, "closest", 1) { t, a, _ ->
-            val sels = CssParser.parseSelectorList(str(a.arg(0))); var x: Node? = el(t)
+            val sels = selectors(str(a.arg(0))); var x: Node? = el(t)
             while (x is Element && sels.none { it.matches(x as Element) }) x = x.parent
             wrap(x as? Element)
         }

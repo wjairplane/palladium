@@ -68,7 +68,7 @@ class ModuleScriptsTest {
             "<script>document.addEventListener('DOMContentLoaded', function () { log.push('DCL') })</script>" + finish, live)
         // classic scripts (and async modules, like async classic ones) in document order, then the deferred ones, modules among them, in document order
         assertEquals("c1,ma,c2,m1,d1,mi,DCL", title(p), "live=$live")
-        assertTrue(summary().startsWith("scripts: 9 found, 9 run, 0 errors"), summary())
+        assertTrue(summary().startsWith("scripts: 9 found, 9 run (3 modules), 0 errors"), summary())
     }
 
     @Test fun scriptsInsertedByScriptRunAsyncLikeOtherInsertedScripts() = both { live ->
@@ -99,7 +99,7 @@ class ModuleScriptsTest {
     @Test fun moduleExportsAreTolerated() = both { live ->
         val p = page(server(), "<script type=module>export const answer = 42; export function twice(x) { return x * 2 } export default class {}; export { answer as other }; log.push('ran ' + twice(answer))</script>" + finish, live)
         assertEquals("ran 84", title(p))
-        assertTrue(summary().contains("3 run, 0 errors"), summary())
+        assertTrue(summary().contains("3 run (1 modules), 0 errors"), summary())
     }
 
     @Test fun importMetaUrlIsTheScriptsUrlOrTheDocumentsForInlineModules() = both { live ->

@@ -109,7 +109,7 @@ class ScriptRunner(private val page: Page) {
 
     // Counters for the "scripts:" summary line and the error cap.
     private var nFound = 0; private var nRun = 0; private var nFetchFailed = 0; private var nSkippedType = 0
-    private var nSkippedModule = 0; private var nSkippedLegacy = 0; private var nSkippedNoModule = 0
+    private var nModulesRun = 0; private var nSkippedModule = 0; private var nSkippedLegacy = 0; private var nSkippedNoModule = 0
     private var nDynamic = 0; private var nDynamicRun = 0; private var nErrors = 0; private var nNotShown = 0; private var nBudget = 0
     private var deadlineHit = false
     /** A live page's load stopped waiting for its scripts, which went on. */
@@ -196,7 +196,7 @@ class ScriptRunner(private val page: Page) {
     /** "12 found, 9 run, 2 failed to fetch, 1 skipped (type), 3 errors, 4 timers pending, live, 820 ms" and what cut the load short. */
     private fun summary(t0: Long): String {
         val parts = ArrayList<String>()
-        parts.add("$nFound found"); parts.add("$nRun run")
+        parts.add("$nFound found"); parts.add("$nRun run" + if (nModulesRun > 0) " ($nModulesRun modules)" else "")
         if (nDynamic > 0) parts.add("$nDynamic inserted by scripts ($nDynamicRun run${if (dynQueue.isNotEmpty()) ", ${dynQueue.size} still loading" else ""})")
         if (nFetchFailed > 0) parts.add("$nFetchFailed failed to fetch")
         if (nSkippedType > 0) parts.add("$nSkippedType skipped (type)")
@@ -681,7 +681,7 @@ class ScriptRunner(private val page: Page) {
         val r = realm ?: return false
         if (p.reason != null) { skipModule(p, name); return false }
         val again = url != null && r.moduleMap.containsKey(url)
-        if (!again) runScriptTask(null, name) { runModuleNow(p) }
+        if (!again) { nModulesRun++; runScriptTask(null, name) { runModuleNow(p) } }
         guarded(CALLBACK_BUDGET_MS, "script load event") { elementEvent(e, "load") }
         return !again
     }
@@ -751,7 +751,7 @@ class ScriptRunner(private val page: Page) {
                 if (r != null && h != null) {
                     val p = compileModule(null, e.textContent, name, null)
                     if (p.reason != null) skipModule(p, name)
-                    else { val prev = h.currentScript; h.currentScript = null; try { runModuleNow(p) } finally { h.currentScript = prev }; nRun++; nDynamicRun++; elementEvent(e, "load") }
+                    else { val prev = h.currentScript; h.currentScript = null; try { runModuleNow(p) } finally { h.currentScript = prev }; nRun++; nDynamicRun++; nModulesRun++; elementEvent(e, "load") }
                 }
             }
             return
