@@ -98,9 +98,11 @@ const val OP_PROFILE = false
 object OpProfile {
     @JvmField val counts = LongArray(256)
     @JvmField var cold = 0L
+    @JvmField var runNanos = 0L
     @JvmField var calls = LongArray(8)   // 0 closure inline, 1 native, 2 bound, 3 other; 4 args total for closure calls
     @JvmField var props = LongArray(8)   // 0 get own hit, 1 get proto hit depth 1, 2 depth 2+, 3 miss, 4 set existing, 5 set new, 6 get on primitive
     @JvmField val natives = HashMap<String, Long>()
+    @JvmField val nativeNanos = HashMap<String, Long>()
     @JvmField val pairs = LongArray(256 * 256)
     @JvmField val triples = HashMap<Int, Long>()
     private var prev = 0; private var prev2 = 0
@@ -109,10 +111,11 @@ object OpProfile {
     fun dump() {
         val names = Op::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }.associate { it.getInt(null) to it.name }
         val total = counts.sum()
-        System.err.println("---- opcode histogram: $total ops, cold-dispatched $cold")
+        System.err.println("---- opcode histogram: $total ops, cold-dispatched $cold; time inside outermost VM.run (JS incl. natives called, nested layouts): ${runNanos / 1_000_000} ms")
         counts.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(45).forEach { System.err.println("%5.1f%% %12d %s".format(it.value * 100.0 / total, it.value, names[it.index] ?: it.index)) }
         pairs.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(40).forEach { System.err.println("pair %5.1f%% %s %s".format(it.value * 100.0 / total, names[it.index / 256], names[it.index % 256])) }
         triples.entries.sortedByDescending { it.value }.take(30).forEach { System.err.println("triple %5.1f%% %s %s %s".format(it.value * 100.0 / total, names[(it.key shr 16) and 255], names[(it.key shr 8) and 255], names[it.key and 255])) }
+        nativeNanos.entries.sortedByDescending { it.value }.take(25).forEach { System.err.println("nativetime %7d ms %s".format(it.value / 1_000_000, it.key)) }
         natives.entries.sortedByDescending { it.value }.take(25).forEach { System.err.println("native %9d %s".format(it.value, it.key)) }
         System.err.println("calls: closure=${calls[0]} native=${calls[1]} bound=${calls[2]} other=${calls[3]} closureArgs=${calls[4]}")
         System.err.println("get: icHit=${props[0]} icMiss=${props[3]} (dictionary receiver ${props[1]}, primitive ${props[2]}, site had entries ${props[7]}); set: icHitExisting=${props[4]} icHitAdd=${props[5]} icMiss=${props[6]}")

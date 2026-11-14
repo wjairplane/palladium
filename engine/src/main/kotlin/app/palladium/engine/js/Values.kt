@@ -244,6 +244,7 @@ object JS {
     }
     fun toInt32(v: Any?): Int { val d = if (v is Double) v else toNumber(v); return toInt32(d) }
     fun toInt32(d: Double): Int {
+        val i = d.toInt(); if (i.toDouble() == d) return i   // an integer in range (the common case)
         if (d.isNaN() || d.isInfinite()) return 0
         if (d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) return d.toInt()
         val m = (if (d < 0) ceil(d) else floor(d)).rem(4294967296.0)

@@ -379,7 +379,11 @@ typealias NativeImpl = (thisArg: Any?, args: Array<Any?>, newTarget: JSObject?) 
 class NativeFunction(proto: JSObject?, name: String, length: Int, val ctor: Boolean = false, val impl: NativeImpl) : JSFunctionBase(proto) {
     init { defineData("length", length.toDouble(), PC); defineData("name", name, PC) }
     override val isConstructor get() = ctor
-    override fun call(thisArg: Any?, args: Array<Any?>): Any? = impl(thisArg, args, null)
+    override fun call(thisArg: Any?, args: Array<Any?>): Any? {
+        if (!OP_PROFILE) return impl(thisArg, args, null)
+        val t0 = System.nanoTime()
+        try { return impl(thisArg, args, null) } finally { OpProfile.nativeNanos.merge(debugName(), System.nanoTime() - t0, Long::plus) }
+    }
     override fun construct(args: Array<Any?>, newTarget: JSObject): Any? {
         if (!ctor) return super.construct(args, newTarget)
         return impl(Undefined, args, newTarget)

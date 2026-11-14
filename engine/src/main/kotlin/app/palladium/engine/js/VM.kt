@@ -187,6 +187,7 @@ class VM(val realm: Realm) {
         depth++
         if (depth > 400) { depth--; if (outermost) Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
         var f = base
+        val runStart = if (OP_PROFILE && outermost) System.nanoTime() else 0L
         val savedFrame = currentFrame; val savedInline = inlineDepth
         if (savedFrame !== base) base.outer = savedFrame
         try {
@@ -207,7 +208,7 @@ class VM(val realm: Realm) {
                     throw EngineFault(e, jsStack())   // an engine bug: say where in the page's script it happened, and let it end the task
                 }
             }
-        } finally { depth--; currentFrame = savedFrame; inlineDepth = savedInline; if (outermost) Realm.leave(prevRealm) }
+        } finally { depth--; currentFrame = savedFrame; inlineDepth = savedInline; if (outermost) Realm.leave(prevRealm); if (OP_PROFILE && outermost) OpProfile.runNanos += System.nanoTime() - runStart }
     }
 
     @JvmField var currentFrame: Frame? = null
@@ -1437,6 +1438,17 @@ object Ops {
     }
 
     fun arith(op: Int, a: Any?, b: Any?): Any? {
+        if (a is Double && b is Double) {   // two numbers: integer results come from the shared boxes instead of a new Double each time
+            when (op) {
+                Op.BAND -> return Dbl.of(JS.toInt32(a) and JS.toInt32(b))
+                Op.BOR -> return Dbl.of(JS.toInt32(a) or JS.toInt32(b))
+                Op.BXOR -> return Dbl.of(JS.toInt32(a) xor JS.toInt32(b))
+                Op.SHL -> return Dbl.of(JS.toInt32(a) shl (JS.toInt32(b) and 31))
+                Op.SHR -> return Dbl.of(JS.toInt32(a) shr (JS.toInt32(b) and 31))
+                Op.USHR -> { val r = (JS.toInt32(a).toLong() and 0xFFFFFFFFL) ushr (JS.toInt32(b) and 31); return if (r <= 1023L) Dbl.of(r.toInt()) else r.toDouble() }
+                Op.MOD -> { val xi = a.toInt(); val yi = b.toInt(); if (xi.toDouble() == a && yi.toDouble() == b && xi > 0 && yi > 0) return Dbl.of(xi % yi) }
+            }
+        }
         val na = JS.toNumeric(a); val nb = JS.toNumeric(b)
         if (na is BigInteger || nb is BigInteger) {
             if (na !is BigInteger || nb !is BigInteger) throw realm.typeError("Cannot mix BigInt and other types, use explicit conversions")
