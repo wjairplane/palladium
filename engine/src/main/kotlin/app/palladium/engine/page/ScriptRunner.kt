@@ -540,7 +540,10 @@ class ScriptRunner(private val page: Page) {
     private fun fetchScriptNow(abs: String, module: Boolean?): Fetched = try {
         if (module == null) {
             val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url))
-            if (resp.ok) Fetched(Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" }), null) else Fetched(null, "HTTP ${resp.status}")
+            val ct = resp.contentType.substringBefore(';').trim().lowercase()
+            // browsers never run a script served as an image, audio, video or CSV (a tracking pixel loaded through a script tag is only an error event)
+            if (resp.ok && (ct.startsWith("image/") || ct.startsWith("audio/") || ct.startsWith("video/") || ct == "text/csv")) Fetched(null, "blocked: a script can't be served as $ct")
+            else if (resp.ok) Fetched(Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" }), null) else Fetched(null, "HTTP ${resp.status}")
         } else {
             val docOrigin = originOf(page.doc.url)
             val cross = !abs.startsWith("data:", true) && originOf(abs) != docOrigin
@@ -914,6 +917,14 @@ class ScriptRunner(private val page: Page) {
         nav.defineData("cookieEnabled", false, PWEC)
         // what pages test for before using a feature
         nav.defineData("onLine", true, PWEC); nav.defineData("webdriver", false, PWEC); nav.defineData("hardwareConcurrency", Runtime.getRuntime().availableProcessors().coerceIn(1, 8).toDouble(), PWEC)
+        // fingerprinting scripts walk these: empty lists (no plugins or MIME types to offer), like a phone's browser
+        for (n in listOf("plugins", "mimeTypes")) {
+            val list = newArray(emptyList())
+            method(list, "item", 1) { _, _, _ -> JSNull }; method(list, "namedItem", 1) { _, _, _ -> JSNull }; if (n == "plugins") method(list, "refresh", 0) { _, _, _ -> Undefined }
+            nav.defineData(n, list, PWEC)
+        }
+        method(nav, "javaEnabled", 0) { _, _, _ -> false }
+        nav.defineData("pdfViewerEnabled", false, PWEC)
         nav.defineData("maxTouchPoints", 5.0, PWEC); nav.defineData("vendor", "Google Inc.", PWEC); nav.defineData("product", "Gecko", PWEC); nav.defineData("appName", "Netscape", PWEC)
         nav.defineData("appVersion", page.http.userAgent.removePrefix("Mozilla/"), PWEC); nav.defineData("doNotTrack", JSNull, PWEC)
         // navigator.sendBeacon: a POST that nobody waits for, through fetch (so CORS, cookies and the page's pool apply as for fetch); false if it can't be queued

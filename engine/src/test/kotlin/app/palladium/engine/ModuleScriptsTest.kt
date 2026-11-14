@@ -168,6 +168,15 @@ class ModuleScriptsTest {
         assertTrue(logs.any { it.startsWith("js: fetch failed $base/plain.js: disallowed MIME type \"text/plain\"") }, logs.toString())
     }
 
+    /** Browsers refuse a script served as image, audio, video or CSV (a tracking pixel loaded through a script tag): `error`, nothing runs, no SyntaxError. */
+    @Test fun aClassicScriptServedAsAnImageIsRefused() = both { live ->
+        val base = server(routes = mapOf("/pixel.js" to ("GIF89a" to "image/gif"), "/data.js" to ("log.push('csv')" to "text/csv")))
+        val p = page(base, "<script src=/pixel.js onerror=\"log.push('pixel refused')\"></script><script src=/data.js onerror=\"log.push('csv refused')\"></script><script src=/m1.js></script>" +
+            "<script>log.push(navigator.plugins.length + ':' + navigator.mimeTypes.length + ':' + navigator.javaEnabled())</script>" + finish, live)
+        assertEquals("pixel refused,csv refused,m1,0:0:false", title(p), "live=$live")
+        assertTrue(summary().contains("0 errors"), summary())
+    }
+
     @Test fun crossOriginModulesNeedCorsAndSendNoCookiesUnlessCrossoriginUseCredentials() = both { live ->
         val other = server(extra = mapOf("Access-Control-Allow-Origin" to "*"))
         val denied = server()
