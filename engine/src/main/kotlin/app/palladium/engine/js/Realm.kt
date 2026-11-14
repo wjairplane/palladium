@@ -109,6 +109,12 @@ class Realm {
     fun rangeError(msg: String) = makeException(rangeErrorProto, msg)
     fun referenceError(msg: String) = makeException(referenceErrorProto, msg)
     fun syntaxError(msg: String) = makeException(syntaxErrorProto, msg)
+    /** A SyntaxError for [e] found in [file]'s source, located there: the error report names the file, line and column. */
+    fun syntaxErrorAt(e: SyntaxErrorEx, file: String): JSException {
+        val ex = syntaxError((e.message ?: "Syntax error").removeSuffix(" (${e.line}:${e.col})"))
+        (ex.value as? JSError)?.trace = listOf(StackLine("", file, e.line, e.col))
+        return ex
+    }
 
     // ================================================================== calls
     fun call(fn: Any?, thisArg: Any?, args: Array<Any?>): Any? {
@@ -341,7 +347,7 @@ class Realm {
         val cap = newPromiseCapability()
         try {
             val s = JS.toString(spec)
-            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("Dynamic import is not supported")
+            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("dynamic import is not supported")
             cap.resolve(ns)
         } catch (e: JSException) { cap.reject(e.value) }
         return cap.promise
@@ -359,7 +365,7 @@ class Realm {
     /** Compile [src] as a module named [fileName] (what errors and stacks call it) with URL [url] ([inline]: a script's own text, which shares its document's URL and isn't in [moduleMap]); a JS SyntaxError if it doesn't parse. Doesn't run it. */
     fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord {
         val code = try { Modules.compile(src, fileName) }
-            catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+            catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
             catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
         return ModuleRecord(url, fileName, code, inline)
     }
@@ -387,10 +393,13 @@ class Realm {
 
     /** Parse and evaluate a module like [runScript] runs a script: uncaught exceptions are reported, microtasks run after. */
     fun runModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord? {
-        var rec: ModuleRecord? = null
-        try { rec = parseModule(src, fileName, url, inline); evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
-        runMicrotasks()
+        val rec = try { parseModule(src, fileName, url, inline) } catch (e: JSException) { reportError(e.value); runMicrotasks(); return null }
+        runModule(rec)
         return rec
+    }
+    fun runModule(rec: ModuleRecord) {
+        try { evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        runMicrotasks()
     }
 
     // ================================================================== script evaluation
@@ -398,7 +407,7 @@ class Realm {
         val prev = enter(this)
         try {
             val code = CompiledScripts.get(fileName, src, module = false) {
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
                 val an = Analyzer(prog); an.run()
                 try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
             }
