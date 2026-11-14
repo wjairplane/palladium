@@ -45,7 +45,7 @@ class ModulesTest {
         val out = ArrayList<String>()
         val r = realm(out)
         r.runModule("import('./x.js').catch(e => console.log(e.name + ': ' + e.message))", "m.js")
-        assertEquals(listOf("TypeError: Dynamic import is not supported"), out)
+        assertEquals(listOf("TypeError: dynamic import is not supported"), out)
     }
 
     @Test fun modulesWithAGraphOrTopLevelAwaitAreRecognisedAtParseTime() = onBigStack {
