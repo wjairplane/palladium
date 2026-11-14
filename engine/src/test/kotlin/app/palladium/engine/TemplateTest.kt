@@ -81,4 +81,20 @@ class TemplateTest {
         """, "")
         assertEquals(listOf("1 16", "function function", "2", "TypeError"), o)
     }
+
+    @Test fun attributesAndInterfaceObjects() {
+        val o = PageRun.lines("""
+            var m = document.querySelector('meta[name=nyt_uri]');
+            print([m instanceof HTMLMetaElement, m.content, document.body instanceof HTMLMetaElement, document.createElement('ul') instanceof HTMLUListElement].join(' '));
+            var d = document.getElementById('d'), names = [];
+            for (var a of d.attributes) names.push(a.name + '=' + a.value);
+            print(names.join(',') + ' ' + d.attributes.length + ' ' + d.attributes.item(1).name + ' ' + d.attributes.getNamedItem('title').value + ' ' + d.attributes.getNamedItem('zz'));
+            d.attributes[0].value = 'changed'; print(d.getAttribute('id'));
+            print(Object.prototype.toString.call(d.attributes[0]) + ' ' + [...d.attributes].map(function (x) { return x.ownerElement === d; }).join());
+        """, "<meta name=nyt_uri content=/x><div id=d title=t class=c></div>")
+        assertEquals("true /x false true", o[0])
+        assertEquals("id=d,title=t,class=c 3 title t null", o[1])
+        assertEquals("changed", o[2])
+        assertEquals("[object Attr] true,true,true", o[3])
+    }
 }

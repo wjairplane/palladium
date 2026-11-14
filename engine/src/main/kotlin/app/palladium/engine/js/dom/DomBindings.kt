@@ -329,6 +329,25 @@ object DomBindings {
             if (v is String && v.lowercase() == "until-found") e.setAttribute("hidden", "until-found") else if (JS.toBoolean(v)) e.setAttribute("hidden", "") else e.removeAttribute("hidden")
             Undefined
         }
+        // element.attributes: an array of Attr-like objects (name, value, ...) with length, item and getNamedItem; a snapshot, not a live NamedNodeMap
+        val attrProto = JSObject(objectProto)
+        class AttrObj(val owner: Element, val key: String) : JSObject(attrProto)
+        fun attr(t: Any?) = t as? AttrObj ?: throw typeError("Illegal invocation")
+        for (n in listOf("name", "localName", "nodeName")) getter(attrProto, n) { t, _, _ -> attr(t).key }
+        accessor(attrProto, "value", { t, _, _ -> attr(t).owner.getAttribute(attr(t).key) ?: "" }) { t, a, _ -> attr(t).owner.setAttribute(attr(t).key, str(a.arg(0))); Undefined }
+        accessor(attrProto, "nodeValue", { t, _, _ -> attr(t).owner.getAttribute(attr(t).key) ?: "" }) { t, a, _ -> attr(t).owner.setAttribute(attr(t).key, str(a.arg(0))); Undefined }
+        getter(attrProto, "ownerElement") { t, _, _ -> wrap(attr(t).owner) }
+        getter(attrProto, "namespaceURI") { _, _, _ -> JSNull }
+        getter(attrProto, "prefix") { _, _, _ -> JSNull }
+        getter(attrProto, "specified") { _, _, _ -> true }
+        attrProto.defineData(symToStringTag, "Attr", PC)
+        val itemFn = native("item", 1) { t, a, _ -> (t as? JSArray)?.getIndex(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
+        val namedFn = native("getNamedItem", 1) { t, a, _ -> val k = str(a.arg(0)).lowercase(); (t as? JSArray)?.let { arr -> (0 until arr.length.toInt()).map { arr.getIndex(it) }.firstOrNull { (it as? AttrObj)?.key == k } } ?: JSNull }
+        getter(elementProto, "attributes") { t, _, _ ->
+            val e = el(t)
+            newArray(e.attrs.keys.map { AttrObj(e, it) }).also { it.defineData("item", itemFn, PWC); it.defineData("getNamedItem", namedFn, PWC) }
+        }
+        reflect("httpEquiv", setOf("meta"), "http-equiv")
         method(elementProto, "getAttribute", 1) { t, a, _ -> el(t).getAttribute(str(a.arg(0))) ?: JSNull }
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
@@ -395,7 +414,9 @@ object DomBindings {
         method(fragProto, "getElementById", 1) { t, a, _ -> val id = str(a.arg(0)); wrap(frag(t).children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }.firstOrNull { it.id == id }) }
         for (n in listOf("append", "prepend")) fragProto.defineData(n, elementProto.get(n, elementProto), PWC)
         // template.content: the fragment the parser (and innerHTML) filled; other elements read undefined, as on the web
-        getter(elementProto, "content") { t, _, _ -> el(t).templateContent?.let { wrap(it) } ?: Undefined }
+        accessor(elementProto, "content", { t, _, _ -> el(t).let { e -> e.templateContent?.let { wrap(it) } ?: if (e.isHtml("meta")) e.getAttribute("content") ?: "" else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("meta")) e.setAttribute("content", str(a.arg(0))) else (t as JSObject).defineData("content", a.arg(0), PWEC) }; Undefined
+        }
 
         // ---- Document
         getter(docProto, "documentElement") { t, _, _ -> wrap((self(t) as Document).documentElement) }
@@ -492,7 +513,15 @@ object DomBindings {
                 "HTMLSelectElement" to setOf("select"), "HTMLTextAreaElement" to setOf("textarea"), "HTMLLinkElement" to setOf("link"), "HTMLStyleElement" to setOf("style"),
                 "HTMLCanvasElement" to setOf("canvas"), "HTMLVideoElement" to setOf("video"), "HTMLAudioElement" to setOf("audio"), "HTMLMediaElement" to setOf("video", "audio"),
                 "HTMLSpanElement" to setOf("span"), "HTMLBodyElement" to setOf("body"), "HTMLTemplateElement" to setOf("template"), "HTMLOptionElement" to setOf("option"),
-                "HTMLLabelElement" to setOf("label"), "HTMLParagraphElement" to setOf("p"), "HTMLHeadingElement" to setOf("h1", "h2", "h3", "h4", "h5", "h6"))) {
+                "HTMLLabelElement" to setOf("label"), "HTMLParagraphElement" to setOf("p"), "HTMLHeadingElement" to setOf("h1", "h2", "h3", "h4", "h5", "h6"),
+                "HTMLMetaElement" to setOf("meta"), "HTMLHeadElement" to setOf("head"), "HTMLHtmlElement" to setOf("html"), "HTMLTitleElement" to setOf("title"), "HTMLBaseElement" to setOf("base"),
+                "HTMLUListElement" to setOf("ul"), "HTMLOListElement" to setOf("ol"), "HTMLLIElement" to setOf("li"), "HTMLTableElement" to setOf("table"), "HTMLTableRowElement" to setOf("tr"),
+                "HTMLTableCellElement" to setOf("td", "th"), "HTMLTableSectionElement" to setOf("tbody", "thead", "tfoot"), "HTMLTableCaptionElement" to setOf("caption"), "HTMLPreElement" to setOf("pre"),
+                "HTMLBRElement" to setOf("br"), "HTMLHRElement" to setOf("hr"), "HTMLObjectElement" to setOf("object"), "HTMLEmbedElement" to setOf("embed"), "HTMLSourceElement" to setOf("source"),
+                "HTMLPictureElement" to setOf("picture"), "HTMLDialogElement" to setOf("dialog"), "HTMLDetailsElement" to setOf("details"), "HTMLSlotElement" to setOf("slot"),
+                "HTMLOptGroupElement" to setOf("optgroup"), "HTMLFieldSetElement" to setOf("fieldset"), "HTMLLegendElement" to setOf("legend"), "HTMLProgressElement" to setOf("progress"),
+                "HTMLMeterElement" to setOf("meter"), "HTMLTrackElement" to setOf("track"), "HTMLQuoteElement" to setOf("blockquote", "q"), "HTMLDataElement" to setOf("data"),
+                "HTMLTimeElement" to setOf("time"), "HTMLMapElement" to setOf("map"), "HTMLAreaElement" to setOf("area"), "HTMLOutputElement" to setOf("output"), "HTMLDataListElement" to setOf("datalist"))) {
             val c = nativeCtor(n, 0, illegal); c.defineData("prototype", elementProto, 0)
             c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.let { it.namespace == Element.HTML_NS && it.localName in tags } ?: false }, 0)
             global.defineData(n, c, PWC)
