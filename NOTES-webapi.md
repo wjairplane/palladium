@@ -25,7 +25,7 @@ No engine bug (wrong semantics for valid JS) found among the `_state`/`apply` er
 
 ## State
 - [x] Step 1 reproduction
-- [ ] Step 2 URL
+- [x] Step 2 URL/URLSearchParams: `net/WhatwgUrl.kt` is the WHATWG basic URL parser (all states, state override for the setters, domain/IPv4/IPv6/opaque hosts, percent-encode sets, serialization); `WebApis.kt` wraps it (`URL`, `URL.canParse`, `URL.parse`, `searchParams` linked both ways) and `URLSearchParams` is rewritten (form-urlencoded byte serializer/parser, iterable/record/pairs init, `has/delete(name, value)`, `size`, stable sort). Differential: `UrlTest` + `js/url.js`/`url.expected` (312 lines made by Node 22: 150+ absolute URLs, 60 relative cases, 100 setter cases, searchParams linkage, URLSearchParams); all equal. Known differences: hosts use java.net.IDN (IDNA2003: `faß.de` becomes `fass.de`, UTS46 keeps ß), not tested; a label over 63 chars with non-ASCII fails; the node `^` in a path stays unencoded (as Node 22) while userinfo encodes it. `UrlUtil.resolve` (resource loading, `<a>`, `location`) still uses java.net.URI, unchanged.
 - [ ] Step 3 TreeWalker / NodeIterator (+ template.content, reportError found in step 1)
 - [ ] Step 4 custom elements
 - [ ] Step 5 four-page before/after
