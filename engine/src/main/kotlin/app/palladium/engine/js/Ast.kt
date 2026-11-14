@@ -95,4 +95,4 @@ class ExportNamed(val decl: Node?, val specs: List<ExportSpec>, val source: Stri
 class ExportDefault(val expr: Node) : Node()       // expr may be FuncDecl/ClassDecl (named or anonymous) or expression
 class ExportAll(val source: String, val exported: String?) : Node()
 
-class Program(val body: List<Node>, val isModule: Boolean, val strict: Boolean, val source: String) : Node() { var scope: ScopeInfo? = null }
+class Program(val body: List<Node>, val isModule: Boolean, val strict: Boolean, val source: String) : Node() { var scope: ScopeInfo? = null; var topLevelAwait = false }

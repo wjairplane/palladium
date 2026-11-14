@@ -1,0 +1,29 @@
+strict true
+assign undeclared ReferenceError
+frozen write TypeError
+delete TypeError
+this true undefined
+arrow this true
+nested arrow this true
+method this true
+on global false false false false false
+typeof number number function function undefined
+read global string from module
+bare read changed
+bare write bare write
+shadow 7 true function
+hoisted fn ok
+tdz ReferenceError
+var hoisted undefined undefined
+const assign TypeError
+closure 2 2
+var loop 3,3,3
+exports used locally x2 3 x
+meta object string true true
+meta url string true
+import() is a promise true
+no arguments undefined undefined undefined undefined
+indirect eval var leaks number number
+new Function this true
+sync end
+async after await true

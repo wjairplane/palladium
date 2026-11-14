@@ -51,6 +51,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private lateinit var c: Ctx
     private var scriptSrc: String? = null
+    private var isModule = false
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
@@ -62,7 +63,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             val varNames = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
             for (nm in varNames) c.emit(Op.DECLARE_NAME_VAR, c.const(nm))
         }
-        if (root.runtime && root.kind != "global") { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
+        isModule = root.kind == "module"
+        // a module's environment is created by the host and passed in as the frame's scope (see Realm.evaluateModule)
+        if (root.runtime && root.kind != "global" && !isModule) { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
         initLexicals(root)
         if (root.kind == "global") {
             for (v in root.vars.values) when (v.kind) {
@@ -183,7 +186,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun loadThis(node: Node) {
         val r = pseudo(node)
-        if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) Op.LOAD_GLOBAL_THIS else Op.LOAD_THIS_RAW); return }
+        if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) (if (isModule) Op.PUSH_UNDEF else Op.LOAD_GLOBAL_THIS) else Op.LOAD_THIS_RAW); return }
         loadRes("this", r)
     }
 

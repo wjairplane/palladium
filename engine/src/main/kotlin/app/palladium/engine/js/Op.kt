@@ -49,6 +49,8 @@ class FunctionCode(
     /** The whole script's source text (shared, not copied) and call sites as (pc after the call op, callee start, callee end) in it: error messages only. */
     var script: String? = null
     var callSites: IntArray = EMPTY
+    /** Set on a module's top-level code ([Modules.compile]): what the source says about its graph. Null for scripts and functions. */
+    var module: ModuleInfo? = null
     override fun toString() = "FunctionCode($name)"
     /** [lines] holds (pc, line, col) triples in pc order: the source position of the code from that pc on. Read only for error reports. */
     private fun posIndex(pc: Int): Int { var lo = 0; var hi = lines.size / 3 - 1; var best = -1; while (lo <= hi) { val m = (lo + hi) ushr 1; if (lines[m * 3] <= pc) { best = m; lo = m + 1 } else hi = m - 1 }; return best }
