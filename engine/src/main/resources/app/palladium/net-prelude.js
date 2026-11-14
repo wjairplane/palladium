@@ -178,11 +178,11 @@
       const done = (err, r) => {
         if (err !== null) { reject(new TypeError(err)); return; }
         if (req.signal && req.signal.aborted) { reject(req.signal.reason); return; }
-        const res = new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
-        res.url = r.url; res.redirected = r.url !== req.url; res.type = r.cors ? 'cors' : 'basic';
+        const res = r.opaque ? new Response(null, { status: 0 }) : new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
+        res.url = r.url; res.redirected = !r.opaque && r.url !== req.url; res.type = r.opaque ? 'opaque' : r.cors ? 'cors' : 'basic';
         resolve(res);
       };
-      try { N.fetchAsync(req.method, req.url, req.headers._pairs(), BODY.get(req).bytes, req.credentials, done); }
+      try { N.fetchAsync(req.method, req.url, req.headers._pairs(), BODY.get(req).bytes, req.credentials, done, req.mode); }
       catch (e) { reject(new TypeError(e && e.message ? e.message : 'Failed to fetch')); }
     });
   };
