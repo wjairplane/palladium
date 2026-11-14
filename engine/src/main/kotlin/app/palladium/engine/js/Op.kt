@@ -48,6 +48,9 @@ class FunctionCode(
     /** Inline caches of this code's property sites. Entries are immutable and hold only shapes (per-realm, no pages' objects), so compiled code shared between pages stays safe; see [PropIC]. */
     @JvmField var ics: Array<PropIC?> = NO_ICS
     var isClassConstructor = false
+    private var ctorState = 0
+    /** [Closure.isConstructor] without the string comparison each time (kind and isClassConstructor are final once the code is built). */
+    fun canConstruct(c: Closure): Boolean { var s = ctorState; if (s == 0) { s = if (c.isConstructor) 1 else 2; ctorState = s }; return s == 1 }
     var derived = false
     var hasSimpleParams = true
     var usesThis = false

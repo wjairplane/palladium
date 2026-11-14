@@ -134,10 +134,20 @@ class VM(val realm: Realm) {
     private fun release(f: Frame) {
         val n = f.regs.size
         if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 32) return
-        java.util.Arrays.fill(f.regs, Undefined); java.util.Arrays.fill(f.stack, null)
+        // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
+        java.util.Arrays.fill(f.regs, Undefined)
         if (f.args === f.argBuf) java.util.Arrays.fill(f.argBuf, 0, minOf(f.argc, f.argBuf.size), null)
-        f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
-        f.handlers = null; f.pending = null; f.homeOverride = null; f.delegate = null; f.generator = null; f.isConstruct = false; f.scopeDepth = 0; f.fn = null
+        f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.scope = null; f.caller = null; f.fn = null
+        // rarely set: test before writing
+        if (f.newTarget !== Undefined) f.newTarget = Undefined
+        if (f.outer != null) f.outer = null
+        if (f.handlers != null) f.handlers = null
+        if (f.pending != null) f.pending = null
+        if (f.homeOverride != null) f.homeOverride = null
+        if (f.delegate != null) f.delegate = null
+        if (f.generator != null) f.generator = null
+        if (f.isConstruct) f.isConstruct = false
+        if (f.scopeDepth != 0) f.scopeDepth = 0
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
     }
     private fun takeFrame(fn: Closure): Frame {
@@ -322,10 +332,14 @@ class VM(val realm: Realm) {
                         f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0
                     } else f.push(if (fn is JSObject && fn.isCallable) callValue(fn, thisV, args) else throw notCallable(f, fn, "a function"))
                 }
-                Op.NEW, Op.NEW_ARRAY -> {
-                    val args: Array<Any?>
-                    if (op == Op.NEW) { val argc = code[pc++]; args = arrayOfNulls(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp] }
-                    else args = arrayFromList(f.stack[--f.sp])
+                Op.NEW -> {
+                    val argc = code[pc++]
+                    f.pc = pc
+                    val nf = construct(f, argc)
+                    if (nf !== f) { f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0 }
+                }
+                Op.NEW_ARRAY -> {
+                    val args = arrayFromList(f.stack[--f.sp])
                     val ctor = f.stack[--f.sp]
                     f.pc = pc
                     if (!JS.isConstructor(ctor)) throw notCallable(f, ctor, "a constructor")
@@ -483,6 +497,29 @@ class VM(val realm: Realm) {
      * buffer is filled straight from this frame's operand stack (no array per call) and is returned to run; anything else is called here and
      * its result pushed (returns [f]).
      */
+    /** The NEW op, like [call]: a closure constructor gets a pooled frame with its arguments copied straight from the operand stack. */
+    private fun construct(f: Frame, argc: Int): Frame {
+        val stack = f.stack; val base = f.sp - argc
+        val ctor = stack[base - 1]
+        if (ctor is Closure && inlineDepth < 2000 && ctor.code.canConstruct(ctor)) {
+            val nf = takeFrame(ctor)
+            var buf = nf.argBuf
+            if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }
+            System.arraycopy(stack, base, buf, 0, argc)
+            nf.args = buf; nf.argc = argc
+            nf.newTarget = ctor; nf.isConstruct = true
+            nf.thisVal = if (ctor.code.derived) TDZ else realm.ordinaryCreateFromConstructor(ctor, realm.objectProto)
+            f.sp = base - 1
+            nf.caller = f; inlineDepth++; tick()
+            return nf
+        }
+        val args = arrayOfNulls<Any?>(argc); System.arraycopy(stack, base, args, 0, argc)
+        f.sp = base - 1
+        if (!JS.isConstructor(ctor)) throw notCallable(f, ctor, "a constructor")
+        f.push(realm.construct(ctor as JSObject, args, ctor))
+        return f
+    }
+
     private fun call(f: Frame, argc: Int): Frame {
         val stack = f.stack; val base = f.sp - argc
         val fn = stack[base - 2]; val thisV = stack[base - 1]
