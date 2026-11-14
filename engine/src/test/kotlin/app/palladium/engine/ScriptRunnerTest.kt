@@ -25,6 +25,23 @@ class ScriptRunnerTest {
         assertNull(p.doc.body!!.getAttribute("data-y"))   // one that imports is skipped (see ModuleScriptsTest)
     }
 
+    /** `new URL` takes what browsers take: brackets in paths and queries (Next.js's `/[[...slug]]` routes), spaces, quotes; IPv6 hosts keep theirs. */
+    @Test fun urlConstructorAcceptsBracketsAndSpaces() {
+        val p = page("<body><script>" + """
+            var u = new URL('/[[...markdownPath]]?markdownPath=learn', 'https://react.dev');
+            console.log(u.origin, u.search, u.pathname.indexOf('markdownPath') > 0, u.href.startsWith('https://react.dev/'));
+            console.log(new URL('https://x.test/a b/[1]?q=[x]#f g').host, new URL('http://[::1]:8080/p').host, new URL('http://[::1]:8080/p').port);
+            try { new URL('nope') } catch (e) { console.log(e.name) }
+        """.replace("console.log(", "log.push(").let { "var log = [];$it;document.title = log.join('|')" } + "</script></body>")
+        assertEquals("https://react.dev|?markdownPath=learn|true|true|x.test|[::1]:8080|8080|TypeError", p.title)
+    }
+
+    /** Dot segments in an absolute URL are resolved, as every browser does (a webpack public path like `.../commercial/abc/../../commercial/def/chunk.js` is a 403 otherwise). */
+    @Test fun absoluteUrlsLoseTheirDotSegments() {
+        val p = page("<body><a id=a href='https://h.test/x/y/../../z/./w?q=../a#f'>l</a><script>document.title = [document.getElementById('a').href, new URL('http://h.test/a/b/../../../c').pathname].join('|')</script></body>")
+        assertEquals("https://h.test/z/w?q=../a#f|/c", p.title)
+    }
+
     @Test fun timersRunInOrderAndTitleReflectsScripts() {
         val p = page("<head><title>t</title></head><body><script>var out=[]; setTimeout(()=>{out.push('b'); document.title='done:'+out.join('')},20); setTimeout(()=>out.push('a'),10); var n=0; var h=setInterval(()=>{ if(++n==2) clearInterval(h) },5); console.log('hi')</script></body>")
         assertEquals("done:ab", p.title)
