@@ -74,6 +74,17 @@ class NetScriptTest {
             title(base, "fetch('$other/open').then(r=>r.text()).then(t=>fetch('$other/closed').then(()=>t+'|leaked',()=>t+'|blocked')).then(s=>document.title=s)"))
     }
 
+    /** `fetch(url, { mode: 'no-cors' })` (analytics beacons) sends the request and resolves with an opaque response, with or without CORS headers; a plain cross-origin fetch still rejects. */
+    @Test fun noCorsFetchResolvesOpaque() {
+        val hits = java.util.concurrent.atomic.AtomicInteger()
+        val other = server { ex -> hits.incrementAndGet(); ex.reply("secret ${ex.requestHeaders.getFirst("Origin")}") }
+        val base = server { ex -> ex.reply("page") }
+        assertEquals("0|false|opaque||0|blocked",
+            title(base, "fetch('$other/beacon', { mode: 'no-cors', credentials: 'include' }).then(r => r.text().then(t => [r.status, r.ok, r.type, t, t.length]))" +
+                ".then(a => fetch('$other/plain').then(() => a.concat('leaked'), () => a.concat('blocked'))).then(a => document.title = a.join('|'))"))
+        assertEquals(2, hits.get())
+    }
+
     @Test fun documentExtrasAndEncoding() {
         val base = server { ex -> ex.reply("x") }
         assertEquals("http://ref.test/|3|hi|AbortError|2",
