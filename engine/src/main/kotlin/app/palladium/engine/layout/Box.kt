@@ -62,11 +62,15 @@ interface TextMeasurer {
 }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
+/** The source an `<img>` shows: its absolute [url] and the [density] (image pixels per CSS pixel) it was picked for (`2x`, or `480w` over its slot). */
+class ImageChoice(val url: String, val density: Double)
 
 interface Resources {
     fun image(url: String): ImageInfo?
     /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
     fun imageSizeGuessed(url: String, w: Double, h: Double) {}
+    /** What [img] shows (`srcset`, `sizes`, `<picture>`, `src`); by default its `src`. */
+    fun imageChoice(img: Element, baseUrl: String): ImageChoice? = img.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { ImageChoice(UrlUtil.resolve(baseUrl, it), 1.0) }
 }
 
 object NoResources : Resources { override fun image(url: String): ImageInfo? = null }
@@ -160,6 +164,8 @@ class ReplacedBox(style: ComputedStyle, node: Node?, val kind: ReplacedKind) : B
     override val isInlineLevel get() = inlineLevel
     var intrinsicW: Double? = null; var intrinsicH: Double? = null
     var image: ImageInfo? = null
+    /** The address the image was asked for under (what the painter draws). */
+    var imageUrl: String? = null
     var alt: String? = null
     var baselineOffset: Double? = null
 }
@@ -196,7 +202,7 @@ class LineBox(val y: Double, val height: Double, val baseline: Double) {
 }
 
 /** The inputs of a block layout and the geometry it left on the box itself: the same inputs and the same geometry later mean the same result. */
-class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink: Boolean, private val geo: DoubleArray) {
+class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink: Boolean, private val geo: DoubleArray, /** The border-box height of the layout with no forced height (NaN if this one had one): what a box whose forced height only sets its own height goes back to. */ val naturalH: Double) {
     fun sameGeometry(b: BlockBox): Boolean {
         val g = geo
         return g[0] == b.w && g[1] == b.h && g[2] == b.mt && g[3] == b.mr && g[4] == b.mb && g[5] == b.ml && g[6] == b.pt && g[7] == b.pr && g[8] == b.pb && g[9] == b.pl &&
@@ -206,8 +212,8 @@ class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink:
     }
     companion object {
         fun bits(d: Double?) = if (d == null) 0x7ff8dead00000000L else d.toRawBits()
-        fun of(b: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean) = BlockMemo(cbW, bits(fixedW), bits(fixedH), shrink, doubleArrayOf(
+        fun of(b: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean, naturalH: Double = if (fixedH == null) b.h else Double.NaN) = BlockMemo(cbW, bits(fixedW), bits(fixedH), shrink, doubleArrayOf(
             b.w, b.h, b.mt, b.mr, b.mb, b.ml, b.pt, b.pr, b.pb, b.pl, b.bt, b.br, b.bb, b.bl, b.relX, b.relY, b.padExtraTop, b.scrollW, b.scrollH,
-            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN))
+            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN), naturalH)
     }
 }

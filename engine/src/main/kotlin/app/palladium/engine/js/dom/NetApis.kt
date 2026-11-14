@@ -54,8 +54,8 @@ object NetApis {
             String(b, off, b.size - off, Charsets.UTF_8)
         }
         /** A request as the script made it, checked and ready to go to the network (built on the script thread). */
-        class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean)
-        class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray)
+        class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean, val noCors: Boolean = false)
+        class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray, val opaque: Boolean = false)
         class FetchError(msg: String) : Exception(msg)
         fun prepare(a: Array<Any?>): Prepared {
             val method = str(a.arg(0)).uppercase(); val abs = str(a.arg(1)); val creds = str(a.arg(4))
@@ -70,12 +70,12 @@ object NetApis {
             val body = if (method == "GET" || method == "HEAD") null else TypedArrays.bytesOf(a.arg(3))
             val withCreds = when (creds) { "omit" -> false; "include" -> true; else -> !cross }
             if (cross || (method != "GET" && method != "HEAD")) headers["Origin"] = docOrigin
-            return Prepared(method, abs, cross, headers, body, withCreds)
+            return Prepared(method, abs, cross, headers, body, withCreds, noCors = cross && a.size > 6 && str(a.arg(6)) == "no-cors")
         }
         /** The network part, CORS checks included; no JS values, so it can run on another thread. */
         fun perform(q: Prepared): Result {
             try {
-                if (q.cross) {
+                if (q.cross && !q.noCors) {
                     val unsafeHeaders = q.headers.keys.filter { it.lowercase() !in SAFE_HEADERS && !it.equals("origin", true) }.map { it.lowercase() }
                     val ct = q.headers.entries.firstOrNull { it.key.equals("content-type", true) }?.value?.substringBefore(';')?.trim()?.lowercase()
                     if (q.method !in setOf("GET", "HEAD", "POST") || unsafeHeaders.isNotEmpty() || (ct != null && ct !in SIMPLE_TYPES)) {
@@ -92,6 +92,8 @@ object NetApis {
                     }
                 }
                 val resp = http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds))
+                // mode 'no-cors' (beacons: `fetch(url, { mode: 'no-cors' })`): the request goes out, the page gets an opaque response (status 0, nothing readable)
+                if (q.noCors) return Result(0, "", true, emptyList(), ByteArray(0), opaque = true)
                 var exposed = emptySet<String>()
                 if (q.cross) {
                     val acao = resp.header("access-control-allow-origin")
@@ -110,7 +112,7 @@ object NetApis {
             out.defineData("status", res.status.toDouble(), PWEC)
             out.defineData("statusText", STATUS[res.status] ?: "", PWEC)
             out.defineData("url", res.url, PWEC)
-            out.defineData("cors", res.cross, PWEC)
+            out.defineData("cors", res.cross, PWEC); out.defineData("opaque", res.opaque, PWEC)
             out.defineData("headers", newArray(res.headers.map { newArray(listOf(it.first, it.second)) }), PWEC)
             out.defineData("body", TypedArrays.newUint8Array(r, res.body), PWEC)
             return out
@@ -118,7 +120,7 @@ object NetApis {
         method(net, "fetch", 5) { _, a, _ -> try { toJs(perform(prepare(a))) } catch (e: FetchError) { throw typeError(e.message ?: "Failed to fetch") } }
         // fetch and async XMLHttpRequest on a live page: the network runs on the page's pool and the result comes back as a task,
         // so the script thread keeps running timers and events meanwhile. Without [background] (a deterministic page) it is synchronous.
-        method(net, "fetchAsync", 6) { _, a, _ ->
+        method(net, "fetchAsync", 7) { _, a, _ ->
             val cb = a.arg(5)
             val q = prepare(a)
             val bg = background; val ps = post

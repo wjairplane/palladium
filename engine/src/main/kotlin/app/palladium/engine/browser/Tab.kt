@@ -42,6 +42,8 @@ interface TabListener {
 }
 
 class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
+    /** The tab's `sessionStorage`: kept while the tab lives (across navigation and reloads), gone with it; never written to disk. */
+    private val sessionStorage = WebStorage()
     @Volatile var page: Page = newPage()
     val history = ArrayList<HistoryEntry>()
     var index = -1
@@ -51,6 +53,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     var private = false
     var searchTemplate = "https://html.duckduckgo.com/html/?q=%s"
     var deviceWidth = 400.0; var deviceHeight = 800.0
+    /** Screen pixels per CSS pixel of the device (media queries, `devicePixelRatio`, which `srcset` image is picked). */
+    var devicePixelRatio = 2.0
     var darkMode = false
     var javascriptEnabled = false
     @Volatile private var generation = 0
@@ -77,6 +81,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun stopScripts() = page.stopScripts()
 
     private fun newPage() = Page(platform, http).also { p ->
+        p.sessionStorage = sessionStorage
         p.liveScripts = true
         p.onInvalidate = { listener?.onInvalidate(this) }
         p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts
@@ -158,6 +163,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val entry = history.getOrNull(index)   // the entry this load fills in
         current?.cancel(true)
         loading = true; progress = 10
+        app.palladium.engine.page.Memory.note()
         listener?.onLoadStarted(this, url)
         current = loader.submit {
             var loaded: Page? = null
@@ -171,7 +177,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.profiling = !private
                 val measure0 = platform.measurer.stats?.snapshot()
                 prof = if (private) null else app.palladium.engine.page.Profiler.begin("load of").also { p.loadProfile = it }
-                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
+                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
                 p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
@@ -232,7 +238,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 loading = false; progress = 100
                 if (e is OutOfMemoryError) { loaded?.let { app.palladium.engine.page.Memory.outOfMemory(it, "the load") }; app.palladium.engine.page.Memory.dropShared() }
                 val msg = if (e is OutOfMemoryError) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
-                val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight
+                val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
                 p.loadHtml(errorPage(url, msg), url)
                 p.layout(); page = p
                 listener?.onLoadFailed(this, url, msg)

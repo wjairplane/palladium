@@ -33,6 +33,31 @@ class DomJsTest {
         assertEquals(listOf("DIV x y 2 2", "hi hithere x y null", "true true null"), o)
     }
 
+    /** `a.origin`, `a.hostname`... read the parts of the resolved href (Sourcepoint's consent loader builds script paths from `a.origin`). */
+    @Test fun anchorsExposeTheParts() {
+        val o = run("<body><a id=a href='/p/q.html?x=1#frag'>l</a><a id=b>no href</a><a id=c href='https://u:pw@cdn.example:8443/x'>c</a><p id=p>x</p></body>", """
+            var a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c'), p = document.getElementById('p');
+            console.log([a.protocol, a.host, a.hostname, a.port || '-', a.pathname, a.search, a.hash, a.origin].join(' '));
+            console.log([c.protocol, c.host, c.hostname, c.port, c.pathname, c.origin].join(' '));
+            console.log(JSON.stringify([b.origin, b.hash, b.protocol, typeof p.origin, typeof p.hostname]));
+            var d = document.createElement('a'); d.href = 'http://x.test/dir/'; console.log(d.origin + d.pathname);
+            a.hash = 'new'; a.search = '?k=v'; a.pathname = 'z'; console.log(a.href);
+        """, "https://site.test/page")
+        assertEquals(listOf("https: site.test site.test - /p/q.html ?x=1 #frag https://site.test", "https: cdn.example:8443 cdn.example 8443 /x https://cdn.example:8443",
+            "[\"\",\"\",\":\",\"undefined\",\"undefined\"]", "http://x.test/dir/", "https://site.test/z?k=v#new"), o)
+    }
+
+    /** `matches` and `closest` with text that isn't a selector throw a SyntaxError the page can catch (they used to escape as an engine fault). */
+    @Test fun invalidSelectorsThrowSyntaxErrors() {
+        val o = run("<p id=p class=x>x</p>", """
+            var p = document.getElementById('p');
+            for (var f of [() => p.matches('@media screen and (min-width: 600px)'), () => p.closest('@@'), () => p.querySelector('['), () => p.matches('.x')]) {
+                try { console.log(f()) } catch (e) { console.log(e.name) }
+            }
+        """)
+        assertEquals(listOf("SyntaxError", "SyntaxError", "SyntaxError", "true"), o)
+    }
+
     @Test fun langDirAndTitleReflect() {
         val o = run("<html lang=en-x-mtfrom-de dir=RTL><body><p id=p title=tip>x</p></body></html>", """
             var h = document.documentElement, p = document.getElementById('p');

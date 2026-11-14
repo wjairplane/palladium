@@ -2,6 +2,7 @@ package app.palladium.engine.js.dom
 
 import app.palladium.engine.browser.Forms
 import app.palladium.engine.css.CssParser
+import app.palladium.engine.css.Scan
 import app.palladium.engine.dom.Comment
 import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.DocumentFragment
@@ -18,6 +19,8 @@ class NodeObj(proto: JSObject?, val node: Node) : JSObject(proto) {
 }
 
 /** Minimal DOM exposed to scripts: document, Node/Element basics, attributes, queries, tree mutation. */
+private val RAW_TEXT_CONTEXTS = setOf("script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext")
+
 object DomBindings {
     private val VOID = setOf("area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr")
     private val RAW = setOf("script", "style")
@@ -39,6 +42,18 @@ object DomBindings {
         }
     }
 
+    /** What the page knows about `<img>` downloads, for `complete`, `naturalWidth`/`naturalHeight` and `currentSrc`. */
+    interface ImageApi {
+        fun currentSrc(e: Element): String
+        fun complete(e: Element): Boolean
+        fun natural(e: Element): Pair<Double, Double>
+    }
+    private val NoImages = object : ImageApi {
+        override fun currentSrc(e: Element) = e.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { UrlUtil.resolve(e.document?.url ?: "", it) } ?: ""
+        override fun complete(e: Element) = true
+        override fun natural(e: Element) = 0.0 to 0.0
+    }
+
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
         var readyState = "loading"; var currentScript: Element? = null
         var log: (String) -> Unit = {}
@@ -49,6 +64,7 @@ object DomBindings {
         /** Layout geometry for this realm's scripts (see [ScriptLayout]). */
         val geo = GeoCache(layout)
         var rects: DomRects? = null
+        var images: ImageApi = NoImages
     }
 
     fun install(r: Realm, doc: Document, layout: ScriptLayout = NoLayout): Host = with(r) {
@@ -68,9 +84,10 @@ object DomBindings {
         fun el(t: Any?): Element = self(t) as? Element ?: throw typeError("Illegal invocation")
         fun list(l: List<Node>) = newArray(l.map { wrap(it) })
         fun str(v: Any?) = JS.toStringSafe(v)
+        /** The parsed selector list, or a SyntaxError for text that isn't one (an ad script asks `matches('@media ...')`). */
+        fun selectors(q: String) = (try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }).ifEmpty { throw makeException(syntaxErrorProto, "'$q' is not a valid selector") }
         fun select(root: Node, q: String): List<Element> {
-            val sels = try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }
-            if (sels.isEmpty()) throw makeException(syntaxErrorProto, "'$q' is not a valid selector")
+            val sels = selectors(q)
             val all = when (root) { is Element -> root.descendants(); else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
@@ -237,6 +254,25 @@ object DomBindings {
         }) { t, a, _ -> val e = el(t); if (e.localName in tags) e.setAttribute(name, str(a.arg(0))); Undefined }
         urlAttr("href", setOf("a", "area", "link", "base"))
         urlAttr("src", setOf("img", "script", "iframe", "frame", "embed", "video", "audio", "source", "track", "input"))
+        // a.protocol / host / hostname / port / pathname / search / hash / origin: the parts of the resolved href (what `a.href = url; a.origin` code reads;
+        // Sourcepoint's consent loader builds its script path from `a.origin`). "" with no (valid) href; hash, search and pathname can be set.
+        fun anchorUri(e: Element): java.net.URI? = e.getAttribute("href")?.let { v -> try { java.net.URI(UrlUtil.resolve((e.document ?: doc).url, v.trim())).takeIf { it.scheme != null } } catch (x: Exception) { null } }
+        fun anchorPart(name: String, get: (java.net.URI) -> String, set: ((Element, java.net.URI, String) -> Unit)? = null) = accessor(elementProto, name, { t, _, _ ->
+            val e = el(t)
+            if (!e.isHtml("a", "area")) Undefined else anchorUri(e)?.let(get) ?: if (name == "protocol") ":" else ""
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("a", "area")) { anchorUri(e)?.let { u -> set?.invoke(e, u, str(a.arg(0))) } } else (t as JSObject).defineData(name, a.arg(0), PWEC); Undefined }
+        fun rebuilt(u: java.net.URI, path: String? = null, query: String? = null, frag: String? = null) = buildString {
+            append(u.scheme).append(':'); if (u.rawAuthority != null) append("//").append(u.rawAuthority)
+            append(path ?: u.rawPath ?: ""); (query ?: u.rawQuery)?.takeIf { it.isNotEmpty() }?.let { append('?').append(it) }; (frag ?: u.rawFragment)?.takeIf { it.isNotEmpty() }?.let { append('#').append(it) }
+        }
+        anchorPart("protocol", { it.scheme + ":" })
+        anchorPart("host", { it.rawAuthority?.substringAfter('@') ?: "" })
+        anchorPart("hostname", { it.host ?: "" })
+        anchorPart("port", { u -> u.port.let { if (it < 0) "" else it.toString() } })
+        anchorPart("origin", { u -> if (u.host != null) "${u.scheme}://${u.rawAuthority?.substringAfter('@')}" else "null" })
+        anchorPart("pathname", { u -> u.rawPath.let { if (it.isNullOrEmpty() && u.host != null) "/" else it ?: "" } }) { e, u, v -> e.setAttribute("href", rebuilt(u, path = if (v.startsWith("/")) v else "/$v")) }
+        anchorPart("search", { u -> u.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" } ?: "" }) { e, u, v -> e.setAttribute("href", rebuilt(u, query = v.removePrefix("?"))) }
+        anchorPart("hash", { u -> u.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" } ?: "" }) { e, u, v -> e.setAttribute("href", rebuilt(u, frag = v.removePrefix("#"))) }
         // <script> (and a few other elements') reflected properties; elsewhere they read as undefined, as on the web
         fun flag(name: String, tags: Set<String>, get: (Element) -> Boolean = { it.hasAttribute(name) }, set: (Element, Boolean) -> Unit = { e, v -> if (v) e.setAttribute(name, "") else e.removeAttribute(name) }) =
             accessor(elementProto, if (name == "nomodule") "noModule" else name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) get(e) else Undefined } }) { t, a, _ -> el(t).let { e -> if (e.localName in tags) set(e, JS.toBoolean(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined }
@@ -251,8 +287,22 @@ object DomBindings {
             el(t).let { e -> if (e.namespace == Element.HTML_NS) e.setAttribute(name, str(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
         }
         htmlString("lang"); htmlString("title"); htmlString("dir") { v -> v?.lowercase()?.takeIf { it == "ltr" || it == "rtl" || it == "auto" } ?: "" }
-        reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img")); reflect("integrity", setOf("script", "link"))
+        reflect("charset", setOf("script")); reflect("crossOrigin", setOf("script", "link", "img", "video", "audio")); reflect("integrity", setOf("script", "link"))
         reflect("rel", setOf("link", "a", "area")); reflect("media", setOf("link", "style", "source")); reflect("as", setOf("link"))
+        // <img>: the state of its download (`complete` is how React's hydration tells that an image loaded before its listeners were there)
+        // and the strings the page sets to change what it shows; other elements read them as undefined, as on the web
+        reflect("srcset", setOf("img", "source")); reflect("sizes", setOf("img", "source")); reflect("alt", setOf("img", "area", "input"))
+        reflect("loading", setOf("img", "iframe")); reflect("decoding", setOf("img")); reflect("fetchPriority", setOf("img", "link", "script"), "fetchpriority"); reflect("referrerPolicy", setOf("img", "a", "area", "link", "script", "iframe"), "referrerpolicy")
+        fun imgGet(name: String, get: (Element) -> Any?) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.isHtml("img")) get(e) else Undefined } }) { t, _, _ -> if (el(t).isHtml("img")) Undefined else { (t as JSObject).defineData(name, Undefined, PWEC); Undefined } }
+        imgGet("complete") { e -> host.images.complete(e) }
+        imgGet("naturalWidth") { e -> Math.floor(host.images.natural(e).first) }
+        imgGet("naturalHeight") { e -> Math.floor(host.images.natural(e).second) }
+        imgGet("currentSrc") { e -> host.images.currentSrc(e) }
+        // width/height: the attribute if it has one, else the image's own size; set, they write the attribute
+        for (dim in listOf("width", "height")) accessor(elementProto, dim, { t, _, _ ->
+            val e = el(t)
+            if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
         val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")
         accessor(elementProto, "type", { t, _, _ ->
             val e = el(t)
@@ -279,7 +329,11 @@ object DomBindings {
         accessor(elementProto, "innerHTML", { t, _, _ -> serializeChildren(el(t)) }) { t, a, _ ->
             val e = el(t)
             e.children.toList().forEach { e.removeChild(it) }
-            Html.fragment(str(a.arg(0))).forEach { e.appendChild(it) }
+            val src = str(a.arg(0))
+            // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
+            if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
+            else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
+            else Html.fragment(src).forEach { e.appendChild(it) }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
@@ -312,9 +366,9 @@ object DomBindings {
         method(elementProto, "getElementsByTagName", 1) { t, a, _ -> val n = str(a.arg(0)).lowercase(); list(el(t).descendants().filter { n == "*" || it.localName == n }.toList()) }
         method(elementProto, "querySelector", 1) { t, a, _ -> wrap(select(el(t), str(a.arg(0))).firstOrNull()) }
         method(elementProto, "querySelectorAll", 1) { t, a, _ -> list(select(el(t), str(a.arg(0)))) }
-        method(elementProto, "matches", 1) { t, a, _ -> val e = el(t); CssParser.parseSelectorList(str(a.arg(0))).any { it.matches(e) } }
+        method(elementProto, "matches", 1) { t, a, _ -> val e = el(t); selectors(str(a.arg(0))).any { it.matches(e) } }
         method(elementProto, "closest", 1) { t, a, _ ->
-            val sels = CssParser.parseSelectorList(str(a.arg(0))); var x: Node? = el(t)
+            val sels = selectors(str(a.arg(0))); var x: Node? = el(t)
             while (x is Element && sels.none { it.matches(x as Element) }) x = x.parent
             wrap(x as? Element)
         }
@@ -418,6 +472,8 @@ object DomBindings {
         global.defineData("SVGElement", nativeCtor("SVGElement", 0, illegal).also { c -> c.defineData("prototype", elementProto, 0)
             c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.namespace == Element.SVG_NS }, 0) }, PWC)
         for (n in listOf("CharacterData", "Comment")) ctor(n, 0, textProto, illegal)
+        // the interface exists (`x instanceof DocumentType`, `DocumentType.prototype.remove`) though no document has a doctype node here
+        global.defineData("DocumentType", nativeCtor("DocumentType", 0, illegal).also { c -> c.defineData("prototype", JSObject(nodeProto), 0); c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, _, _ -> false }, 0) }, PWC)
         ctor("Text", 0, textProto) { _, a, _ -> wrap(doc.createTextNode(if (a.arg(0) === Undefined) "" else str(a.arg(0)))) }
         ctor("DocumentFragment", 0, textProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
         for (n in listOf("Document", "HTMLDocument")) ctor(n, 0, docProto, illegal)
