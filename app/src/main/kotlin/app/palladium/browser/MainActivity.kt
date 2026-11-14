@@ -252,6 +252,7 @@ class MainActivity : Activity(), TabListener {
         t.javascriptEnabled = store.javascript
         t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
         t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
+        t.devicePixelRatio = resources.displayMetrics.density.toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
         t.visible = false
         tabs.add(t)

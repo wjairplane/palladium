@@ -26,7 +26,7 @@ object LoadProfile {
         val platform = object : Platform by AwtPlatform {
             override fun log(msg: String) { logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
         }
-        val http = HttpClient()
+        val http = HttpClient(); Snapshot.install(http)   // SNAP=<dir>: record the load's responses, replay them in later runs
         val done = CountDownLatch(1)
         val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
         val ui = Executors.newSingleThreadExecutor { r -> Thread(r, "ui").also { it.isDaemon = true } }
@@ -127,6 +127,7 @@ object LoadProfile {
         tab.load(if (java.io.File(src).exists()) java.io.File(src).toURI().toString() else src)
         done.await(180, TimeUnit.SECONDS)
         val loadMs = System.currentTimeMillis() - t0
+        Snapshot.finish()
         Thread.sleep(after * 1000)
         sampling.set(false)
         System.err.println("---- log")
@@ -164,6 +165,32 @@ object LoadProfile {
             p.paintTree(tr, cg, opts)
             System.err.println("---- gfx calls in one frame at y=${y.toInt()}: $counts")
             System.err.println("---- at y=${y.toInt()}: paint (no drawing) %.1f ms, hit test %.1f ms".format(pt, ht))
+        }
+        // PROFILE_IMGS=1: every <img> with what it asks for, what was loaded and the box it got; PROFILE_PNG=<file>: the whole page painted as it stands
+        if (System.getenv("PROFILE_IMGS") == "1" && tr != null) {
+            var shownN = 0; var total = 0
+            for (e in tr.doc.documentElement!!.descendants()) if (e.isHtml("img")) {
+                total++
+                val u = p.imageChoice(e)?.url
+                val st = u?.let { p.images[it] }; val bx = tr.boxes[e]; val cs = tr.styles[e]
+                val ok = st is app.palladium.engine.layout.ImageInfo && bx != null && bx.w > 0 && bx.h > 0 && cs?.visibility == "visible" && (cs.opacity > 0)
+                if (ok) shownN++
+                System.err.println("img ${if (ok) "SHOWN" else "-----"} src=${e.getAttribute("src")?.takeLast(50)} srcset=${e.getAttribute("srcset")?.length ?: "-"} lazy=${e.getAttribute("loading")} -> ${u?.takeLast(60)} ${if (st is app.palladium.engine.layout.ImageInfo) "${st.width.toInt()}x${st.height.toInt()}" else st?.toString()?.take(10) ?: "not requested"} box=${bx?.let { "${it.w.toInt()}x${it.h.toInt()}" }} opacity=${cs?.opacity} vis=${cs?.visibility} display=${cs?.display} class=${e.getAttribute("class")?.takeLast(30)}")
+            }
+            val drawn = HashMap<String, Int>()
+            val cg = object : app.palladium.engine.paint.Gfx by app.palladium.engine.paint.HitGfx(-1.0, -1.0) {
+                override fun imageSize(image: Any): Pair<Double, Double>? = (image as? BufferedImage)?.let { it.width.toDouble() to it.height.toDouble() }
+                override fun drawImage(image: Any, sx: Double, sy: Double, sw: Double, sh: Double, dx: Double, dy: Double, dw: Double, dh: Double, smooth: Boolean) { drawn.merge("${sw.toInt()}x${sh.toInt()}", 1, Int::plus) }
+            }
+            p.paintTree(tr, cg, PaintOptions(0.0, 0.0, p.layoutWidth, p.contentHeight))
+            System.err.println("---- painted images by size (160x90 is BBC's grey placeholder): $drawn")
+            System.err.println("---- images: $shownN of $total <img> would draw; ${p.images.size} URLs requested, ${p.images.values.count { it is app.palladium.engine.layout.ImageInfo }} decoded")
+        }
+        System.getenv("PROFILE_PNG")?.let { f ->
+            val sc = p.initialScale; val hh = minOf(8000.0, p.contentHeight * sc).toInt().coerceAtLeast(100)
+            val im = BufferedImage(dw.toInt(), hh, BufferedImage.TYPE_INT_ARGB); val g2 = im.createGraphics(); val gfx = AwtGfx(g2, im.width, im.height)
+            gfx.save(); gfx.concat(sc, 0.0, 0.0, sc, 0.0, 0.0); p.paint(gfx, PaintOptions(0.0, 0.0, p.layoutWidth, hh / sc)); gfx.restore()
+            javax.imageio.ImageIO.write(im, "png", java.io.File(f))
         }
         tab.close()
         System.exit(0)

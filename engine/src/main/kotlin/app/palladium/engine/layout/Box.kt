@@ -62,11 +62,15 @@ interface TextMeasurer {
 }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
+/** The source an `<img>` shows: its absolute [url] and the [density] (image pixels per CSS pixel) it was picked for (`2x`, or `480w` over its slot). */
+class ImageChoice(val url: String, val density: Double)
 
 interface Resources {
     fun image(url: String): ImageInfo?
     /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
     fun imageSizeGuessed(url: String, w: Double, h: Double) {}
+    /** What [img] shows (`srcset`, `sizes`, `<picture>`, `src`); by default its `src`. */
+    fun imageChoice(img: Element, baseUrl: String): ImageChoice? = img.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { ImageChoice(UrlUtil.resolve(baseUrl, it), 1.0) }
 }
 
 object NoResources : Resources { override fun image(url: String): ImageInfo? = null }
@@ -160,6 +164,8 @@ class ReplacedBox(style: ComputedStyle, node: Node?, val kind: ReplacedKind) : B
     override val isInlineLevel get() = inlineLevel
     var intrinsicW: Double? = null; var intrinsicH: Double? = null
     var image: ImageInfo? = null
+    /** The address the image was asked for under (what the painter draws). */
+    var imageUrl: String? = null
     var alt: String? = null
     var baselineOffset: Double? = null
 }

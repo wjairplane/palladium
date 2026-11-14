@@ -384,7 +384,7 @@ class ScriptRunner(private val page: Page) {
         realm?.interrupted = true
         timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
         dynQueue.clear(); while (true) (inflight.poll() ?: break).cancel(true)
-        realm = null; host = null
+        realm = null; host = null; page.onImageSettled = null
         pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
         page.platform.log("js: $what: out of memory, page scripts stopped")
         page.platform.log("scripts: stopped (out of memory)")
@@ -449,6 +449,9 @@ class ScriptRunner(private val page: Page) {
         setupMs = (System.nanoTime() - setup0) / 1_000_000
         page.onRealmCreated?.invoke(r)
         page.doc.insertionHook = hook
+        h.images = pageImages
+        page.onImageSettled = { u -> imageWatcher.settled(u) }
+        imageWatcher.watchDocument()
         val queue = ArrayList(scripts); parserQueue = queue
         h.onWrite = { written -> val ok = written.filter { runnable(it) }; queue.addAll(parserIndex + 1, ok.filter { !isModule(it) }); queue.addAll(ok.filter { isModule(it) }); nFound += written.size }   // written modules are deferred: after the rest
         var inline = 0
@@ -692,6 +695,27 @@ class ScriptRunner(private val page: Page) {
         if (p.rec != null) r.runModule(p.rec) else { p.parseError?.let { r.reportError(it.value) }; r.runMicrotasks() }
     }
 
+    // ------------------------------------------------------------------ images
+    private val imageWatcher = ImageWatcher(page, { runEvent(it) }, { e, type -> elementEvent(e, type) })
+    /** What `<img>` properties read from the page: `complete`, `naturalWidth`, `currentSrc`. */
+    private val pageImages = object : DomBindings.ImageApi {
+        override fun currentSrc(e: Element) = page.imageChoice(e)?.url ?: ""
+        override fun complete(e: Element) = page.imageChoice(e)?.let { page.imageState(it.url) != 0 } ?: true
+        override fun natural(e: Element): Pair<Double, Double> {
+            val c = page.imageChoice(e) ?: return 0.0 to 0.0
+            val i = page.images[c.url] as? app.palladium.engine.layout.ImageInfo ?: return 0.0 to 0.0
+            return i.width / c.density to i.height / c.density
+        }
+    }
+    /** An `<img>` (or the `<picture>`/`<source>` around it) that scripts inserted or changed: the image it shows is fetched. */
+    private fun imageChanged(n: Element, force: Boolean) {
+        when {
+            n.isHtml("img") -> imageWatcher.update(n, force)
+            n.isHtml("source") -> (n.parent as? Element)?.takeIf { it.isHtml("picture") }?.let { pic -> for (i in pic.childElements) if (i.isHtml("img")) imageWatcher.update(i, false) }
+            n.isHtml("picture") -> for (i in n.childElements) if (i.isHtml("img")) imageWatcher.update(i, false)
+        }
+    }
+
     // ------------------------------------------------------------------ script-inserted scripts
     /** DOM insertions and attribute changes by page scripts: a `<script>` that becomes connected (or gets its src or text) is prepared. */
     private val hook = object : InsertionHook {
@@ -703,9 +727,12 @@ class ScriptRunner(private val page: Page) {
                 if (n is Element) for (e in sequenceOf(n) + n.descendants()) if (e.isHtml("script")) found.add(e)
             }
             for (e in found) prepare(e)
+            for (n in nodes) if (n is Element) { if (n.isHtml("img", "picture", "source")) imageChanged(n, false); for (d in n.descendants()) if (d.isHtml("img")) imageChanged(d, false) }
         }
         override fun attributeSet(e: Element, name: String) {
-            if (name == "src" && e.isHtml("script") && Thread.currentThread() === scriptThread && !stopped) prepare(e)
+            if (Thread.currentThread() !== scriptThread || stopped) return
+            if (name == "src" && e.isHtml("script")) prepare(e)
+            else if (name == "src" || name == "srcset" || name == "sizes" || name == "media" || name == "type") { if (e.isHtml("img", "source")) imageChanged(e, e.isHtml("img") && (name == "src" || name == "srcset")) }
         }
     }
 
