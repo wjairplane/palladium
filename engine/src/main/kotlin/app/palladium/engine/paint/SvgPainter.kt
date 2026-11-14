@@ -102,7 +102,9 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         applyStyle(e, st)
         if (st.visibility == "hidden" && name != "g") return
         g.save()
-        attr(e, "transform")?.let { applyTransform(g, it) }
+        val cs = styles?.get(e)
+        // CSS `transform` (a stylesheet or `el.style.transform`, which clocks and spinners set) replaces the transform attribute
+        if (cs != null && (cs.transform.isNotEmpty() || cs.translate.isNotEmpty())) cssTransform(g, e, cs) else attr(e, "transform")?.let { applyTransform(g, it) }
         val cp = attr(e, "clip-path")
         if (cp != null && cp.startsWith("url(")) clipFor(cp)?.let { g.clipPath(it) }
         val layer = st.opacity < 1.0
@@ -281,6 +283,47 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
             }
         }
         for (c in e.children) run(c, st)
+    }
+
+    /**
+     * CSS transforms on an SVG element, which has no CSS box: the origin is relative to the reference box, `transform-box` (view-box by default:
+     * the viewBox; fill-box and content-box: the shape's bounding box; stroke-box and border-box: that grown by half the stroke width), and
+     * without a `transform-origin` it is the reference box's top left (`0 0`, not the 50% 50% of HTML boxes). 3D functions act as their 2D parts.
+     */
+    private fun cssTransform(g: Gfx, e: Element, cs: ComputedStyle) {
+        val raw = cs.raw
+        val kind = raw["transform-box"]?.trim() ?: "view-box"
+        var bx = 0.0; var by = 0.0; var bw = vbW; var bh = vbH
+        if (kind != "view-box") bboxOf(e, 0)?.let { b ->
+            val grow = if (kind == "stroke-box" || kind == "border-box") (attr(e, "stroke-width")?.let { len(it, diag()) } ?: raw["stroke-width"]?.let { len(it, diag()) } ?: 1.0) / 2 else 0.0
+            bx = b[0] - grow; by = b[1] - grow; bw = b[2] - b[0] + 2 * grow; bh = b[3] - b[1] + 2 * grow
+        } ?: run { bw = 0.0; bh = 0.0 }
+        val hasOrigin = raw.containsKey("transform-origin")
+        val ox = bx + if (hasOrigin) cs.transformOriginX.resolve(bw) else 0.0
+        val oy = by + if (hasOrigin) cs.transformOriginY.resolve(bh) else 0.0
+        val m = cssTransformMatrix(cs, bw, bh, ox, oy)
+        g.concat(m[0], m[1], m[2], m[3], m[4], m[5])
+    }
+
+    /** The shape's own bounding box as [minX, minY, maxX, maxY] in its user space (its children's, united, for a group; their own transforms aren't applied); null if it draws nothing measurable. */
+    private fun bboxOf(e: Element, depth: Int): DoubleArray? {
+        if (depth > 16) return null
+        return when (e.localName) {
+            "path" -> attr(e, "d")?.let { SvgCache.path(it).bounds.copyOf() }
+            "rect" -> { val x = ax(e, "x"); val y = ax(e, "y", vbH); doubleArrayOf(x, y, x + ax(e, "width"), y + ax(e, "height", vbH)) }
+            "circle" -> { val r = len(attr(e, "r"), diag()); val cx = ax(e, "cx"); val cy = ax(e, "cy", vbH); doubleArrayOf(cx - r, cy - r, cx + r, cy + r) }
+            "ellipse" -> { val rx = ax(e, "rx"); val ry = ax(e, "ry", vbH); val cx = ax(e, "cx"); val cy = ax(e, "cy", vbH); doubleArrayOf(cx - rx, cy - ry, cx + rx, cy + ry) }
+            "line" -> { val x1 = ax(e, "x1"); val y1 = ax(e, "y1", vbH); val x2 = ax(e, "x2"); val y2 = ax(e, "y2", vbH); doubleArrayOf(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)) }
+            "polyline", "polygon" -> SvgCache.numbers(attr(e, "points") ?: "").let { n ->
+                if (n.size < 2) null else { var x0 = n[0]; var y0 = n[1]; var x1 = n[0]; var y1 = n[1]; var i = 0; while (i + 1 < n.size) { x0 = min(x0, n[i]); x1 = max(x1, n[i]); y0 = min(y0, n[i + 1]); y1 = max(y1, n[i + 1]); i += 2 }; doubleArrayOf(x0, y0, x1, y1) }
+            }
+            "g", "a", "svg", "switch" -> {
+                var r: DoubleArray? = null
+                for (c in e.children) if (c is Element) bboxOf(c, depth + 1)?.let { b -> r = r?.let { u -> doubleArrayOf(min(u[0], b[0]), min(u[1], b[1]), max(u[2], b[2]), max(u[3], b[3])) } ?: b }
+                r
+            }
+            else -> null
+        }
     }
 
     private fun applyTransform(g: Gfx, t: String) {

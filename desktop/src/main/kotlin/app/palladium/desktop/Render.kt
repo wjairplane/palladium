@@ -11,10 +11,24 @@ import javax.imageio.ImageIO
 
 object AwtPlatform : Platform {
     override val measurer: TextMeasurer = AwtMeasurer
-    override val imageAccept: String = "image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5"   // Java ImageIO cannot decode WebP/AVIF
+    override val imageAccept: String = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"   // Java ImageIO cannot decode WebP/AVIF: webpStandIn reads the header
     override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = try {
-        ImageIO.read(ByteArrayInputStream(bytes))?.let { ImageInfo(it.width.toDouble(), it.height.toDouble(), it) }
+        ImageIO.read(ByteArrayInputStream(bytes))?.let { ImageInfo(it.width.toDouble(), it.height.toDouble(), it) } ?: webpStandIn(bytes)
     } catch (e: Exception) { null }
+    /** Java cannot decode WebP (Android can): a grey picture of the size in the file's header stands in, so layout and paint see what the device sees. */
+    private fun webpStandIn(b: ByteArray): ImageInfo? {
+        fun u(i: Int) = b[i].toInt() and 0xFF
+        if (b.size < 30 || String(b, 0, 4, java.nio.charset.StandardCharsets.ISO_8859_1) != "RIFF" || String(b, 8, 4, java.nio.charset.StandardCharsets.ISO_8859_1) != "WEBP") return null
+        val (w, h) = when (String(b, 12, 4, java.nio.charset.StandardCharsets.ISO_8859_1)) {
+            "VP8 " -> (u(26) or (u(27) shl 8) and 0x3FFF) to (u(28) or (u(29) shl 8) and 0x3FFF)
+            "VP8L" -> { val v = u(21) or (u(22) shl 8) or (u(23) shl 16) or (u(24) shl 24); ((v and 0x3FFF) + 1) to (((v shr 14) and 0x3FFF) + 1) }
+            "VP8X" -> (1 + (u(24) or (u(25) shl 8) or (u(26) shl 16))) to (1 + (u(27) or (u(28) shl 8) or (u(29) shl 16)))
+            else -> return null
+        }
+        if (w <= 0 || h <= 0) return null
+        val img = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB); val g = img.createGraphics(); g.color = java.awt.Color(0x80, 0x90, 0xA0); g.fillRect(0, 0, w, h); g.dispose()
+        return ImageInfo(w.toDouble(), h.toDouble(), img)
+    }
     override fun log(msg: String) { System.err.println(msg) }
 }
 
@@ -24,7 +38,8 @@ fun main(args: Array<String>) {
     val out = args.getOrNull(1) ?: "out.png"
     val dw = args.getOrNull(2)?.toDouble() ?: 412.0
     val maxH = args.getOrNull(3)?.toDouble() ?: 2400.0
-    val page = Page(AwtPlatform, HttpClient())
+    val http = HttpClient(); Snapshot.install(http)
+    val page = Page(AwtPlatform, http)
     page.javascriptEnabled = System.getenv("PALLADIUM_JS") == "1"
     System.getenv("PALLADIUM_JS_MS")?.toLongOrNull()?.let { page.virtualTimerMs = it }   // how many virtual ms of timers to run (default 3000)
     page.deviceWidth = dw; page.deviceHeight = 900.0
@@ -32,7 +47,7 @@ fun main(args: Array<String>) {
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)
     val t1 = System.currentTimeMillis()
     page.layout()
-    page.prefetchCssImages()
+    page.prefetchCssImages(); Snapshot.finish()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()
     System.getenv("PALLADIUM_DEBUG_IMG")?.let { k -> for ((u, v) in page.images) if (k in u) System.err.println("image $u -> ${if (v is app.palladium.engine.layout.ImageInfo) "${v.width}x${v.height}" else v.toString().take(40)}") }

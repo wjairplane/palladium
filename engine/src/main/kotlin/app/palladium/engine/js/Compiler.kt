@@ -51,6 +51,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private lateinit var c: Ctx
     private var scriptSrc: String? = null
+    private var isModule = false
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
@@ -62,7 +63,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             val varNames = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
             for (nm in varNames) c.emit(Op.DECLARE_NAME_VAR, c.const(nm))
         }
-        if (root.runtime && root.kind != "global") { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
+        isModule = root.kind == "module"
+        // a module's environment is created by the host and passed in as the frame's scope (see Realm.evaluateModule)
+        if (root.runtime && root.kind != "global" && !isModule) { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
         initLexicals(root)
         if (root.kind == "global") {
             for (v in root.vars.values) when (v.kind) {
@@ -76,7 +79,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         for (s in p.body) statement(s, resultReg)
         c.emit(Op.LOAD_REG, resultReg)
         c.emit(Op.RETURN)
-        return finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        val fc = finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        an.detachTrees()
+        return fc
     }
 
     private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
@@ -149,7 +154,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
         }
     }
-    private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fn?.kind == "derivedConstructor"
+    private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fnKind == "derivedConstructor"
 
     /** Store value on top of stack into binding (pops). */
     private fun storeBinding(name: String, scope: ScopeInfo?, init: Boolean = false, id: Ident? = null) {
@@ -181,7 +186,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun loadThis(node: Node) {
         val r = pseudo(node)
-        if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) Op.LOAD_GLOBAL_THIS else Op.LOAD_THIS_RAW); return }
+        if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) (if (isModule) Op.PUSH_UNDEF else Op.LOAD_GLOBAL_THIS) else Op.LOAD_THIS_RAW); return }
         loadRes("this", r)
     }
 
@@ -342,7 +347,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         // body nodes were visited with the with-scope; find via any resolution from body idents is complex; recompute by scanning analyzer scopes
         return withScopes[w] ?: run {
             // create a matching runtime with-scope info
-            val ws = ScopeInfo("with", c.scope, c.scope.fn); ws.dynamic = true; ws.runtime = true; ws.strict = c.scope.strict
+            val ws = ScopeInfo("with", c.scope, null); ws.fnKind = c.scope.fnKind; ws.dynamic = true; ws.runtime = true; ws.strict = c.scope.strict
             withScopes[w] = ws; ws
         }
     }

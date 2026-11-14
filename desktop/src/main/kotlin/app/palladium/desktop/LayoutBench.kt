@@ -12,10 +12,12 @@ import app.palladium.engine.page.Page
 object LayoutBench {
     @JvmStatic fun main(args: Array<String>) {
         val src = args[0]; val dw = args.getOrNull(1)?.toDouble() ?: 412.0; val rounds = args.getOrNull(2)?.toInt() ?: 20
-        val page = Page(AwtPlatform, HttpClient())
+        val http = HttpClient(); Snapshot.install(http)
+        val page = Page(AwtPlatform, http)
         page.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         page.deviceWidth = dw; page.deviceHeight = 800.0
         if (java.io.File(src).exists()) page.loadHtml(java.io.File(src).readText(), java.io.File(src).toURI().toString()) else page.load(src)
+        Snapshot.finish()
         val s0 = AwtPlatform.measurer.stats!!.snapshot(); val t0 = System.nanoTime()
         page.layout()
         System.err.println("page's own first layout %.1f ms: ".format((System.nanoTime() - t0) / 1e6) + AwtPlatform.measurer.stats!!.since(s0))

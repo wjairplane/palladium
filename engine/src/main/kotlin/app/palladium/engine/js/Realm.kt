@@ -13,6 +13,7 @@ fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 class Realm {
     companion object {
         const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
+        const val GRACE_NANOS = 100_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
@@ -109,6 +110,12 @@ class Realm {
     fun rangeError(msg: String) = makeException(rangeErrorProto, msg)
     fun referenceError(msg: String) = makeException(referenceErrorProto, msg)
     fun syntaxError(msg: String) = makeException(syntaxErrorProto, msg)
+    /** A SyntaxError for [e] found in [file]'s source, located there: the error report names the file, line and column. */
+    fun syntaxErrorAt(e: SyntaxErrorEx, file: String): JSException {
+        val ex = syntaxError((e.message ?: "Syntax error").removeSuffix(" (${e.line}:${e.col})"))
+        (ex.value as? JSError)?.trace = listOf(StackLine("", file, e.line, e.col))
+        return ex
+    }
 
     // ================================================================== calls
     fun call(fn: Any?, thisArg: Any?, args: Array<Any?>): Any? {
@@ -231,7 +238,10 @@ class Realm {
 
     fun newArray(items: List<Any?> = emptyList()): JSArray { val a = JSArray(arrayProto, items.size); a.dense.addAll(items); return a }
 
-    fun templateObject(site: TemplateSite): JSObject {
+    private val templates = java.util.IdentityHashMap<TemplateSite, JSObject>()
+    /** The template object of a tagged template site: one per site and realm (the same object each time the site runs). */
+    fun templateObject(site: TemplateSite): JSObject = templates.getOrPut(site) { makeTemplateObject(site) }
+    private fun makeTemplateObject(site: TemplateSite): JSObject {
         val raw = newArray(site.raw)
         val cooked = newArray(site.cooked.map { it ?: Undefined })
         cooked.defineData("raw", raw, 0)
@@ -282,6 +292,24 @@ class Realm {
         deadlineNanos = if (h != 0L && d + add - h > 0) maxOf(d, h) else d + add
     }
     fun clearBudget() { deadlineNanos = 0L }
+    /** `finally` blocks of a script the budget ended get this long (see VM.unwindTerminated). */
+    fun grantGrace() { extender = null; if (deadlineNanos != 0L) deadlineNanos = System.nanoTime() + GRACE_NANOS }
+    /**
+     * Asked when the deadline has passed: true lets the script go on (the callback moved [deadlineNanos]), false ends it. Set by the
+     * page's script runner for work that is making progress on a visible page.
+     */
+    @JvmField var extender: ((Realm) -> Boolean)? = null
+    /** Harness: imitate a script thread this many times slower by sleeping in proportion to the time run between checks (`PROFILE_THROTTLE`). */
+    @JvmField var throttle = 1.0
+    private var throttleLast = 0L; private var throttleOwed = 0L
+    private fun throttleSleep() {
+        val now = System.nanoTime()
+        if (throttleLast != 0L && now - throttleLast < 100_000_000L) {
+            throttleOwed += ((now - throttleLast) * (throttle - 1.0)).toLong()
+            if (throttleOwed > 3_000_000L) { try { Thread.sleep(throttleOwed / 1_000_000L, (throttleOwed % 1_000_000L).toInt()) } catch (e: InterruptedException) { throw ScriptTerminated("script stopped") }; throttleOwed = 0 }
+        }
+        throttleLast = System.nanoTime()
+    }
     private var pollCount = 0
     /** Amortized [checkInterrupt] for native loops that run no script (array methods, regex matching). */
     fun poll() { if ((++pollCount and 0x3FF) == 0) checkInterrupt() }
@@ -292,8 +320,11 @@ class Realm {
     @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
+        if (throttle > 1.0) throttleSleep()
         val d = deadlineNanos
-        if (d != 0L && System.nanoTime() - d > 0) {   // say where, so a phone log shows which loop it was
+        if (d != 0L && System.nanoTime() - d > 0) {
+            if (extender?.invoke(this) == true) return
+            // say where, so a phone log shows which loop it was
             val at = vm.jsStack(3).joinToString(" < ") { l -> (if (l.fn.isEmpty()) "" else l.fn + " ") + (if (l.file.length > 100) l.file.take(70) + "..." + l.file.takeLast(20) else l.file) + ":${l.line}:${l.col}" }
             throw ScriptTerminated("script ran too long" + if (at.isEmpty()) "" else " (at $at)")
         }
@@ -338,19 +369,67 @@ class Realm {
         val cap = newPromiseCapability()
         try {
             val s = JS.toString(spec)
-            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("Dynamic import is not supported")
+            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("dynamic import is not supported")
             cap.resolve(ns)
         } catch (e: JSException) { cap.reject(e.value) }
         return cap.promise
     }
-    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file) ?: JSObject(null).also { it.defineData("url", file, PWEC) }
+    /** `import.meta` of the module whose code came from [file]: one object per module, `url` its URL (or [file] if no module has that name). */
+    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file)
+        ?: moduleByFile[file]?.let { m -> m.meta ?: JSObject(null).also { it.defineData("url", m.url, PWEC); m.meta = it } }
+        ?: JSObject(null).also { it.defineData("url", file, PWEC) }
+
+    // ================================================================== modules
+    /** The modules this realm knows, by URL (inline modules aren't in it): the module map a loader for module graphs builds on. */
+    val moduleMap = HashMap<String, ModuleRecord>()
+    private val moduleByFile = HashMap<String, ModuleRecord>()
+
+    /** Compile [src] as a module named [fileName] (what errors and stacks call it) with URL [url] ([inline]: a script's own text, which shares its document's URL and isn't in [moduleMap]); a JS SyntaxError if it doesn't parse. Doesn't run it. */
+    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord {
+        val code = try { Modules.compile(src, fileName) }
+            catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
+            catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+        return ModuleRecord(url, fileName, code, inline)
+    }
+
+    /**
+     * Run a parsed module that needs no other module ([ModuleInfo.needsGraph] null): strict, `this` undefined, its declarations in its own
+     * environment. Throws what it throws (the record then is "errored" for good). A module runs at most once: later calls do nothing.
+     */
+    fun evaluateModule(rec: ModuleRecord) {
+        if (rec.status != "linked") return
+        rec.info.needsGraph?.let { throw typeError("Cannot evaluate module ${rec.url}: it needs the module loader ($it)") }
+        val prev = enter(this)
+        rec.status = "evaluating"
+        var ok = false
+        try {
+            val env = vm.scopeFor(rec.info.scope, null)
+            rec.environment = env
+            moduleByFile[rec.fileName] = rec
+            if (!rec.inline) moduleMap.putIfAbsent(rec.url, rec)
+            vm.runProgram(rec.code, Undefined, env)
+            ok = true
+        } catch (e: JSException) { rec.error = e.value; throw e }
+        finally { rec.status = if (ok) "evaluated" else "errored"; leave(prev) }
+    }
+
+    /** Parse and evaluate a module like [runScript] runs a script: uncaught exceptions are reported, microtasks run after. */
+    fun runModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord? {
+        val rec = try { parseModule(src, fileName, url, inline) } catch (e: JSException) { reportError(e.value); runMicrotasks(); return null }
+        runModule(rec)
+        return rec
+    }
+    fun runModule(rec: ModuleRecord) {
+        try { evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        runMicrotasks()
+    }
 
     // ================================================================== script evaluation
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
         try {
-            val code = CompiledScripts.get(fileName, src) {
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+            val code = CompiledScripts.get(fileName, src, module = false) {
+                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
                 val an = Analyzer(prog); an.run()
                 try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
             }
@@ -375,17 +454,18 @@ class Realm {
 object CompiledScripts {
     const val MIN_CHARS = 4096
     var MAX_CHARS = 3_000_000L
-    private class Key(val name: String, val src: String) {
-        override fun hashCode() = name.hashCode() * 31 + src.hashCode()
-        override fun equals(other: Any?) = other is Key && other.src.length == src.length && other.name == name && other.src == src
+    /** A module and a script of the same name and source differ in scope and strictness: [module] is part of the key. */
+    private class Key(val name: String, val src: String, val module: Boolean) {
+        override fun hashCode() = (name.hashCode() * 31 + src.hashCode()) * 2 + (if (module) 1 else 0)
+        override fun equals(other: Any?) = other is Key && other.module == module && other.src.length == src.length && other.name == name && other.src == src
     }
     private val map = LinkedHashMap<Key, FunctionCode>(16, 0.75f, true)
     private var chars = 0L
     @Volatile var hits = 0; private set
 
-    fun get(name: String, src: String, compile: () -> FunctionCode): FunctionCode {
+    fun get(name: String, src: String, module: Boolean = false, compile: () -> FunctionCode): FunctionCode {
         if (src.length < MIN_CHARS || src.length > MAX_CHARS / 4 || src.contains("eval(")) return compile()
-        val k = Key(name, src)
+        val k = Key(name, src, module)
         synchronized(this) { map[k]?.let { hits++; return it } }
         val code = compile()
         synchronized(this) {

@@ -28,6 +28,15 @@ object WindowApis {
         live("scrollX") { layout.scrollX }; live("pageXOffset") { layout.scrollX }
         live("scrollY") { layout.scrollY }; live("pageYOffset") { layout.scrollY }
         for (n in listOf("screenX", "screenY", "screenLeft", "screenTop")) g.defineData(n, 0.0, PWEC)
+        // the window is a top-level browsing context without frames (iframes are not rendered): its own parent and top, `frames` is the window,
+        // no child frames (so `window.frames['name']` and `window[0]` are undefined, as for a page with no iframe), no opener, not closed
+        for (n in listOf("parent", "top", "frames")) g.defineData(n, g, PWC)
+        for (n in listOf("opener", "frameElement")) g.defineData(n, JSNull, PWC)
+        g.defineData("closed", false, PWC)
+        g.defineData("name", "", PWEC)
+        live("length") { 0.0 }
+        live("origin") { try { java.net.URI(doc.url).let { u -> if (u.host != null) "${u.scheme}://${u.rawAuthority}" else "null" } } catch (e: Exception) { "null" } }
+        live("isSecureContext") { try { java.net.URI(doc.url).let { u -> u.scheme == "https" || u.host == "localhost" || u.host == "127.0.0.1" } } catch (e: Exception) { false } }
 
         fun num(v: Any?): Double? = if (v === Undefined) null else JS.toNumber(v).let { if (it.isNaN() || it.isInfinite()) 0.0 else it }
         fun target(a: Array<Any?>): Pair<Double?, Double?> { val o = a.arg(0); return if (o is JSObject) num(o.get("left", o)) to num(o.get("top", o)) else num(o) to num(a.arg(1)) }

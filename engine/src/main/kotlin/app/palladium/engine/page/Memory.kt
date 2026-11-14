@@ -17,6 +17,16 @@ object Memory {
     fun maxMb(): Long = Runtime.getRuntime().maxMemory() shr 20
     /** "heap 182/512 MB", for the log. */
     fun heap(): String = "heap ${usedMb()}/${maxMb()} MB"
+
+    @Volatile private var low = Long.MAX_VALUE
+    /**
+     * Remembers the heap in use now. Android's Runtime says only what is in use at this moment (garbage included), so the lowest figure
+     * seen between two loads (noted at each load's start and end and after every layout) stands in for "after a GC": it is close to what
+     * the open page and the shared caches really hold, where the figure at the end of a load is mostly garbage the collector hasn't taken yet.
+     */
+    fun note() { val u = usedMb(); if (u < low) low = u }
+    /** "heap 193/512 MB, low 150 MB since the last load" for the `load:` line; starts the next interval. */
+    fun loadHeap(): String { note(); val l = low; low = Long.MAX_VALUE; return "${heap()}, low $l MB since the last load" }
     fun underPressure(): Boolean = usedMb() > maxMb() * PRESSURE
 
     /** Caches that belong to no page: the compiled scripts and the text-pieces cache shared by all pages. */
@@ -28,6 +38,7 @@ object Memory {
      * itself is bounded), so they stop and the page stays as it is.
      */
     fun check(page: Page) {
+        note()
         if (!underPressure()) return
         val now = System.currentTimeMillis()
         synchronized(this) { if (now - lastRelief < MIN_GAP_MS) return; lastRelief = now }

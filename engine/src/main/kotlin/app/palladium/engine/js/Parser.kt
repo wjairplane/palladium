@@ -12,6 +12,10 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private var inFunction = false
     private var inGenerator = false
     private var inAsync = isModule
+    /** Not inside any function, static block or class field: an `await` here is a module's top-level await. */
+    private var atTop = true
+    /** A module used top-level `await` (or `for await`): a loader that can't wait for modules must not run it. */
+    var topLevelAwait = false; private set
     private var inClassField = false
     private val labels = ArrayList<String>()
     private var funcStack = ArrayList<FuncNode?>()
@@ -57,7 +61,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             } else directives = false
             body.add(if (isModule) moduleItem() else statementListItem())
         }
-        return at(Program(body, isModule, strict, src), t)
+        return at(Program(body, isModule, strict, src), t).also { if (isModule) { it.topLevelAwait = topLevelAwait } }
     }
     private fun peekIsDirectiveEnd() = true
 
@@ -279,7 +283,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
 
     private fun forStatement(): Node {
         val t = advance()
-        val isAwait = if (isId("await") || isK("await")) { advance(); true } else false
+        val isAwait = if (isId("await") || isK("await")) { advance(); if (atTop) topLevelAwait = true; true } else false
         expect("(")
         var init: Node? = null
         if (isP(";")) {}
@@ -367,13 +371,13 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
 
     private fun functionRest(t: Token, name: String?, isAsync: Boolean, isGen: Boolean, isArrow: Boolean, kind: String): FuncNode {
         val savedGen = inGenerator; val savedAsync = inAsync; val savedFn = inFunction; val savedStrict = strict; val savedLabels = ArrayList(labels); val savedField = inClassField
-        inGenerator = isGen; inAsync = isAsync; inFunction = true; labels.clear(); inClassField = false
+        inGenerator = isGen; inAsync = isAsync; inFunction = true; labels.clear(); inClassField = false; val savedTop = atTop; atTop = false
         expect("(")
         val params = formalParams()
         val (body, st) = functionBody()
         val fn = FuncNode(name, params, body, null, isArrow, isAsync, isGen, st || strict, kind)
         fn.source = src.substring(t.start, prev!!.end)
-        inGenerator = savedGen; inAsync = savedAsync; inFunction = savedFn; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); inClassField = savedField
+        inGenerator = savedGen; inAsync = savedAsync; inFunction = savedFn; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); inClassField = savedField; atTop = savedTop
         return at(fn, t)
     }
 
@@ -439,9 +443,9 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
                 // static initialization block
                 val bt = cur
                 val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator
-                inFunction = true; inAsync = false; inGenerator = false
+                inFunction = true; inAsync = false; inGenerator = false; val savedTop = atTop; atTop = false
                 val (body, _) = functionBody()
-                inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen
+                inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop
                 val fn = at(FuncNode("static", emptyList(), body, null, false, false, false, true, "method"), bt)
                 return at(ClassMember("static-block", at(StrLit(""), bt), false, true, at(FuncExpr(fn), bt), false), t)
             }
@@ -463,13 +467,13 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         var value: Node? = null
         if (eat("=")) {
             val savedField = inClassField; val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator
-            inClassField = true; inFunction = true; inAsync = false; inGenerator = false
+            inClassField = true; inFunction = true; inAsync = false; inGenerator = false; val savedTop = atTop; atTop = false
             val vt = cur
             val e = assignment()
             val fn = FuncNode(null, emptyList(), listOf(at(Return(e), vt)), null, false, false, false, true, "classField")
             fn.source = src.substring(vt.start, prev!!.end)
             value = at(FuncExpr(at(fn, vt)), vt)
-            inClassField = savedField; inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen
+            inClassField = savedField; inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop
         }
         semi()
         return at(ClassMember("field", key, computed, isStatic, value, isPrivate), t)
@@ -586,7 +590,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private fun arrowRest(t: Token, params: List<Node>, isAsync: Boolean): Node {
         expect("=>")
         val savedGen = inGenerator; val savedAsync = inAsync; val savedStrict = strict; val savedLabels = ArrayList(labels)
-        inGenerator = false; inAsync = isAsync; labels.clear()
+        inGenerator = false; inAsync = isAsync; labels.clear(); val savedTop = atTop; atTop = false
         val fn: FuncNode
         if (isP("{")) {
             val savedFn = inFunction; inFunction = true
@@ -598,7 +602,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             fn = FuncNode(null, params, listOf(at(Return(e), t)), e, true, isAsync, false, strict, "normal")
         }
         fn.source = src.substring(t.start, prev!!.end)
-        inGenerator = savedGen; inAsync = savedAsync; strict = savedStrict; labels.clear(); labels.addAll(savedLabels)
+        inGenerator = savedGen; inAsync = savedAsync; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); atTop = savedTop
         return at(FuncExpr(at(fn, t)), t)
     }
 
@@ -665,6 +669,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         }
         if (inAsync && (isId("await") || isK("await"))) {
             advance()
+            if (atTop) topLevelAwait = true
             val arg = unary()
             return at(Await(arg), t)
         }
