@@ -205,6 +205,12 @@ object LoadProfile {
             gfx.save(); gfx.concat(sc, 0.0, 0.0, sc, 0.0, 0.0); p.paint(gfx, PaintOptions(0.0, 0.0, p.layoutWidth, hh / sc)); gfx.restore()
             javax.imageio.ImageIO.write(im, "png", java.io.File(f))
         }
+        // PROFILE_DOM=<file>: the document as serialized after the load (and the live seconds), with its SHA-1, to compare two engine builds on a replayed page
+        System.getenv("PROFILE_DOM")?.let { f ->
+            val html = app.palladium.engine.js.dom.DomBindings.serialize(tab.page.doc.documentElement!!)
+            java.io.File(f).writeText(html)
+            System.err.println("dom: ${html.length} chars, sha1 " + java.security.MessageDigest.getInstance("SHA-1").digest(html.toByteArray()).joinToString("") { "%02x".format(it) }.take(16))
+        }
         tab.close()
         System.exit(0)
     }
