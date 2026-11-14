@@ -215,7 +215,7 @@ class VM(val realm: Realm) {
     }
     private fun pendingPush(f: Frame, c: Completion) { (f.pending ?: ArrayList<Completion>().also { f.pending = it }).add(c) }
 
-    private fun scopeFor(info: ScopeInfo, parent: Scope?): Scope {
+    internal fun scopeFor(info: ScopeInfo, parent: Scope?): Scope {
         val tpl = scopeTemplates.getOrPut(info) {
             val a = arrayOfNulls<Any?>(info.size)
             java.util.Arrays.fill(a, Undefined)

@@ -346,13 +346,58 @@ class Realm {
         } catch (e: JSException) { cap.reject(e.value) }
         return cap.promise
     }
-    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file) ?: JSObject(null).also { it.defineData("url", file, PWEC) }
+    /** `import.meta` of the module whose code came from [file]: one object per module, `url` its URL (or [file] if no module has that name). */
+    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file)
+        ?: moduleByFile[file]?.let { m -> m.meta ?: JSObject(null).also { it.defineData("url", m.url, PWEC); m.meta = it } }
+        ?: JSObject(null).also { it.defineData("url", file, PWEC) }
+
+    // ================================================================== modules
+    /** The modules this realm knows, by URL (inline modules aren't in it): the module map a loader for module graphs builds on. */
+    val moduleMap = HashMap<String, ModuleRecord>()
+    private val moduleByFile = HashMap<String, ModuleRecord>()
+
+    /** Compile [src] as a module named [fileName] (what errors and stacks call it) with URL [url] ([inline]: a script's own text, which shares its document's URL and isn't in [moduleMap]); a JS SyntaxError if it doesn't parse. Doesn't run it. */
+    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord {
+        val code = try { Modules.compile(src, fileName) }
+            catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
+            catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+        return ModuleRecord(url, fileName, code, inline)
+    }
+
+    /**
+     * Run a parsed module that needs no other module ([ModuleInfo.needsGraph] null): strict, `this` undefined, its declarations in its own
+     * environment. Throws what it throws (the record then is "errored" for good). A module runs at most once: later calls do nothing.
+     */
+    fun evaluateModule(rec: ModuleRecord) {
+        if (rec.status != "linked") return
+        rec.info.needsGraph?.let { throw typeError("Cannot evaluate module ${rec.url}: it needs the module loader ($it)") }
+        val prev = enter(this)
+        rec.status = "evaluating"
+        var ok = false
+        try {
+            val env = vm.scopeFor(rec.info.scope, null)
+            rec.environment = env
+            moduleByFile[rec.fileName] = rec
+            if (!rec.inline) moduleMap.putIfAbsent(rec.url, rec)
+            vm.runProgram(rec.code, Undefined, env)
+            ok = true
+        } catch (e: JSException) { rec.error = e.value; throw e }
+        finally { rec.status = if (ok) "evaluated" else "errored"; leave(prev) }
+    }
+
+    /** Parse and evaluate a module like [runScript] runs a script: uncaught exceptions are reported, microtasks run after. */
+    fun runModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord? {
+        var rec: ModuleRecord? = null
+        try { rec = parseModule(src, fileName, url, inline); evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        runMicrotasks()
+        return rec
+    }
 
     // ================================================================== script evaluation
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
         try {
-            val code = CompiledScripts.get(fileName, src) {
+            val code = CompiledScripts.get(fileName, src, module = false) {
                 val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
                 val an = Analyzer(prog); an.run()
                 try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
@@ -378,17 +423,18 @@ class Realm {
 object CompiledScripts {
     const val MIN_CHARS = 4096
     var MAX_CHARS = 3_000_000L
-    private class Key(val name: String, val src: String) {
-        override fun hashCode() = name.hashCode() * 31 + src.hashCode()
-        override fun equals(other: Any?) = other is Key && other.src.length == src.length && other.name == name && other.src == src
+    /** A module and a script of the same name and source differ in scope and strictness: [module] is part of the key. */
+    private class Key(val name: String, val src: String, val module: Boolean) {
+        override fun hashCode() = (name.hashCode() * 31 + src.hashCode()) * 2 + (if (module) 1 else 0)
+        override fun equals(other: Any?) = other is Key && other.module == module && other.src.length == src.length && other.name == name && other.src == src
     }
     private val map = LinkedHashMap<Key, FunctionCode>(16, 0.75f, true)
     private var chars = 0L
     @Volatile var hits = 0; private set
 
-    fun get(name: String, src: String, compile: () -> FunctionCode): FunctionCode {
+    fun get(name: String, src: String, module: Boolean = false, compile: () -> FunctionCode): FunctionCode {
         if (src.length < MIN_CHARS || src.length > MAX_CHARS / 4 || src.contains("eval(")) return compile()
-        val k = Key(name, src)
+        val k = Key(name, src, module)
         synchronized(this) { map[k]?.let { hits++; return it } }
         val code = compile()
         synchronized(this) {

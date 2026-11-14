@@ -371,11 +371,12 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             var n = 0
             for (v in s.vars.values) {
                 if (s.kind == "global") continue
-                if (v.captured) v.slot = n++
+                // a module's bindings all live in its environment (a [Scope] the host creates), so a loader can read exports by slot later
+                if (v.captured || s.kind == "module") { v.captured = true; v.slot = n++ }
                 else { val c = regCounter.getOrPut(s.fn) { IntArray(1) }; v.slot = c[0]++ }
             }
             s.size = n
-            s.runtime = n > 0 || s.dynamic || s.kind == "with"
+            s.runtime = n > 0 || s.dynamic || s.kind == "with" || s.kind == "module"
         }
         for ((fn, c) in regCounter) if (fn != null) fn.registerCount = c[0]
         topRegisters = regCounter[null]?.get(0) ?: 0
