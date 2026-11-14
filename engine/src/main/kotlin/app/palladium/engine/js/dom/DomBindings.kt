@@ -239,6 +239,25 @@ object DomBindings {
         }) { t, a, _ -> val e = el(t); if (e.localName in tags) e.setAttribute(name, str(a.arg(0))); Undefined }
         urlAttr("href", setOf("a", "area", "link", "base"))
         urlAttr("src", setOf("img", "script", "iframe", "frame", "embed", "video", "audio", "source", "track", "input"))
+        // a.protocol / host / hostname / port / pathname / search / hash / origin: the parts of the resolved href (what `a.href = url; a.origin` code reads;
+        // Sourcepoint's consent loader builds its script path from `a.origin`). "" with no (valid) href; hash, search and pathname can be set.
+        fun anchorUri(e: Element): java.net.URI? = e.getAttribute("href")?.let { v -> try { java.net.URI(UrlUtil.resolve((e.document ?: doc).url, v.trim())).takeIf { it.scheme != null } } catch (x: Exception) { null } }
+        fun anchorPart(name: String, get: (java.net.URI) -> String, set: ((Element, java.net.URI, String) -> Unit)? = null) = accessor(elementProto, name, { t, _, _ ->
+            val e = el(t)
+            if (!e.isHtml("a", "area")) Undefined else anchorUri(e)?.let(get) ?: if (name == "protocol") ":" else ""
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("a", "area")) { anchorUri(e)?.let { u -> set?.invoke(e, u, str(a.arg(0))) } } else (t as JSObject).defineData(name, a.arg(0), PWEC); Undefined }
+        fun rebuilt(u: java.net.URI, path: String? = null, query: String? = null, frag: String? = null) = buildString {
+            append(u.scheme).append(':'); if (u.rawAuthority != null) append("//").append(u.rawAuthority)
+            append(path ?: u.rawPath ?: ""); (query ?: u.rawQuery)?.takeIf { it.isNotEmpty() }?.let { append('?').append(it) }; (frag ?: u.rawFragment)?.takeIf { it.isNotEmpty() }?.let { append('#').append(it) }
+        }
+        anchorPart("protocol", { it.scheme + ":" })
+        anchorPart("host", { it.rawAuthority?.substringAfter('@') ?: "" })
+        anchorPart("hostname", { it.host ?: "" })
+        anchorPart("port", { u -> u.port.let { if (it < 0) "" else it.toString() } })
+        anchorPart("origin", { u -> if (u.host != null) "${u.scheme}://${u.rawAuthority?.substringAfter('@')}" else "null" })
+        anchorPart("pathname", { u -> u.rawPath.let { if (it.isNullOrEmpty() && u.host != null) "/" else it ?: "" } }) { e, u, v -> e.setAttribute("href", rebuilt(u, path = if (v.startsWith("/")) v else "/$v")) }
+        anchorPart("search", { u -> u.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" } ?: "" }) { e, u, v -> e.setAttribute("href", rebuilt(u, query = v.removePrefix("?"))) }
+        anchorPart("hash", { u -> u.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" } ?: "" }) { e, u, v -> e.setAttribute("href", rebuilt(u, frag = v.removePrefix("#"))) }
         // <script> (and a few other elements') reflected properties; elsewhere they read as undefined, as on the web
         fun flag(name: String, tags: Set<String>, get: (Element) -> Boolean = { it.hasAttribute(name) }, set: (Element, Boolean) -> Unit = { e, v -> if (v) e.setAttribute(name, "") else e.removeAttribute(name) }) =
             accessor(elementProto, if (name == "nomodule") "noModule" else name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) get(e) else Undefined } }) { t, a, _ -> el(t).let { e -> if (e.localName in tags) set(e, JS.toBoolean(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined }
