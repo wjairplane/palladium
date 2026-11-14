@@ -541,6 +541,16 @@ object Html {
         val tmp = parse("<!doctype html><html><body><$tag>$src")
         return tmp.body?.descendants()?.firstOrNull { it.isHtml(tag) }?.textContent ?: ""
     }
+    /**
+     * Markup for the inside of a `<template>` (or a table part: `tr.innerHTML = "<td>..."`): parsed in the template's context, where rows, cells and
+     * the like stay plain elements instead of being dropped as they are in a body. Scripts are left not started (a template's are never run in place).
+     */
+    fun templateFragment(src: String): List<Node> {
+        val tmp = parse("<!doctype html><html><body><template>" + src)
+        val t = tmp.body?.descendants()?.firstOrNull { it.isHtml("template") } ?: return emptyList()
+        val c = t.templateContent!!
+        return c.children.toList().onEach { c.removeChild(it) }
+    }
     /** Parse markup into detached nodes; its `<script>`s are marked already started, so inserting them never runs them (as with innerHTML). */
     fun fragment(src: String): List<Node> {
         val tmp = parse("<!doctype html><html><body>" + src)

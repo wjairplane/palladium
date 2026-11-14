@@ -361,7 +361,7 @@ object DomBindings {
             // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
             if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
             else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
-            else { val nodes = Html.fragment(src); (e.document ?: doc).batch { nodes.forEach { tgt.appendChild(it) } } }
+            else { val nodes = if (e.templateContent != null || e.isHtml("tr", "tbody", "thead", "tfoot", "table", "colgroup")) Html.templateFragment(src) else Html.fragment(src); (e.document ?: doc).batch { nodes.forEach { tgt.appendChild(it) } } }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->

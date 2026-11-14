@@ -97,4 +97,16 @@ class TemplateTest {
         assertEquals("changed", o[2])
         assertEquals("[object Attr] true,true,true", o[3])
     }
+
+    @Test fun templateInnerHtmlKeepsRowsAndCells() {
+        val o = PageRun.lines("""
+            var t = document.createElement('template'); t.innerHTML = '<tr><td>a</td><th>b</th></tr><!>text';
+            print(t.content.childNodes.length + ' ' + t.content.firstChild.localName + ' ' + t.content.firstChild.childNodes.length + ' ' + t.innerHTML);
+            var tb = document.createElement('tbody'); tb.innerHTML = '<tr><td>x</td></tr>'; print(tb.firstChild.localName + ' ' + tb.querySelector('td').textContent);
+            var d = document.createElement('div'); d.innerHTML = '<tr><td>x</td></tr>'; print(d.innerHTML);
+        """, "")
+        assertEquals("3 tr 2 <tr><td>a</td><th>b</th></tr><!---->text", o[0])
+        assertEquals("tr x", o[1])
+        assertEquals("x", o[2])
+    }
 }
