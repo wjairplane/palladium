@@ -665,7 +665,7 @@ class ScriptRunner(private val page: Page) {
     }
 
     // ---- fetching the graph (pool threads)
-    private fun compileSource(code: String, name: String): ModSource = try { ModSource(Modules.compile(code, name), null, null, false, code) }
+    private fun compileSource(code: String, name: String): ModSource = try { ModSource(Modules.compile(code, name), null, null, false, null) }
         catch (e: SyntaxErrorEx) { ModSource(null, null, e, false, code) }
         catch (e: IllegalStateException) { ModSource(null, null, SyntaxErrorEx(e.message ?: "Syntax error", 0, 0), false, code) }
         catch (e: StackOverflowError) { ModSource(null, null, null, true, code) }
