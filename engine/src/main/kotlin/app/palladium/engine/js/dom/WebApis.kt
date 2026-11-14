@@ -88,9 +88,9 @@ object WebApis {
         fun u(t: Any?) = t as? UrlObj ?: throw typeError("Illegal invocation")
         fun parseUrl(s: String, base: Any?): String {
             val abs = if (base !== Undefined && base !== JSNull) UrlUtil.resolve(str(base), s) else s
-            val uri = try { URI(abs.trim()) } catch (e: Exception) { throw typeError("Failed to construct 'URL': Invalid URL") }
+            val uri = try { URI(UrlUtil.encode(abs.trim())) } catch (e: Exception) { throw typeError("Failed to construct 'URL': Invalid URL") }
             if (uri.scheme == null || (uri.host == null && uri.scheme in setOf("http", "https"))) throw typeError("Failed to construct 'URL': Invalid URL")
-            return uri.toString()
+            return UrlUtil.dotSegments(uri)
         }
         ctor("URL", 1, urlProto) { _, a, nt ->
             UrlObj(protoFromCtor(nt ?: throw typeError("Constructor URL requires 'new'"), urlProto), parseUrl(str(a.arg(0)), a.arg(1)))

@@ -475,14 +475,36 @@ object UrlUtil {
                     r.isEmpty() -> fixed.toString()
                     r.startsWith("?") -> fixed.toString().substringBefore('?') + r
                     r.startsWith("#") -> fixed.toString() + r
-                    else -> fixed.resolve(java.net.URI(r)).toString()
+                    else -> dotSegments(fixed.resolve(java.net.URI(r)))
                 }
             }
         } catch (e: Exception) { ref }
     }
-    private fun encode(s: String): String {
+    /** The URL as a string with `.` and `..` path segments removed: java.net.URI does that for relative references only, browsers for every URL (`https://h/a/../../b` is `https://h/b`; no going above the root). */
+    fun dotSegments(u: java.net.URI): String {
+        val path = u.rawPath
+        if (u.host == null || path == null || !(path.contains("/./") || path.contains("/../") || path.endsWith("/.") || path.endsWith("/.."))) return u.toString()
+        val n = u.normalize()
+        return buildString {
+            append(n.scheme).append("://").append(n.rawAuthority)
+            append(n.rawPath.replace(Regex("^(/\\.\\.)+(?=/|$)"), "").ifEmpty { "/" })
+            n.rawQuery?.let { append('?').append(it) }; n.rawFragment?.let { append('#').append(it) }
+        }
+    }
+
+    /**
+     * Percent-encodes what java.net.URI refuses but browsers accept in a URL: spaces, quotes, `<>\^`{|}`, non-ASCII, and `[` `]` outside the host
+     * (Next.js routes like `/[[...slug]]?x=1`; `[::1]` hosts stay). Public: `new URL()` parses with it too.
+     */
+    fun encode(s: String): String {
+        val a0 = if (s.startsWith("//")) 2 else s.indexOf("://").let { i -> if (i > 0 && s.substring(0, i).all { it.isLetterOrDigit() || it == '+' || it == '-' || it == '.' }) i + 3 else -1 }
+        val a1 = if (a0 < 0) -1 else (a0 until s.length).firstOrNull { s[it] == '/' || s[it] == '?' || s[it] == '#' } ?: s.length
         val sb = StringBuilder()
-        for (c in s) if (c.code < 128 && c != ' ' && c != '"' && c != '<' && c != '>' && c != '\\' && c != '^' && c != '`' && c != '{' && c != '|' && c != '}') sb.append(c) else for (b in c.toString().toByteArray()) sb.append('%').append("%02X".format(b.toInt() and 0xFF))
+        for ((i, c) in s.withIndex()) {
+            val bracket = (c == '[' || c == ']') && !(i in a0 until a1)
+            if (!bracket && c.code < 128 && c != ' ' && c != '"' && c != '<' && c != '>' && c != '\\' && c != '^' && c != '`' && c != '{' && c != '|' && c != '}') sb.append(c)
+            else for (b in c.toString().toByteArray()) sb.append('%').append("%02X".format(b.toInt() and 0xFF))
+        }
         return sb.toString()
     }
 }
