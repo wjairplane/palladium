@@ -175,7 +175,7 @@ class Selector(val compounds: List<Compound>) {
             "focus-within" -> ctx.focus?.let { e.contains(it) } == true
             "focus-visible" -> ctx.focus === e
             "visited", "target", "fullscreen", "modal", "indeterminate", "autofill", "-webkit-autofill" -> false
-            "defined" -> true
+            "defined" -> e.namespace != Element.HTML_NS || e.customState == 1 || !app.palladium.engine.dom.CustomNames.isValid(e.localName)
             "dir", "lang" -> true
             else -> false
         }

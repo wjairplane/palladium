@@ -42,10 +42,7 @@ object Traversal {
             val c = nativeCtor(n, 0, illegal); c.defineData("prototype", p, 0); p.defineData("constructor", c, PWC); p.defineData(symToStringTag, n, PC); global.defineData(n, c, PWC)
         }
 
-        fun invalidState(): Nothing {
-            val ctor = global.get("DOMException", global)
-            throw JSException(if (ctor is JSObject) construct(ctor, arrayOf("The iterator is already active.", "InvalidStateError")) else typeError("The iterator is already active."))
-        }
+        fun invalidState(): Nothing = throw domError("The iterator is already active.", "InvalidStateError")
         fun accept(t: TraversalObj, n: Node): Int {
             if (t.active) invalidState()
             if (t.whatToShow and (1L shl (n.nodeType - 1)) == 0L) return SKIP

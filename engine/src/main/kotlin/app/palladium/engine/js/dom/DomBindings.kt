@@ -93,6 +93,7 @@ object DomBindings {
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
 
+        val ce = CustomElementsImpl(r, doc, elementProto, ::wrap)
         val hub = EventHub(r, ::wrap)
         hub.install()
         hub.installTargetMethods(nodeProto)
@@ -129,7 +130,11 @@ object DomBindings {
         method(nodeProto, "appendChild", 1) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), null); a.arg(0) }
         method(nodeProto, "removeChild", 1) { t, a, _ -> self(t).removeChild(nodeOf(a.arg(0))); a.arg(0) }
         method(nodeProto, "insertBefore", 2) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
-        method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); doc.batch { insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old) }; a.arg(1) }
+        // the old child goes first, then the new one is inserted where it was (the DOM's order: custom element reactions see it that way)
+        method(nodeProto, "replaceChild", 2) { t, a, _ ->
+            val old = nodeOf(a.arg(1)); val n = nodeOf(a.arg(0)); var ref = old.nextSibling; if (ref === n) ref = n.nextSibling
+            doc.batch { self(t).removeChild(old); insert(self(t), n, ref) }; a.arg(1)
+        }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
         method(nodeProto, "isSameNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && nodeOf(it) === self(t) } }
         // structural equality (DOM spec "equals"): same type and name, same data or attributes (any order), pairwise-equal children
@@ -143,7 +148,9 @@ object DomBindings {
         }
         method(nodeProto, "isEqualNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && equalNodes(self(t), nodeOf(it)) } }
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
-        method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
+        method(nodeProto, "cloneNode", 1) { t, a, _ -> val c = self(t).cloneNode(JS.toBoolean(a.arg(0))); ce.upgradeTree(c); wrap(c) }
+        getter(nodeProto, "isConnected") { t, _, _ -> self(t).isConnected }
+        method(nodeProto, "getRootNode", 0) { t, _, _ -> var x = self(t); while (true) x = x.parent ?: break; wrap(x) }
 
         // ---- CharacterData (Text, Comment): what clocks and counters write to; each change bumps the document version (redraw)
         fun dataOf(n: Node): String? = when (n) { is Text -> n.data; is Comment -> n.data; else -> null }
@@ -335,13 +342,14 @@ object DomBindings {
             // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
             if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
             else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
-            else Html.fragment(src).forEach { tgt.appendChild(it) }
+            else { val nodes = Html.fragment(src); (e.document ?: doc).batch { nodes.forEach { tgt.appendChild(it) } } }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
             val e = el(t); val p = e.parent ?: return@accessor Undefined
-            Html.fragment(str(a.arg(0))).forEach { p.insertBefore(it, e) }
-            p.removeChild(e); Undefined
+            val nodes = Html.fragment(str(a.arg(0)))
+            val ref = e.nextSibling
+            doc.batch { p.removeChild(e); nodes.forEach { p.insertBefore(it, ref) } }; Undefined
         }
         // innerText: read as the text content (no rendering-aware whitespace); written, line breaks become <br>
         accessor(elementProto, "innerText", { t, _, _ -> el(t).textContent }) { t, a, _ ->
@@ -361,7 +369,7 @@ object DomBindings {
             }
             return true
         }
-        method(elementProto, "insertAdjacentHTML", 2) { t, a, _ -> insertAdjacent(el(t), a.arg(0), Html.fragment(str(a.arg(1)))); Undefined }
+        method(elementProto, "insertAdjacentHTML", 2) { t, a, _ -> val nodes = Html.fragment(str(a.arg(1))); doc.batch { insertAdjacent(el(t), a.arg(0), nodes) }; Undefined }
         method(elementProto, "insertAdjacentText", 2) { t, a, _ -> val e = el(t); insertAdjacent(e, a.arg(0), listOf((e.document ?: doc).createTextNode(str(a.arg(1))))); Undefined }
         method(elementProto, "insertAdjacentElement", 2) { t, a, _ -> val n = nodeOf(a.arg(1)) as? Element ?: throw typeError("Argument is not an Element"); if (insertAdjacent(el(t), a.arg(0), listOf(n))) a.arg(1) else JSNull }
         method(elementProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(el(t).descendants().filter { e -> want.isNotEmpty() && want.all { it in e.classList } }.toList()) }
@@ -457,11 +465,15 @@ object DomBindings {
         method(docProto, "createEvent", 1) { _, a, _ -> hub.create("", false, false, JS.toStringSafe(a.arg(0)).removeSuffix("s").let { if (it == "Event" || it == "Events") "Event" else it }) }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
-        method(docProto, "createElement", 1) { t, a, _ -> wrap((self(t) as Document).createElement(str(a.arg(0)))) }
+        method(docProto, "createElement", 1) { t, a, _ -> val d = self(t) as Document; val name = str(a.arg(0)); (if (d === doc) ce.createElement(name) else null) ?: wrap(d.createElement(name)) }
+        // the node is the page's own: there is one document, so importing is cloning and adopting is detaching
+        method(docProto, "importNode", 1) { _, a, _ -> val c = nodeOf(a.arg(0)).cloneNode(JS.toBoolean(a.arg(1))); ce.upgradeTree(c); wrap(c) }
+        method(docProto, "adoptNode", 1) { _, a, _ -> val n = nodeOf(a.arg(0)); n.parent?.removeChild(n); wrap(n) }
         // an element in a namespace (Vue and Codex build SVG icons with it); HTML names fold to lower case, others keep theirs
         method(docProto, "createElementNS", 2) { t, a, _ ->
             val d = self(t) as Document; val ns = a.arg(0).let { if (JS.isNullish(it)) Element.HTML_NS else str(it) }; val q = str(a.arg(1)).substringAfter(':')
-            wrap(if (ns == Element.HTML_NS) d.createElement(q) else Element(q, ns).also { it.document = d })
+            if (ns == Element.HTML_NS && d === doc) ce.createElement(q) ?: wrap(d.createElement(q))
+            else wrap(if (ns == Element.HTML_NS) d.createElement(q) else Element(q, ns).also { it.document = d })
         }
         method(docProto, "createTextNode", 1) { t, a, _ -> wrap((self(t) as Document).createTextNode(str(a.arg(0)))) }
         method(docProto, "querySelector", 1) { t, a, _ -> wrap(select(self(t), str(a.arg(0))).firstOrNull()) }
@@ -473,7 +485,7 @@ object DomBindings {
         for ((k, v) in listOf("ELEMENT_NODE" to 1, "ATTRIBUTE_NODE" to 2, "TEXT_NODE" to 3, "CDATA_SECTION_NODE" to 4, "PROCESSING_INSTRUCTION_NODE" to 7, "COMMENT_NODE" to 8,
                 "DOCUMENT_NODE" to 9, "DOCUMENT_TYPE_NODE" to 10, "DOCUMENT_FRAGMENT_NODE" to 11, "DOCUMENT_POSITION_DISCONNECTED" to 1, "DOCUMENT_POSITION_PRECEDING" to 2,
                 "DOCUMENT_POSITION_FOLLOWING" to 4, "DOCUMENT_POSITION_CONTAINS" to 8, "DOCUMENT_POSITION_CONTAINED_BY" to 16)) { nodeCtor.defineData(k, v.toDouble(), 0); nodeProto.defineData(k, v.toDouble(), 0) }
-        for (n in listOf("Element", "HTMLElement")) ctor(n, 0, elementProto, illegal)
+        ce.install()   // Element, HTMLElement (constructible by custom element classes), customElements
         // specific element interfaces share that prototype; `instanceof` checks the tag (React: `x instanceof win.HTMLIFrameElement`)
         for ((n, tags) in listOf("HTMLIFrameElement" to setOf("iframe"), "HTMLInputElement" to setOf("input"), "HTMLAnchorElement" to setOf("a"), "HTMLDivElement" to setOf("div"),
                 "HTMLImageElement" to setOf("img"), "HTMLScriptElement" to setOf("script"), "HTMLFormElement" to setOf("form"), "HTMLButtonElement" to setOf("button"),

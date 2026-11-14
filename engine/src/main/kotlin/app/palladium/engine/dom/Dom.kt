@@ -25,6 +25,7 @@ abstract class Node {
         adopt(c)
         document?.mutated(this, c)
         document?.inserted(c)
+        document?.ceInserted(this, c)
         return c
     }
 
@@ -37,12 +38,13 @@ abstract class Node {
         adopt(c)
         document?.mutated(this, c)
         document?.inserted(c)
+        document?.ceInserted(this, c)
         return c
     }
 
     fun removeChild(c: Node): Node {
         val i = c.indexIn(this)
-        if (i >= 0) { children.removeAt(i); c.parent = null; document?.mutated(this, c, i) }
+        if (i >= 0) { children.removeAt(i); c.parent = null; document?.mutated(this, c, i); document?.ceRemoved(this, c) }
         return c
     }
 
@@ -114,8 +116,13 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
 
     fun getAttribute(n: String): String? = attrs[n.lowercase()]
     fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
-    fun setAttribute(n: String, v: String) { val k = if (namespace == HTML_NS) n.lowercase() else n; val old = attrs.put(k, v); if (k == "class") classCache = null; document?.attributeChanged(this, n, old) }
-    fun removeAttribute(n: String) { val k = n.lowercase(); val old = attrs.remove(k); if (k == "class") classCache = null; document?.attributeChanged(this, n, old) }
+    fun setAttribute(n: String, v: String) { val k = if (namespace == HTML_NS) n.lowercase() else n; val old = attrs.put(k, v); if (k == "class") classCache = null; document?.attributeChanged(this, n, old); if (customDef != null) document?.ceAttribute(this, k, old, v) }
+    fun removeAttribute(n: String) { val k = n.lowercase(); val old = attrs.remove(k); if (k == "class") classCache = null; document?.attributeChanged(this, n, old); if (customDef != null && old != null) document?.ceAttribute(this, k, old, null) }
+
+    /** Custom element state (see the JS layer's CustomElements): 0 = undefined (not upgraded, or not a custom name), 1 = custom, 2 = failed. */
+    @JvmField var customState = 0
+    /** The custom element definition this element was upgraded or built with (opaque here); set while an upgrade runs and once it is custom. */
+    @JvmField var customDef: Any? = null
 
     val childElements: List<Element> get() = children.filterIsInstance<Element>()
 
@@ -306,13 +313,27 @@ class Document : Node() {
         return true
     }
 
+    /** Custom element reactions: told about connected insertions and removals and about attribute changes of custom elements; installed by the first `customElements.define`. */
+    interface CustomElementHook {
+        fun inserted(root: Node)
+        fun removed(root: Node)
+        fun attribute(e: Element, name: String, old: String?, value: String?)
+        fun flush()
+    }
+    @JvmField var customElements: CustomElementHook? = null
+    /** Nesting of [batch] calls as the custom element reactions see it (a reaction's own DOM calls start from 0). */
+    @JvmField var ceDepth = 0
+    internal fun ceInserted(parent: Node, c: Node) { val h = customElements ?: return; if (!parent.isConnected) return; h.inserted(c); if (ceDepth == 0) h.flush() }
+    internal fun ceRemoved(parent: Node, c: Node) { val h = customElements ?: return; if (!parent.isConnected) return; h.removed(c); if (ceDepth == 0) h.flush() }
+    internal fun ceAttribute(e: Element, name: String, old: String?, value: String?) { val h = customElements ?: return; h.attribute(e, name, old, value); if (ceDepth == 0) h.flush() }
+
     /** Told about nodes inserted anywhere under this document (connected or not) and attribute changes: the script runner prepares `<script>`s here. */
     var insertionHook: InsertionHook? = null
     private var batchDepth = 0
     private val insertedNodes = ArrayList<Node>()
     fun inserted(n: Node) { if (insertionHook == null) return; insertedNodes.add(n); if (batchDepth == 0) flushInserted() }
     /** Run [f] (one DOM operation that inserts several nodes) and report its insertions together afterwards, as the DOM's post-insertion steps do. */
-    fun <T> batch(f: () -> T): T { batchDepth++; try { return f() } finally { if (--batchDepth == 0) flushInserted() } }
+    fun <T> batch(f: () -> T): T { batchDepth++; ceDepth++; try { return f() } finally { if (--batchDepth == 0) flushInserted(); if (--ceDepth == 0) customElements?.flush() } }
     private fun flushInserted() {
         if (insertedNodes.isEmpty()) return
         val l = ArrayList(insertedNodes); insertedNodes.clear()
@@ -332,4 +353,18 @@ class Document : Node() {
         return (sequenceOf(r) + r.descendants()).filter { l == "*" || it.localName == l }.toList()
     }
     override fun cloneNode(deep: Boolean): Node = cloneKids(Document(), deep)
+}
+
+/** The HTML Standard's "valid custom element name" (PotentialCustomElementName, minus the reserved names). */
+object CustomNames {
+    private val RESERVED = setOf("annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph")
+    private fun pcenChar(c: Int) = c == '-'.code || c == '.'.code || c in '0'.code..'9'.code || c == '_'.code || c in 'a'.code..'z'.code || c == 0xB7 || c in 0xC0..0xD6 || c in 0xD8..0xF6 ||
+        c in 0xF8..0x37D || c in 0x37F..0x1FFF || c in 0x200C..0x200D || c in 0x203F..0x2040 || c in 0x2070..0x218F || c in 0x2C00..0x2FEF || c in 0x3001..0xD7FF ||
+        c in 0xF900..0xFDCF || c in 0xFDF0..0xFFFD || c in 0x10000..0xEFFFF
+    fun isValid(name: String): Boolean {
+        if (name.isEmpty() || name[0] !in 'a'..'z' || '-' !in name || name in RESERVED) return false
+        var i = 0
+        while (i < name.length) { val cp = name.codePointAt(i); if (!pcenChar(cp)) return false; i += Character.charCount(cp) }
+        return true
+    }
 }
