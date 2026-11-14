@@ -27,7 +27,7 @@ object DomBindings {
     private fun esc(s: String, attr: Boolean) = s.replace("&", "&amp;").replace("\u00a0", "&nbsp;").let { if (attr) it.replace("\"", "&quot;") else it.replace("<", "&lt;").replace(">", "&gt;") }
 
     fun serialize(n: Node): String = StringBuilder().also { write(n, it) }.toString()
-    fun serializeChildren(n: Node): String = StringBuilder().also { sb -> n.children.forEach { write(it, sb) } }.toString()
+    fun serializeChildren(n: Node): String = StringBuilder().also { sb -> ((n as? Element)?.templateContent ?: n).children.forEach { write(it, sb) } }.toString()
     private fun write(n: Node, sb: StringBuilder) {
         when (n) {
             is Text -> sb.append(if ((n.parent as? Element)?.localName in RAW) n.data else esc(n.data, false))
@@ -36,7 +36,7 @@ object DomBindings {
                 sb.append('<').append(n.localName)
                 for ((k, v) in n.attrs) sb.append(' ').append(k).append("=\"").append(esc(v, true)).append('"')
                 sb.append('>')
-                if (n.localName !in VOID) { n.children.forEach { write(it, sb) }; sb.append("</").append(n.localName).append('>') }
+                if (n.localName !in VOID) { (n.templateContent ?: n).children.forEach { write(it, sb) }; sb.append("</").append(n.localName).append('>') }
             }
             else -> n.children.forEach { write(it, sb) }
         }
@@ -72,11 +72,12 @@ object DomBindings {
         val elementProto = JSObject(nodeProto)
         val textProto = JSObject(nodeProto)
         val docProto = JSObject(nodeProto)
+        val fragProto = JSObject(nodeProto)
 
         fun wrap(n: Node?): Any? {
             if (n == null) return JSNull
             (n.userData as? NodeObj)?.let { return it }
-            val proto = when (n) { is Element -> elementProto; is Document -> docProto; else -> textProto }
+            val proto = when (n) { is Element -> elementProto; is Document -> docProto; is DocumentFragment -> fragProto; else -> textProto }
             return NodeObj(proto, n).also { n.userData = it }
         }
         fun nodeOf(v: Any?): Node = (v as? NodeObj)?.node ?: throw typeError("Argument is not a Node")
@@ -88,7 +89,7 @@ object DomBindings {
         fun selectors(q: String) = (try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }).ifEmpty { throw makeException(syntaxErrorProto, "'$q' is not a valid selector") }
         fun select(root: Node, q: String): List<Element> {
             val sels = selectors(q)
-            val all = when (root) { is Element -> root.descendants(); else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
+            val all = when (root) { is Element -> root.descendants(); is DocumentFragment -> root.children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }; else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
 
@@ -328,12 +329,13 @@ object DomBindings {
         method(elementProto, "getAttributeNames", 0) { t, _, _ -> newArray(el(t).attrs.keys.toList()) }
         accessor(elementProto, "innerHTML", { t, _, _ -> serializeChildren(el(t)) }) { t, a, _ ->
             val e = el(t)
-            e.children.toList().forEach { e.removeChild(it) }
+            val tgt: Node = e.templateContent ?: e   // a template's innerHTML is its content's
+            tgt.children.toList().forEach { tgt.removeChild(it) }
             val src = str(a.arg(0))
             // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
             if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
             else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
-            else Html.fragment(src).forEach { e.appendChild(it) }
+            else Html.fragment(src).forEach { tgt.appendChild(it) }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
@@ -372,7 +374,20 @@ object DomBindings {
             while (x is Element && sels.none { it.matches(x as Element) }) x = x.parent
             wrap(x as? Element)
         }
-        method(elementProto, "remove", 0) { t, _, _ -> self(t).let { it.parent?.removeChild(it) }; Undefined }
+        method(nodeProto, "remove", 0) { t, _, _ -> self(t).let { it.parent?.removeChild(it) }; Undefined }
+
+        // ---- DocumentFragment (a ParentNode) and <template>
+        fun frag(t: Any?): DocumentFragment = self(t) as? DocumentFragment ?: throw typeError("Illegal invocation")
+        getter(fragProto, "children") { t, _, _ -> list(frag(t).children.filterIsInstance<Element>()) }
+        getter(fragProto, "childElementCount") { t, _, _ -> frag(t).children.count { it is Element }.toDouble() }
+        getter(fragProto, "firstElementChild") { t, _, _ -> wrap(frag(t).children.firstOrNull { it is Element }) }
+        getter(fragProto, "lastElementChild") { t, _, _ -> wrap(frag(t).children.lastOrNull { it is Element }) }
+        method(fragProto, "querySelector", 1) { t, a, _ -> wrap(select(frag(t), str(a.arg(0))).firstOrNull()) }
+        method(fragProto, "querySelectorAll", 1) { t, a, _ -> list(select(frag(t), str(a.arg(0)))) }
+        method(fragProto, "getElementById", 1) { t, a, _ -> val id = str(a.arg(0)); wrap(frag(t).children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }.firstOrNull { it.id == id }) }
+        for (n in listOf("append", "prepend")) fragProto.defineData(n, elementProto.get(n, elementProto), PWC)
+        // template.content: the fragment the parser (and innerHTML) filled; other elements read undefined, as on the web
+        getter(elementProto, "content") { t, _, _ -> el(t).templateContent?.let { wrap(it) } ?: Undefined }
 
         // ---- Document
         getter(docProto, "documentElement") { t, _, _ -> wrap((self(t) as Document).documentElement) }
@@ -400,6 +415,7 @@ object DomBindings {
         getter(docProto, "defaultView") { _, _, _ -> global }
         getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
         GeometryApis.installDocument(r, docProto, host) { wrap(it) }
+        Traversal.install(r, docProto, ::wrap) { (it as? NodeObj)?.node }
         getter(docProto, "activeElement") { t, _, _ -> wrap((self(t) as Document).body) }
         getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
         getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }
@@ -475,7 +491,7 @@ object DomBindings {
         // the interface exists (`x instanceof DocumentType`, `DocumentType.prototype.remove`) though no document has a doctype node here
         global.defineData("DocumentType", nativeCtor("DocumentType", 0, illegal).also { c -> c.defineData("prototype", JSObject(nodeProto), 0); c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, _, _ -> false }, 0) }, PWC)
         ctor("Text", 0, textProto) { _, a, _ -> wrap(doc.createTextNode(if (a.arg(0) === Undefined) "" else str(a.arg(0)))) }
-        ctor("DocumentFragment", 0, textProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
+        ctor("DocumentFragment", 0, fragProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
         for (n in listOf("Document", "HTMLDocument")) ctor(n, 0, docProto, illegal)
 
         global.defineData("document", wrap(doc), PWC)

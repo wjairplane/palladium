@@ -155,14 +155,16 @@ object ElementApis {
         method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent")); Undefined }
         for (n in listOf("focus", "blur")) method(elementProto, n, 0) { _, _, _ -> Undefined }
         GeometryApis.install(r, elementProto, host, wrapObj)
+        /** ParentNode methods work on elements and on fragments. */
+        fun parentOf(t: Any?): app.palladium.engine.dom.Node = (t as? NodeObj)?.node?.takeIf { it is Element || it is DocumentFragment } ?: throw typeError("Illegal invocation")
         method(elementProto, "append", 1) { t, a, _ ->
-            val e = el(t); val d = e.document
+            val e = parentOf(t); val d = e.document
             fun go() { for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.appendChild(it) } else e.appendChild(n) } }
             if (d != null) d.batch { go() } else go()
             Undefined
         }
         method(elementProto, "prepend", 1) { t, a, _ ->
-            val e = el(t); val d = e.document; val first = e.firstChild
+            val e = parentOf(t); val d = e.document; val first = e.firstChild
             fun go() { for (x in a) { val n = (x as? NodeObj)?.node ?: d?.createTextNode(str(x)) ?: continue; if (n is DocumentFragment) n.children.toList().forEach { e.insertBefore(it, first) } else e.insertBefore(n, first) } }
             if (d != null) d.batch { go() } else go()
             Undefined

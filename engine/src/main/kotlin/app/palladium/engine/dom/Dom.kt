@@ -128,8 +128,17 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     fun isHtml(vararg names: String) = namespace == HTML_NS && localName in names
 
     override fun cloneNode(deep: Boolean): Node {
-        val e = Element(localName, namespace); e.attrs.putAll(attrs); e.scriptStarted = scriptStarted; return cloneKids(e, deep)
+        val e = Element(localName, namespace); e.attrs.putAll(attrs); e.scriptStarted = scriptStarted
+        if (deep) templateContent?.let { c -> val nc = e.templateContent!!; c.children.forEach { nc.appendChild(it.cloneNode(true)) } }
+        return cloneKids(e, deep)
     }
+
+    private var content: DocumentFragment? = null
+    /**
+     * A `<template>`'s contents: the parser puts what is inside the tag here, not under the element, so the page never lays it out, queries it
+     * or runs its scripts. `null` for every other element. There is no separate inert document: the nodes' [document] is the page's.
+     */
+    val templateContent: DocumentFragment? get() = if (namespace == HTML_NS && localName == "template") content ?: DocumentFragment().also { it.document = document; content = it } else null
 
     /** `<script>` processing state (HTML's "already started", "parser-inserted" and "force async" flags). */
     var scriptStarted = false
@@ -199,6 +208,8 @@ class Document : Node() {
     var quirks = false
     var title: String? = null
     var mutationListener: ((Node) -> Unit)? = null
+    /** Called after a child was removed: the old parent, the child and the index it had (NodeIterators adjust their position). */
+    var removalListener: ((Node, Node, Int) -> Unit)? = null
     var attributeListener: ((Element, String) -> Unit)? = null
     /** Bumped by every change. */
     var version = 0
@@ -252,6 +263,7 @@ class Document : Node() {
     /** [n]'s content changed: its text, or its children ([child] inserted or removed). */
     fun mutated(n: Node, child: Node? = null, removedAt: Int = -1) {
         version++
+        if (removedAt >= 0 && child != null) removalListener?.invoke(n, child, removedAt)
         if (affectsRendering(n, child)) {
             renderVersion++
             // text (its own change, or a text node added or removed) only matters to style through :empty

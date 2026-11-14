@@ -168,6 +168,12 @@ object WebApis {
         method(urlProto, "toString", 0) { t, _, _ -> u(t).url.href() }
         method(urlProto, "toJSON", 0) { t, _, _ -> u(t).url.href() }
 
+        // window.reportError(e): reports like an uncaught exception (the page's error handlers, then the log), without throwing
+        g.defineData("reportError", native("reportError", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.")
+            reportError(a[0]); Undefined
+        }, PWC)
+
         // ---- Image(), storage
         g.defineData("Image", nativeCtor("Image", 0) { _, a, _ ->
             val e = doc.createElement("img")

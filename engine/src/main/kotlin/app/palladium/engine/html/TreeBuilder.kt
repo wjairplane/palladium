@@ -37,6 +37,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 
     private fun finish() {
         ensureHtml(); ensureHead(); ensureBody()
+        moveTemplateContents()
         if (doc.children.none { it is DocumentType }) doc.quirks = true
         // flatten (stack stays; nothing else needed)
     }
@@ -64,8 +65,22 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     }
 
     private fun inHeadPhase() = !bodyStarted
+    /** A `<template>` is open: what is inside it is parsed like body content even before the body has started (a template in `<head>`). */
+    private fun inTemplate() = stack.any { it.localName == "template" && it.namespace == Element.HTML_NS }
     private fun create(name: String, attrs: Map<String, String>, ns: String = Element.HTML_NS): Element {
-        val e = Element(name, ns); e.attrs.putAll(attrs); e.document = doc; return e
+        val e = Element(name, ns); e.attrs.putAll(attrs); e.document = doc
+        if (name == "template" && ns == Element.HTML_NS) templates.add(e)
+        return e
+    }
+    private val templates = ArrayList<Element>()
+    /** What the parser put under each `<template>` becomes the template's contents (a fragment of its own), out of reach of the page's tree. */
+    private fun moveTemplateContents() {
+        for (t in templates.asReversed()) {
+            if (t.children.isEmpty()) continue
+            val c = t.templateContent!!
+            for (k in t.children) { k.parent = c; c.children.add(k) }
+            t.children.clear()
+        }
     }
 
     private fun fosterParent(): Boolean {
@@ -250,7 +265,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
         if (data.isEmpty()) return
         val top = stack.lastOrNull()
         if (top != null && top.namespace == Element.HTML_NS && top.localName in RAW_PARENTS) { insertText(data); return }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             val ws = data.takeWhile { it == ' ' || it == '\n' || it == '\t' || it == '\u000c' }
             val rest = data.substring(ws.length)
             if (stack.isNotEmpty() && ws.isNotEmpty() && head != null && stack.last().localName == "head") insertText(ws)
@@ -286,7 +301,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
             r.attrsReplaced()
             return
         }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             when {
                 n == "head" -> { ensureHtml(); if (head == null) { head = create("head", a); doc.documentElement!!.appendChild(head!!); stack.add(head!!) } ; return }
                 n in HEAD_TAGS || (n == "noscript" && !scripting) -> {
@@ -417,6 +432,8 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 
     private fun tableTag(t: Token.StartTag) {
         val n = t.name; val a = t.attrs
+        // inside a template's own content (no table between): rows and cells are plain elements, as in the spec's "in template" modes
+        if (stack.indexOfLast { it.isHtml("template") } > stack.indexOfLast { it.isHtml("table") }) { insertElement(create(n, a), push = n != "col"); return }
         val inTable = stack.any { it.isHtml("table") }
         if (!inTable) { if (n in SET_TREEBUILDER_3) return }
         when (n) {
@@ -461,7 +478,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
             }
             return
         }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             when (n) {
                 "head" -> { if (head != null) { while (stack.isNotEmpty() && stack.last() !== head) stack.removeAt(stack.size - 1); if (stack.isNotEmpty()) stack.removeAt(stack.size - 1); bodyStartPending = true }; return }
                 "html", "body", "br" -> { ensureBody(); if (n == "br") start(Token.StartTag("br", LinkedHashMap(), false)); return }
@@ -499,7 +516,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     private var bodyStartPending = false
 
     private fun finishHeadElement(e: Element) {
-        if (e.localName == "script") { scripts.add(e); onScriptElement?.invoke(e) }
+        if (e.localName == "script" && stack.none { it.localName == "template" }) { scripts.add(e); onScriptElement?.invoke(e) }
     }
 
     init {
