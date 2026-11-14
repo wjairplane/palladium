@@ -275,6 +275,26 @@ class VM(val realm: Realm) {
         return Scope(parent, tpl.copyOf(), info)
     }
 
+    internal fun importValue(r: ImportRef, name: Any?): Any? {
+        val v = r.scope.slots[r.slot]
+        if (v === TDZ) throw tdzError(name)
+        return v
+    }
+
+    /** Runs a module's hoisting code ([ModuleInfo.init]) in its environment. */
+    fun runModuleInit(code: FunctionCode, env: Scope) { runProgram(code, Undefined, env) }
+
+    /** Runs a module's body in [env]: a plain module runs to its end (null returned), one with top-level await returns the promise of its completion. */
+    fun runModuleBody(code: FunctionCode, env: Scope): JSObject? {
+        val f = Frame(null, code)
+        f.thisVal = Undefined
+        f.scope = env
+        if (!code.isAsync) { execute(f); return null }
+        val cap = realm.newPromiseCapability()
+        asyncStep(f, cap, 0, Undefined, first = true)
+        return cap.promise as JSObject
+    }
+
     private fun loop(f0: Frame, base: Frame): Any? {
         var f = f0
         currentFrame = f
@@ -301,10 +321,10 @@ class VM(val realm: Realm) {
                 Op.DUP2 -> { val a = f.stack[f.sp - 2]; val b = f.stack[f.sp - 1]; f.push(a); f.push(b) }
                 Op.SWAP -> { val s = f.stack; val t = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = t }
                 Op.OVER -> f.push(f.stack[f.sp - 2])
-                Op.LOAD_REG -> { val v = regs[code[pc++]]; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.LOAD_REG -> { val v = regs[code[pc++]]; f.push(v) }
                 Op.STORE_REG -> regs[code[pc++]] = f.stack[--f.sp]
-                Op.LOAD_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(if (v is ImportBinding) v.get() else v) }
-                Op.LOAD_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.LOAD_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(v) }
+                Op.LOAD_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; f.push(v) }
                 Op.STORE_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; s.slots[code[pc++]] = f.stack[--f.sp] }
                 Op.LOAD_GLOBAL -> { f.pc = pc + 1; f.push(realm.getGlobal(consts[code[pc++]] as String, false)) }
                 Op.STORE_GLOBAL -> { val name = consts[code[pc++]] as String; val strict = code[pc++] == 1; f.pc = pc; realm.setGlobal(name, f.stack[--f.sp], strict) }
@@ -314,9 +334,9 @@ class VM(val realm: Realm) {
                 Op.GET_PROP -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic) }
                 Op.GET_METHOD -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic); f.push(o) }
                 Op.ARG_REG -> { val i = code[pc]; regs[code[pc + 1]] = if (i < f.argc) f.args[i] else Undefined; pc += 2 }
-                Op.LOAD_REG2 -> { var a = regs[code[pc]]; var b = regs[code[pc + 1]]; pc += 2; if (a is ImportBinding) a = a.get(); if (b is ImportBinding) b = b.get(); f.push(a); f.push(b) }
-                Op.GET_PROP_REG -> { var o = regs[code[pc]]; if (o is ImportBinding) o = o.get(); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
-                Op.GET_METHOD_REG -> { var o = regs[code[pc]]; if (o is ImportBinding) o = o.get(); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
+                Op.LOAD_REG2 -> { val a = regs[code[pc]]; val b = regs[code[pc + 1]]; pc += 2; f.push(a); f.push(b) }
+                Op.GET_PROP_REG -> { val o = regs[code[pc]]; val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
+                Op.GET_METHOD_REG -> { val o = regs[code[pc]]; val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
                 Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a < b else cmpSlow(Op.LT, a, b, f, pc))) pc = t }
                 Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a > b else cmpSlow(Op.GT, a, b, f, pc))) pc = t }
                 Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a <= b else cmpSlow(Op.LE, a, b, f, pc))) pc = t }
@@ -630,7 +650,7 @@ class VM(val realm: Realm) {
                 Op.ROT3 -> { val s = f.stack; val c = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = c }
                 Op.ROT4 -> { val s = f.stack; val d = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = s[f.sp - 4]; s[f.sp - 4] = d }
                 Op.CHECK_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }
-                Op.LOAD_SCOPE_TDZ -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(if (v is ImportBinding) v.get() else v) }
+                Op.LOAD_SCOPE_TDZ -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(v) }
                 Op.CHECK_SCOPE_TDZ -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }
                 Op.LOAD_GLOBAL_TYPEOF -> { f.pc = pc + 1; f.push(realm.getGlobal(consts[code[pc++]] as String, true)) }
                 Op.DECLARE_GLOBAL_VAR -> realm.declareGlobalVar(consts[code[pc++]] as String)
@@ -791,6 +811,7 @@ class VM(val realm: Realm) {
                 }
                 Op.IMPORT_DYNAMIC -> { val spec = f.stack[--f.sp]; f.pc = pc; f.push(realm.dynamicImport(spec, f.code.fileName)) }
                 Op.IMPORT_META -> f.push(realm.importMeta(f.code.fileName))
+                Op.LOAD_IMPORT -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val b = s.slots[code[pc++]]; val k = code[pc++]; f.pc = pc; f.push(if (b is ImportRef) importValue(b, consts[k]) else b) }
                 Op.DEBUGGER -> {}
             else -> throw IllegalStateException("Unknown opcode $op at ${pc - 1} in ${f.code.name}")
         }
@@ -1105,7 +1126,7 @@ class VM(val realm: Realm) {
                 if (v != null && v.captured && v.slot >= 0 && v.slot < s.slots.size) {
                     val x = s.slots[v.slot]
                     if (x === TDZ) throw tdzError(name)
-                    return if (x is ImportBinding) x.get() else x
+                    return if (x is ImportRef) importValue(x, name) else x
                 }
                 s.extra?.let { if (it.containsKey(name)) return it[name] }
             }
@@ -1412,8 +1433,8 @@ class VM(val realm: Realm) {
     }
 }
 
-/** Live import binding (modules). */
-class ImportBinding(val get: () -> Any?)
+/** The slot of an import binding in the importing module's environment: a live view of the exporter's slot. */
+class ImportRef(@JvmField val scope: Scope, @JvmField val slot: Int)
 
 /** Implemented by typed arrays for fast indexed access. */
 interface TypedArrayLike { fun getIndexed(i: Int): Any?; fun setIndexed(i: Int, v: Any?) }

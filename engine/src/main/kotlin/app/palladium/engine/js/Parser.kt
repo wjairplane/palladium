@@ -71,40 +71,69 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         return statementListItem()
     }
 
+    /** A name in an import/export list: an identifier, a keyword (`default`, `as` ...) or a string literal (well-formed Unicode). */
     private fun moduleSpecifierName(): String {
-        if (cur.type == T.STRING) return advance().cooked!!
+        if (cur.type == T.STRING) {
+            val s = advance().cooked!!
+            for (i in s.indices) { val c = s[i]; if (Character.isHighSurrogate(c)) { if (i + 1 >= s.length || !Character.isLowSurrogate(s[i + 1])) error("Invalid module export name: contains unpaired surrogate", prev!!) } else if (Character.isLowSurrogate(c) && (i == 0 || !Character.isHighSurrogate(s[i - 1]))) error("Invalid module export name: contains unpaired surrogate", prev!!) }
+            return s
+        }
         if (cur.type == T.IDENT || cur.type == T.KEYWORD) return advance().value
-        error("Unexpected token in import/export")
+        error("Unexpected token '${cur.value}'")
+    }
+
+    /** A binding introduced by an import: an identifier that isn't reserved. */
+    private fun importBinding(): String {
+        if (cur.type == T.KEYWORD && cur.value != "yield" && cur.value != "await") error("Unexpected reserved word '${cur.value}'")
+        if (cur.type == T.IDENT && (cur.value == "eval" || cur.value == "arguments")) error("Unexpected eval or arguments in strict mode")
+        if (cur.type == T.IDENT && cur.value == "await") error("Unexpected reserved word 'await'")
+        return identName()
     }
 
     private fun importDecl(): Node {
         val t = expect("import")
         val specs = ArrayList<ImportSpec>()
-        if (cur.type == T.STRING) { val s = advance().cooked!!; skipImportAttributes(); semi(); return at(ImportDecl(s, specs), t) }
-        if (cur.type == T.IDENT) { val n = advance().value; specs.add(ImportSpec("default", n)); if (!eat(",")) { expectId("from"); val s = expectString(); skipImportAttributes(); semi(); return at(ImportDecl(s, specs), t) } }
-        if (eat("*")) { expectId("as"); specs.add(ImportSpec("*", identName())) }
+        if (cur.type == T.STRING) { val s = advance().cooked!!; val ty = importAttributes(); semi(); return at(ImportDecl(s, specs, ty), t) }
+        if (cur.type == T.IDENT) { val n = importBinding(); specs.add(ImportSpec("default", n)); if (!eat(",")) { expectId("from"); val s = expectString(); val ty = importAttributes(); semi(); return at(ImportDecl(s, specs, ty), t) } }
+        if (eat("*")) { expectId("as"); specs.add(ImportSpec("*", importBinding())) }
         else if (eat("{")) {
             while (!isP("}")) {
+                val plain = cur.type == T.IDENT
                 val imported = moduleSpecifierName()
-                val local = if (isId("as")) { advance(); identName() } else imported
+                val local = if (isId("as")) { advance(); importBinding() } else { if (!plain) error("Unexpected token '${imported}'", prev!!); if (imported == "eval" || imported == "arguments") error("Unexpected eval or arguments in strict mode", prev!!); imported }
                 specs.add(ImportSpec(imported, local))
                 if (!eat(",")) break
             }
             expect("}")
-        }
+        } else error("Unexpected token '${cur.value.ifEmpty { "end of input" }}'")
         expectId("from")
-        val s = expectString(); skipImportAttributes(); semi()
-        return at(ImportDecl(s, specs), t)
+        val s = expectString(); val ty = importAttributes(); semi()
+        return at(ImportDecl(s, specs, ty), t)
     }
-    private fun skipImportAttributes() { if ((isK("with") || isId("assert")) && !cur.nlBefore) { advance(); expect("{"); while (!isP("}")) advance(); expect("}") } }
-    private fun expectString(): String { if (cur.type != T.STRING) error("Expected string"); return advance().cooked!! }
+    /** `with { type: 'json' }` (or the older `assert`): returns the `type` attribute (the only one with a meaning), null if none. Other attributes are ignored. */
+    private fun importAttributes(): String? {
+        if (!((isK("with") || isId("assert")) && !cur.nlBefore)) return null
+        advance(); expect("{")
+        var type: String? = null
+        val seen = HashSet<String>()
+        while (!isP("}")) {
+            val key = if (cur.type == T.STRING) advance().cooked!! else if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else error("Unexpected token '${cur.value}'")
+            if (!seen.add(key)) error("Import attribute has duplicate key '$key'", prev!!)
+            expect(":")
+            val v = expectString()
+            if (key == "type") type = v
+            if (!eat(",")) break
+        }
+        expect("}")
+        return type
+    }
+    private fun expectString(): String { if (cur.type != T.STRING) error("Unexpected token '${cur.value.ifEmpty { "end of input" }}', expected a string"); return advance().cooked!! }
 
     private fun exportDecl(): Node {
         val t = expect("export")
         if (eat("*")) {
             val exported = if (isId("as")) { advance(); moduleSpecifierName() } else null
-            expectId("from"); val s = expectString(); skipImportAttributes(); semi()
-            return at(ExportAll(s, exported), t)
+            expectId("from"); val s = expectString(); importAttributes().let { ty -> semi(); return at(ExportAll(s, exported, ty), t) }
         }
         if (eat("default")) {
             if (isK("function") || (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore)) {
@@ -117,19 +146,24 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         }
         if (eat("{")) {
             val specs = ArrayList<ExportSpec>()
+            var badLocal: Token? = null
             while (!isP("}")) {
+                if (cur.type != T.IDENT && badLocal == null) badLocal = cur
                 val local = moduleSpecifierName()
                 val exported = if (isId("as")) { advance(); moduleSpecifierName() } else local
                 specs.add(ExportSpec(local, exported))
                 if (!eat(",")) break
             }
             expect("}")
-            val source = if (isId("from")) { advance(); expectString().also { skipImportAttributes() } } else null
+            var type: String? = null
+            val source = if (isId("from")) { advance(); expectString().also { type = importAttributes() } } else null
+            if (source == null && badLocal != null) error("Unexpected token '${badLocal.value}'", badLocal)   // `export { default }` and `export { "a" }` need `from`
             semi()
-            return at(ExportNamed(null, specs, source), t)
+            return at(ExportNamed(null, specs, source, type), t)
         }
+        if (!(isK("var") || isK("const") || isK("function") || isK("class") || isId("let") || (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore))) error("Unexpected token '${cur.value.ifEmpty { "end of input" }}'")
         val decl = statementListItem()
-        return at(ExportNamed(decl, emptyList(), null), t)
+        return at(ExportNamed(decl, emptyList(), null, null), t)
     }
 
     // ------------------------------------------------------------------ statements
@@ -145,7 +179,6 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         isK("class") -> classDecl()
         isK("const") -> { val d = varDecl("const", true); semi(); d }
         isLetDecl() -> { val d = varDecl("let", true); semi(); d }
-        isK("import") && isModule && !(peek().type == T.PUNCT && (peek().value == "(" || peek().value == ".")) -> importDecl()
         else -> statement()
     }
 
@@ -701,7 +734,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             funcStack.lastOrNull()?.usesSuper = true
         } else if (isK("import")) {
             advance()
-            if (eat(".")) { expectId("meta"); e = at(MetaProp("import", "meta"), t) }
+            if (eat(".")) { expectId("meta"); if (!isModule) error("Cannot use 'import.meta' outside a module", t); e = at(MetaProp("import", "meta"), t) }
             else { expect("("); val src = assignment(); if (eat(",")) { if (!isP(")")) assignment(); eat(",") }; expect(")"); e = at(ImportCall(src), t) }
         } else e = primary()
         if (e is CoverParens && !e.async) {

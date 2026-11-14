@@ -1,0 +1,15 @@
+boom runs
+./user1.mjs true boom
+./user2.mjs true boom
+./boom.mjs true boom
+./user1.mjs true boom
+./missing.mjs SyntaxError
+./missing.mjs SyntaxError
+./syntax.mjs SyntaxError
+./nonexistent.mjs failed true
+./bare.mjs failed true
+bare2 failed true
+./throws42.mjs thrown 42
+./throws42.mjs thrown 42
+ok runs
+1

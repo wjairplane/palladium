@@ -97,6 +97,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private lateinit var c: Ctx
     private var scriptSrc: String? = null
     private var isModule = false
+    /** For a module: the code that creates its hoisted function declarations (run at link time), null if it has none. */
+    var moduleInit: FunctionCode? = null
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
@@ -109,6 +111,15 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             for (nm in varNames) c.emit(Op.DECLARE_NAME_VAR, c.const(nm))
         }
         isModule = root.kind == "module"
+        if (isModule) {
+            // function declarations exist from linking on (a cyclic importer may call them before the module runs)
+            if (root.funcDecls.isNotEmpty()) {
+                hoistFunctions(root)
+                c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN)
+                moduleInit = finish("<module-init>", 0, true, false, false, false, "script", p.source)
+            }
+            c = Ctx(null, null, root)
+        }
         // a module's environment is created by the host and passed in as the frame's scope (see Realm.evaluateModule)
         if (root.runtime && root.kind != "global" && !isModule) { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
         initLexicals(root)
@@ -118,13 +129,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 "let", "const", "class" -> c.emit(Op.DECLARE_GLOBAL_LEX, c.const(v.name), if (v.kind == "const") 1 else 0)
             }
         }
-        hoistFunctions(root)
+        if (!isModule) hoistFunctions(root)
         val resultReg = c.temp()
         c.emit(Op.PUSH_UNDEF); c.emit(Op.STORE_REG, resultReg)
         for (s in p.body) statement(s, resultReg)
         c.emit(Op.LOAD_REG, resultReg)
         c.emit(Op.RETURN)
-        val fc = finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        val fc = finish("<script>", 0, p.strict, false, isModule && p.topLevelAwait, false, "script", p.source)
         an.detachTrees()
         return fc
     }
@@ -191,6 +202,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         when {
             r.kind == 2 -> c.emit(if (typeofMode) Op.LOAD_NAME_TYPEOF else Op.LOAD_NAME, c.const(name))
             r.kind == 1 || v == null -> c.emit(if (typeofMode) Op.LOAD_GLOBAL_TYPEOF else Op.LOAD_GLOBAL, c.const(name))
+            v.kind == "import" -> c.emit(Op.LOAD_IMPORT, hops(v.scope), v.slot, c.const(name))
             v.captured -> {
                 if (v.lexical || v.kind == "this" && isDerivedThis(v)) c.emit(Op.LOAD_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name))
                 else c.emit(Op.LOAD_SCOPE, hops(v.scope), v.slot)
@@ -212,7 +224,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 if (init && v != null && v.lexical) c.emit(Op.INIT_GLOBAL_LEX, c.const(name)) else c.emit(Op.STORE_GLOBAL, c.const(name), if (strict()) 1 else 0)
             }
             else -> {
-                if (!init && (v.isConst || v.kind == "class" && false)) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)); return }
+                if (!init && (v.isConst || v.kind == "import")) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)); return }
                 if (!init && v.kind == "fnname") { if (strict()) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)) } else c.emit(Op.POP); return }
                 if (!init && v.lexical) { if (v.captured) c.emit(Op.CHECK_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name)) else c.emit(Op.CHECK_REG_TDZ, v.slot, c.const(name)) }
                 if (v.captured) c.emit(Op.STORE_SCOPE, hops(v.scope), v.slot) else c.emit(Op.STORE_REG, v.slot)

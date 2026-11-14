@@ -1,0 +1,29 @@
+0 1 0 0 function dflt1
+2 3 2 2 3
+10 10 10
+11
+TypeError Assignment to constant variable.
+TypeError Assignment to constant variable.
+TypeError
+TypeError
+TypeError
+true false false
+TypeError
+number object true
+{"value":11,"writable":true,"enumerable":true,"configurable":false}
+alias,bump,default,hoisted,n,obj,setN,Symbol(Symbol.toStringTag)
+false true false null
+true false
+true false true
+{"alias":11,"hoisted":"function","n":11,"obj":{"v":3}} alias=number,bump=function,default=function,hoisted=string,n=number,obj=object,setN=function
+key alias
+key bump
+key default
+key hoisted
+key n
+key obj
+key setN
+{"value":"Module","writable":false,"enumerable":false,"configurable":false}
+TypeError
+true
+pe ok

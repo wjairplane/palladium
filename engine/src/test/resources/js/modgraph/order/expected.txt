@@ -1,0 +1,6 @@
+leaf1
+shared
+left
+leaf2
+right
+main

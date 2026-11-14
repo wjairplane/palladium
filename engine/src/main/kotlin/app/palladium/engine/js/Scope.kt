@@ -127,7 +127,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 is VarDecl -> if (n.kind != "var") n.decls.forEach { d -> boundNames(d.target).forEach { s.declare(it, n.kind) } }
                 is ClassDecl -> n.cls.name?.let { s.declare(it, "class") }
                 is FuncDecl -> { val nm = n.fn.name ?: continue; if (s.isFunctionScope) s.declare(nm, "function") else s.declare(nm, "let").kind = "blockfn"; s.funcDecls.add(n.fn) }
-                is ImportDecl -> n.specs.forEach { s.declare(it.local, "import") }
+                is ImportDecl -> n.specs.forEach { s.declare(it.local, if (it.imported == "*") "const" else "import") }
                 else -> {}
             }
         }

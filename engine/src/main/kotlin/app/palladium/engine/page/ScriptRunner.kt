@@ -450,7 +450,6 @@ class ScriptRunner(private val page: Page) {
         r.internalErrorReporter = { engineFault(it) }
         r.onUnhandledRejection = { p, reason -> unhandledRejection(p, reason) }
         // `import()` needs the module graph loader, which doesn't exist yet: it rejects (one log line per page)
-        r.hostImport = { spec, from -> if (!importLogged) { importLogged = true; page.platform.log("js: import() is not supported yet (first call: '${spec.take(100)}' from ${from.take(100)})") }; throw r.typeError("dynamic import is not supported") }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
         r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
         r.throttle = Page.scriptThrottle
@@ -663,7 +662,7 @@ class ScriptRunner(private val page: Page) {
     private fun compileModule(res: Fetched?, code: String?, name: String, url: String?): Prepared {
         val r = realm
         if (code == null || r == null) return Prepared(res, null, null, null)
-        return try { r.parseModule(code, name, url ?: page.doc.url, inline = url == null).let { Prepared(res, it, null, it.info.needsGraph) } }
+        return try { r.parseModule(code, name, url ?: page.doc.url, inline = url == null).let { Prepared(res, it, null, null) } }
             catch (e: JSException) { Prepared(res, null, e, null) }
             catch (e: StackOverflowError) { page.platform.log("js: $name: stack overflow while parsing"); Prepared(res, null, null, null) }
             catch (e: OutOfMemoryError) { outOfMemory(name); Prepared(res, null, null, null) }

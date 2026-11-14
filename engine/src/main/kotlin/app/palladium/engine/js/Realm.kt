@@ -85,8 +85,6 @@ class Realm {
     val microtasks = ArrayDeque<() -> Unit>()
     /** (promise, reason) for each rejection still unhandled when the host checks ([PromiseOps.checkUnhandled]). */
     var onUnhandledRejection: ((JSObject, Any?) -> Unit)? = null
-    var hostImport: ((String, String) -> JSObject)? = null
-    var hostImportMeta: ((String) -> JSObject)? = null
     var console: ((String, String) -> Unit)? = null
 
     init {
@@ -369,62 +367,30 @@ class Realm {
     lateinit var asyncFromSyncFactory: (IterRecord) -> JSObject
     fun createAsyncFromSyncIterator(rec: IterRecord): JSObject = asyncFromSyncFactory(rec)
 
-    fun dynamicImport(spec: Any?, referrer: String): Any? {
-        val cap = newPromiseCapability()
-        try {
-            val s = JS.toString(spec)
-            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("dynamic import is not supported")
-            cap.resolve(ns)
-        } catch (e: JSException) { cap.reject(e.value) }
-        return cap.promise
-    }
-    /** `import.meta` of the module whose code came from [file]: one object per module, `url` its URL (or [file] if no module has that name). */
-    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file)
-        ?: moduleByFile[file]?.let { m -> m.meta ?: JSObject(null).also { it.defineData("url", m.url, PWEC); m.meta = it } }
-        ?: JSObject(null).also { it.defineData("url", file, PWEC) }
-
     // ================================================================== modules
-    /** The modules this realm knows, by URL (inline modules aren't in it): the module map a loader for module graphs builds on. */
-    val moduleMap = HashMap<String, ModuleRecord>()
-    private val moduleByFile = HashMap<String, ModuleRecord>()
+    val modules = ModuleSystem(this)
+    /** The modules this realm knows, by URL (inline modules aren't in it). */
+    val moduleMap: HashMap<String, ModuleRecord> get() = modules.map
+    fun dynamicImport(spec: Any?, referrer: String): Any? = modules.dynamicImport(spec, referrer)
+    fun importMeta(file: String): JSObject = modules.importMeta(file)
 
     /** Compile [src] as a module named [fileName] (what errors and stacks call it) with URL [url] ([inline]: a script's own text, which shares its document's URL and isn't in [moduleMap]); a JS SyntaxError if it doesn't parse. Doesn't run it. */
-    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord {
-        val code = try { Modules.compile(src, fileName) }
-            catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
-            catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
-        return ModuleRecord(url, fileName, code, inline)
-    }
+    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord = modules.parse(src, fileName, url, inline)
 
-    /**
-     * Run a parsed module that needs no other module ([ModuleInfo.needsGraph] null): strict, `this` undefined, its declarations in its own
-     * environment. Throws what it throws (the record then is "errored" for good). A module runs at most once: later calls do nothing.
-     */
-    fun evaluateModule(rec: ModuleRecord) {
-        if (rec.status != "linked") return
-        rec.info.needsGraph?.let { throw typeError("Cannot evaluate module ${rec.url}: it needs the module loader ($it)") }
-        val prev = enter(this)
-        rec.status = "evaluating"
-        var ok = false
-        try {
-            val env = vm.scopeFor(rec.info.scope, null)
-            rec.environment = env
-            moduleByFile[rec.fileName] = rec
-            if (!rec.inline) moduleMap.putIfAbsent(rec.url, rec)
-            vm.runProgram(rec.code, Undefined, env)
-            ok = true
-        } catch (e: JSException) { rec.error = e.value; throw e }
-        finally { rec.status = if (ok) "evaluated" else "errored"; leave(prev) }
-    }
+    /** Link and evaluate a module whose graph is loaded; returns the evaluation promise. Throws a link error (SyntaxError for a missing export). */
+    fun evaluateModule(rec: ModuleRecord): JSObject { modules.register(rec); modules.link(rec); return modules.evaluate(rec) }
 
-    /** Parse and evaluate a module like [runScript] runs a script: uncaught exceptions are reported, microtasks run after. */
+    /** Parse, link and evaluate a module like [runScript] runs a script (no imports without a [ModuleSystem.host]): errors, also of its async part, are reported; microtasks run after. */
     fun runModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord? {
         val rec = try { parseModule(src, fileName, url, inline) } catch (e: JSException) { reportError(e.value); runMicrotasks(); return null }
         runModule(rec)
         return rec
     }
     fun runModule(rec: ModuleRecord) {
-        try { evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        try {
+            val p = evaluateModule(rec)
+            awaitValue(p, {}, { e -> reportError(e) })
+        } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
         runMicrotasks()
     }
 

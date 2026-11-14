@@ -1,0 +1,10 @@
+b start function afn
+b tdz ReferenceError Cannot access 'a' before initialization
+b tdz late ReferenceError
+b typeof tdz ReferenceError
+b end
+a start function B
+a calls bfn bfn sees A
+a end A1
+main start
+main end

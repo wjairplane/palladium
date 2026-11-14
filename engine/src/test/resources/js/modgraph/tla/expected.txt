@@ -1,0 +1,18 @@
+slow start
+sync runs
+fast start
+cyc1 start
+fast end
+cyc1 end
+cyc2 runs
+slow end
+dep runs S sync F
+main start
+main body c1
+rej start
+caught tla rejected
+caught again tla rejected
+slow,fast
+for await 1
+for await 2
+main end

@@ -1,0 +1,12 @@
+m runs
+main start
+true
+true dflt 1
+sub 1 tee
+true
+undefined
+true
+RangeError
+true true
+main end
+then true
