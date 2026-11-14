@@ -17,7 +17,7 @@ object Snapshot {
             var k = key(req.url); var meta = File(dir, "$k.meta")
             // a request whose query changes on every load (a timestamp, a cache buster) is answered by the one recorded without its query, if any
             if (!meta.exists() && System.getenv("SNAP_IGNORE_QUERY") == "1") { val qless = key(req.url.substringBefore('?')); File(dir, "$qless.meta").takeIf { it.exists() }?.let { k = qless; meta = it } }
-            if (!meta.exists()) throw java.io.IOException("not in the snapshot: ${req.url}")
+            if (!meta.exists()) { if (System.getenv("SNAP_MISS_LOG") == "1") System.err.println("snapshot miss: ${req.method} ${req.url}"); throw java.io.IOException("not in the snapshot: ${req.url}") }
             val lines = meta.readLines()
             val headers = lines.drop(2).filter { it.contains('\t') }.groupBy({ it.substringBefore('\t') }, { it.substringAfter('\t') })
             Response(lines[0], lines[1].toInt(), headers, File(dir, "$k.body").readBytes())

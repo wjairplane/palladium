@@ -1,0 +1,37 @@
+# Web API gaps exposed by MDN and NYT: running notes
+
+Branch `claude/vibrant-pascal-rjo805`. Hand-over file: kept current at every commit (done, next, decisions, known gaps).
+Replays: `SNAP=/tmp/claude-0/snap2/{mdn,nyt}` (recorded with the module-loader build), BBC and Wikipedia from `/tmp/claude-0/snap/{bbc,wiki}`;
+`SNAP_MISS_LOG=1` (new, desktop `Snapshot`) prints every request the snapshot lacks.
+
+## Step 1: reproduction and root causes (base e99e037)
+
+MDN (`/en-US/docs/Web/JavaScript`): 1 error.
+- `document.createTreeWalker is not a function` (static/client/4585...js): missing API. (`customElements` is not reached yet: the script dies first.)
+
+NYT home: 9 errors in a replay, 7 in a live load. Each cause:
+| # | error | cause |
+|---|---|---|
+| 1-3 | `Cannot read properties of undefined (reading 'cloneNode')` (inline#11, #12, #14) | `HTMLTemplateElement.content` is undefined (NYT's embed hydration does `tmpl.content.cloneNode(true)`). Missing API |
+| 4 | geoedge `grumi-ip.js`: `reading 'document'` of undefined | `iframe.contentWindow` of a script-created `about:blank` iframe is undefined (it does `r.contentWindow.document`). Missing API (iframe browsing contexts) |
+| 5 | `reading 'apply'` (inline#6:32) | `var a = window.reportError; window.reportError = function(){... a.apply(null, e)}`: `window.reportError` does not exist. Missing API, NOT an engine bug |
+| 6 | `reading '_state'` (vendor chunk, zen-observable) | Replay artifact: the CORS preflight `OPTIONS samizdat-graphql.nytimes.com/graphql/v2?...UserQuery` is not in the snapshot, the XHR fails, and the library registered `SubscriptionObserver.error` as a bare event listener, so `this` is the XHR. A real browser gives the same TypeError when that request fails. Not present in a live load |
+| 7 | `new URL("sveltekit-internal://")` Invalid URL | `URL` accepts only special schemes |
+| 8 | `customElements is not defined` | missing API |
+| 9 | warp.media.net `clientag.js`: RangeError Maximum call stack (unhandled rejection) | replay only so far, not yet diagnosed |
+| 10 | launchpad.privacymanager.io: `reading 'country'` of null | replay only; its geo lookup is not in the snapshot (not diagnosed further) |
+
+No engine bug (wrong semantics for valid JS) found among the `_state`/`apply` errors, so no differential case came out of step 1.
+
+## State
+- [x] Step 1 reproduction
+- [ ] Step 2 URL
+- [ ] Step 3 TreeWalker / NodeIterator (+ template.content, reportError found in step 1)
+- [ ] Step 4 custom elements
+- [ ] Step 5 four-page before/after
+
+## Before numbers (replay, this container)
+| page | scripts | errors | script ms |
+|---|---|---|---|
+| MDN | 6 run | 1 | 1023 |
+| NYT | 52 run | 9 | 9944 |
