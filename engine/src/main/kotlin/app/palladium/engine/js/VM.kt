@@ -33,6 +33,10 @@ class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     @JvmField var thisVal: Any? = Undefined
     @JvmField var newTarget: Any? = Undefined
     @JvmField var args: Array<Any?> = NO_ARGS
+    /** How many of [args] are real arguments: a pooled frame's argument buffer is reused and can be longer. */
+    @JvmField var argc = 0
+    /** A pooled frame's own argument buffer (the caller's operand stack is copied straight into it: no array per call). */
+    @JvmField var argBuf: Array<Any?> = NO_ARGS
     @JvmField var handlers: ArrayList<Handler>? = null
     @JvmField var pending: ArrayList<Completion>? = null
     @JvmField var caller: Frame? = null
@@ -131,7 +135,8 @@ class VM(val realm: Realm) {
         val n = f.regs.size
         if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 32) return
         java.util.Arrays.fill(f.regs, Undefined); java.util.Arrays.fill(f.stack, null)
-        f.sp = 0; f.args = NO_ARGS; f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
+        if (f.args === f.argBuf) java.util.Arrays.fill(f.argBuf, 0, minOf(f.argc, f.argBuf.size), null)
+        f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
         f.handlers = null; f.pending = null; f.homeOverride = null; f.delegate = null; f.generator = null; f.isConstruct = false; f.scopeDepth = 0; f.fn = null
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
     }
@@ -145,17 +150,19 @@ class VM(val realm: Realm) {
         return Frame(fn, fn.code)
     }
 
+    private fun sloppyThis(thisArg: Any?): Any? = if (thisArg === Undefined || thisArg === JSNull || thisArg == null) realm.global else if (thisArg !is JSObject) JS.toObject(thisArg) else thisArg
+
     private fun newFrame(fn: Closure, thisArg: Any?, args: Array<Any?>, newTarget: Any?, reuse: Boolean = false): Frame {
         val f = if (reuse) takeFrame(fn) else Frame(fn, fn.code)
-        f.args = args
-        f.thisVal = if (fn.code.strict || fn.code.isArrow) thisArg else if (thisArg === Undefined || thisArg === JSNull || thisArg == null) realm.global else if (thisArg !is JSObject) JS.toObject(thisArg) else thisArg
+        f.args = args; f.argc = args.size
+        f.thisVal = if (fn.code.strict || fn.code.isArrow) thisArg else sloppyThis(thisArg)
         f.newTarget = newTarget
         return f
     }
 
     private fun newConstructFrame(fn: Closure, args: Array<Any?>, newTarget: JSObject): Frame {
         val f = Frame(fn, fn.code)
-        f.args = args
+        f.args = args; f.argc = args.size
         f.newTarget = newTarget
         f.isConstruct = true
         f.thisVal = if (fn.code.derived) TDZ else realm.ordinaryCreateFromConstructor(newTarget, realm.objectProto)
@@ -297,13 +304,16 @@ class VM(val realm: Realm) {
                 Op.SET_PROP -> { val key = consts[code[pc++]]; val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setProp(o, key!!, v, strict); f.stack[f.sp - 1] = v }
                 Op.GET_ELEM -> { val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getElem(o, k) }
                 Op.SET_ELEM -> { val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setElem(o, k, v, strict); f.stack[f.sp - 1] = v }
-                Op.CALL, Op.CALL_ARRAY -> {
-                    val args: Array<Any?>
-                    if (op == Op.CALL) { val argc = code[pc++]; args = arrayOfNulls(argc); for (i in argc - 1 downTo 0) args[i] = f.stack[--f.sp] }
-                    else args = arrayFromList(f.stack[--f.sp])
+                Op.CALL -> {
+                    val argc = code[pc++]
+                    f.pc = pc
+                    val nf = call(f, argc)
+                    if (nf !== f) { f = nf; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = 0 }
+                }
+                Op.CALL_ARRAY -> {
+                    val args = arrayFromList(f.stack[--f.sp])
                     val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
                     f.pc = pc
-                    if (OP_PROFILE) { if (fn is Closure) { OpProfile.calls[0]++; OpProfile.calls[4] += args.size.toLong() } else if (fn is NativeFunction) { OpProfile.calls[1]++; OpProfile.natives.merge(fn.debugName(), 1L, Long::plus) } else if (fn is BoundFunction) OpProfile.calls[2]++ else OpProfile.calls[3]++ }
                     if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
                         val nf = newFrame(fn, thisV, args, Undefined, reuse = true)
                         nf.caller = f; inlineDepth++; tick()
@@ -457,7 +467,7 @@ class VM(val realm: Realm) {
                     if (r is Suspended) return r
                     f.push(r)
                 }
-                Op.LOAD_ARG -> { val i = code[pc++]; f.push(if (i < f.args.size) f.args[i] else Undefined) }
+                Op.LOAD_ARG -> { val i = code[pc++]; f.push(if (i < f.argc) f.args[i] else Undefined) }
                 Op.LOAD_THIS_RAW -> f.push(f.thisVal)
                 Op.TO_PROPKEY -> { val v = f.stack[f.sp - 1]; if (v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
                 else -> pc = coldOp(op, f, pc)
@@ -466,6 +476,32 @@ class VM(val realm: Realm) {
     }
 
     // ================================================================== helpers
+    /**
+     * The CALL op, outside [loop] so the hot method stays small. Stack: fn, this, argc arguments. A closure gets a pooled frame whose argument
+     * buffer is filled straight from this frame's operand stack (no array per call) and is returned to run; anything else is called here and
+     * its result pushed (returns [f]).
+     */
+    private fun call(f: Frame, argc: Int): Frame {
+        val stack = f.stack; val base = f.sp - argc
+        val fn = stack[base - 2]; val thisV = stack[base - 1]
+        if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+            val nf = takeFrame(fn)
+            var buf = nf.argBuf
+            if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }
+            System.arraycopy(stack, base, buf, 0, argc)
+            nf.args = buf; nf.argc = argc
+            nf.thisVal = if (fn.code.strict || fn.code.isArrow) thisV else sloppyThis(thisV)
+            f.sp = base - 2
+            nf.caller = f; inlineDepth++; tick()
+            return nf
+        }
+        val args = arrayOfNulls<Any?>(argc); System.arraycopy(stack, base, args, 0, argc)
+        f.sp = base - 2
+        if (OP_PROFILE) { if (fn is NativeFunction) { OpProfile.calls[1]++; OpProfile.natives.merge(fn.debugName(), 1L, Long::plus) } else if (fn is BoundFunction) OpProfile.calls[2]++ else OpProfile.calls[3]++ }
+        f.push(if (fn is JSObject && fn.isCallable) callValue(fn, thisV, args) else throw notCallable(f, fn, "a function"))
+        return f
+    }
+
     private fun ctorFrame(f: Frame): Frame {
         var x: Frame? = f
         // arrow functions inside constructors refer to the constructor's frame via caller chain only when inlined; best effort
@@ -639,8 +675,8 @@ class VM(val realm: Realm) {
                     tick()
                     pc = jumpViaFinally(f, target, hd, sd, st)
                 }
-                Op.CREATE_ARGUMENTS -> f.push(realm.createArguments(f.args, f.fn, f.code.strict || !f.code.hasSimpleParams))
-                Op.LOAD_REST -> { val i = code[pc++]; val arr = JSArray(realm.arrayProto); for (k in i until f.args.size) arr.dense.add(f.args[k]); f.push(arr) }
+                Op.CREATE_ARGUMENTS -> f.push(realm.createArguments(f.args, f.argc, f.fn, f.code.strict || !f.code.hasSimpleParams))
+                Op.LOAD_REST -> { val i = code[pc++]; val arr = JSArray(realm.arrayProto); for (k in i until f.argc) arr.dense.add(f.args[k]); f.push(arr) }
                 Op.LOAD_NEW_TARGET_RAW -> f.push(f.newTarget ?: Undefined)
                 Op.LOAD_FUNC -> f.push(f.fn ?: Undefined)
                 Op.LOAD_HOME_RAW -> f.push(f.homeOverride ?: f.fn?.homeObject ?: Undefined)
@@ -911,7 +947,7 @@ class VM(val realm: Realm) {
         nf.thisVal = f.thisVal; nf.newTarget = f.newTarget
         nf.homeOverride = f.homeOverride ?: f.fn?.homeObject
         nf.scope = f.scope
-        nf.args = f.args
+        nf.args = f.args; nf.argc = f.argc
         return execute(nf)
     }
 

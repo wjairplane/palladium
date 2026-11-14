@@ -219,10 +219,10 @@ class Realm {
     fun native(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, false, impl).also { it.realm = this }
     fun nativeCtor(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, true, impl).also { it.realm = this }
 
-    fun createArguments(args: Array<Any?>, fn: Closure?, strict: Boolean): JSObject {
+    fun createArguments(args: Array<Any?>, argc: Int, fn: Closure?, strict: Boolean): JSObject {
         val a = JSArguments(objectProto)
-        for ((i, v) in args.withIndex()) a.defineData(i.toString(), v, PWEC)
-        a.defineData("length", args.size.toDouble(), PWC)
+        for (i in 0 until argc) a.defineData(i.toString(), args[i], PWEC)
+        a.defineData("length", argc.toDouble(), PWC)
         a.defineData(symIterator, arrayValuesFn, PWC)
         if (!strict && fn != null) a.defineData("callee", fn, PWC)
         return a
