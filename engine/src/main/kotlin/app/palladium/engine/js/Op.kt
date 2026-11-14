@@ -38,6 +38,9 @@ object Op {
     const val GET_METHOD = 180
     /** `.length` of anything: arrays and strings answer without a lookup. Operands: name, cache slot. */
     const val GET_LENGTH = 181
+    /** Merged by the compiler's peephole (see Ctx.fuse): LOAD_ARG+STORE_REG, two LOAD_REGs, LOAD_REG+GET_PROP/GET_METHOD, comparison+JUMP_FALSE (jump when the comparison is false). */
+    const val ARG_REG = 182; const val LOAD_REG2 = 183; const val GET_PROP_REG = 184; const val GET_METHOD_REG = 185
+    const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
 }
 
 class FunctionCode(

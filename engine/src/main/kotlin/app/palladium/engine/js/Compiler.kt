@@ -14,7 +14,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private inner class Ctx(val fn: FuncNode?, val parent: Ctx?, var scope: ScopeInfo) {
-        var code = IntArray(256); var n = 0
+        var code = IntArray(256)
+        /** The next free word. External reads of [n] are label captures (a loop head, a patched jump target): they set [barrier], which keeps the peephole below from merging ops across them. */
+        var pos = 0
+        var barrier = -1
+        val n: Int get() { barrier = pos; return pos }
         val consts = ArrayList<Any?>(); val constIdx = HashMap<Any, Int>()
         val lines = ArrayList<Int>(); var lastLine = -1; var lastCol = -1
         val callSites = ArrayList<Int>()
@@ -24,12 +28,50 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         var stackDepth = 0       // values kept on the stack across statements (loop iterators)
         val loops = ArrayList<Loop>()
         var pendingLabels = ArrayList<String>()
-        fun emit(op: Int) { ensure(1); code[n++] = op }
-        fun emit(op: Int, a: Int) { ensure(2); code[n++] = op; code[n++] = a }
-        fun emit(op: Int, a: Int, b: Int) { ensure(3); code[n++] = op; code[n++] = a; code[n++] = b }
-        fun emit(op: Int, a: Int, b: Int, c: Int) { ensure(4); code[n++] = op; code[n++] = a; code[n++] = b; code[n++] = c }
-        fun emit(op: Int, a: Int, b: Int, c: Int, d: Int) { ensure(5); code[n++] = op; code[n++] = a; code[n++] = b; code[n++] = c; code[n++] = d }
-        private fun ensure(k: Int) { if (n + k > code.size) code = code.copyOf(maxOf(code.size * 2, n + k)) }
+        fun emit(op: Int) { if (fuse(op, 0, 0, 0)) return; ensure(1); note(pos, op); code[pos++] = op }
+        fun emit(op: Int, a: Int) { if (fuse(op, a, 0, 0)) return; ensure(2); note(pos, op); code[pos++] = op; code[pos++] = a }
+        fun emit(op: Int, a: Int, b: Int) { if (fuse(op, a, b, 0)) return; ensure(3); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b }
+        fun emit(op: Int, a: Int, b: Int, c: Int) { if (fuse(op, a, b, c)) return; ensure(4); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b; code[pos++] = c }
+        fun emit(op: Int, a: Int, b: Int, c: Int, d: Int) { ensure(5); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b; code[pos++] = c; code[pos++] = d }
+
+        // ---- peephole: the last emitted ops and the one before, so a new op can be merged with them (never across a label: see [barrier])
+        private var s1 = -1; private var o1 = -1; private var s2 = -1; private var o2 = -1
+        private fun note(start: Int, op: Int) { s2 = s1; o2 = o1; s1 = start; o1 = op }
+        /** A line entry made for the op about to be emitted at [pos] moves to [to], where the merged op starts (the merged op fails where its last part would). */
+        private fun relocLine(to: Int) {
+            val ls = lines
+            if (ls.size >= 3 && ls[ls.size - 3] == pos) {
+                if (ls.size >= 6 && ls[ls.size - 6] == to) { ls.removeAt(ls.size - 6); ls.removeAt(ls.size - 5); ls.removeAt(ls.size - 4) }
+                ls[ls.size - 3] = to
+            }
+        }
+        private fun hasLineAfter(p: Int) = lines.size >= 3 && lines[lines.size - 3] > p
+        /** Rewrites the last op as the merged [op] with operands, restarting at [at]. */
+        private fun put(at: Int, op: Int, a: Int, b: Int, c: Int, words: Int) {
+            relocLine(at)
+            pos = at; ensure(words)
+            code[pos++] = op; if (words > 1) code[pos++] = a; if (words > 2) code[pos++] = b; if (words > 3) code[pos++] = c
+            note(at, op)
+            // the merged op replaces the previous one: forget the older pair so a chain merges only what it should
+            s2 = -1; o2 = -1
+        }
+        private fun fuse(op: Int, a: Int, b: Int, c: Int): Boolean {
+            if (s1 < 0 || barrier > s1) return false
+            when (op) {
+                Op.POP -> if (o1 == Op.STORE_REG && o2 == Op.DUP && s2 + 1 == s1 && barrier <= s2 && !hasLineAfter(s2)) {   // `x = e;` : DUP, STORE_REG, POP
+                    val r = code[s1 + 1]; pos = s2; ensure(2); code[pos++] = Op.STORE_REG; code[pos++] = r; note(s2, Op.STORE_REG); s2 = -1; o2 = -1; return true }
+                Op.STORE_REG -> if (o1 == Op.LOAD_ARG) { put(s1, Op.ARG_REG, code[s1 + 1], a, 0, 3); return true }
+                Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
+                Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
+                Op.JUMP_FALSE -> {
+                    val f = when (o1) { Op.LT -> Op.JLT_F; Op.GT -> Op.JGT_F; Op.LE -> Op.JLE_F; Op.GE -> Op.JGE_F; Op.SEQ -> Op.JSEQ_F; Op.SNE -> Op.JSNE_F; else -> 0 }
+                    if (f != 0) { put(s1, f, a, 0, 0, 2); return true }
+                }
+            }
+            return false
+        }
+        private fun ensure(k: Int) { if (pos + k > code.size) code = code.copyOf(maxOf(code.size * 2, pos + k)) }
         fun const(v: Any?): Int {
             if (v is String || v is Double) { constIdx[v]?.let { return it }; consts.add(v); constIdx[v] = consts.size - 1; return consts.size - 1 }
             consts.add(v); return consts.size - 1
@@ -38,18 +80,18 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         var icCount = 0
         /** A new inline-cache slot for a property site. */
         fun ic(): Int = icCount++
-        fun jump(op: Int): Int { emit(op, -1); return n - 1 }
-        fun patch(at: Int) { code[at] = n }
+        fun jump(op: Int): Int { emit(op, -1); return pos - 1 }
+        fun patch(at: Int) { code[at] = pos; barrier = pos }
         fun patchTo(at: Int, target: Int) { code[at] = target }
         /** Note [node]'s source position for the code emitted from here on (statements, and just before ops that can fail on a value). */
         fun line(node: Node) {
             if (node.line <= 0 || (node.line == lastLine && node.col == lastCol)) return
-            if (lines.size >= 3 && lines[lines.size - 3] == n) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
-            else { lines.add(n); lines.add(node.line); lines.add(node.col) }
+            if (lines.size >= 3 && lines[lines.size - 3] == pos) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
+            else { lines.add(pos); lines.add(node.line); lines.add(node.col) }
             lastLine = node.line; lastCol = node.col
         }
         /** The call op just emitted calls [callee]: remembered so "x is not a function" can name it. */
-        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(n); callSites.add(callee.start); callSites.add(callee.end) } }
+        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(pos); callSites.add(callee.start); callSites.add(callee.end) } }
     }
 
     private lateinit var c: Ctx
