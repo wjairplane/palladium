@@ -168,6 +168,31 @@ object WebApis {
         method(urlProto, "toString", 0) { t, _, _ -> u(t).url.href() }
         method(urlProto, "toJSON", 0) { t, _, _ -> u(t).url.href() }
 
+        // ---- CSS.supports / CSS.escape (the rest of the CSS namespace, such as registerProperty and the unit factories, does not exist)
+        val cssObj = JSObject(objectProto)
+        cssObj.defineData(symToStringTag, "CSS", PC)
+        method(cssObj, "supports", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.")
+            if (a.size >= 2) app.palladium.engine.css.StyleEngine.supportsCondition("(${str(a[0])}: ${str(a[1])})")
+            else str(a[0]).trim().let { c -> app.palladium.engine.css.StyleEngine.supportsCondition(if (c.startsWith("(") || c.startsWith("not ") || c.startsWith("selector(")) c else "($c)") }
+        }
+        method(cssObj, "escape", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.")
+            val v = str(a[0]); val sb = StringBuilder()
+            for ((i, ch) in v.withIndex()) {
+                val c = ch.code
+                when {
+                    c == 0 -> sb.append('\uFFFD')
+                    c in 1..0x1F || c == 0x7F || (i == 0 && ch in '0'..'9') || (i == 1 && ch in '0'..'9' && v[0] == '-') -> sb.append('\\').append(Integer.toHexString(c)).append(' ')
+                    i == 0 && v.length == 1 && ch == '-' -> sb.append("\\-")
+                    c >= 0x80 || ch == '-' || ch == '_' || ch in '0'..'9' || ch in 'a'..'z' || ch in 'A'..'Z' -> sb.append(ch)
+                    else -> sb.append('\\').append(ch)
+                }
+            }
+            sb.toString()
+        }
+        g.defineData("CSS", cssObj, PWC)
+
         // window.reportError(e): reports like an uncaught exception (the page's error handlers, then the log), without throwing
         g.defineData("reportError", native("reportError", 1) { _, a, _ ->
             if (a.isEmpty()) throw typeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.")

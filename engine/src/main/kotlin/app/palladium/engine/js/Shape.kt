@@ -32,7 +32,8 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val c
         }
         var t = table
         if (t == null) { t = HashMap(n * 2); for (i in 0 until n) t[keys[i]!!] = i; table = t }
-        return t[key] ?: -1
+        val i = t[key] ?: return -1
+        return if (i < n) i else -1   // the table may be shared with later shapes of the same chain: a slot at or past [count] is a name added after this shape
     }
 
     /** The shape with [key] added at slot [count], or null when this shape may not grow (the object then goes to dictionary mode). */
@@ -44,7 +45,12 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val c
         if (nTransitions >= maxTransitions) return null
         val ks = keys.copyOf(count + 1); ks[count] = key
         val child = Shape(ks, count + 1, this)
-        if (lk == null) { lastKey = key; lastChild = child } else (transitions ?: HashMap<Any, Shape>().also { transitions = it })[key] = child
+        if (lk == null) {
+            lastKey = key; lastChild = child
+            // the first child continues this shape's table instead of building its own: an object that grows one name at a time and is looked up after each
+            // (a dictionary-like config, a lookup table) used to build a table per intermediate shape, n*n/2 entries for n names (3 million on nytimes.com)
+            table?.let { it[key] = count; child.table = it }
+        } else (transitions ?: HashMap<Any, Shape>().also { transitions = it })[key] = child
         nTransitions++
         return child
     }

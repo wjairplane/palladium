@@ -83,6 +83,8 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
 class VM(val realm: Realm) {
     private companion object { const val POOL_REGS = 24; const val POOL_DEPTH = 64 }
     private var depth = 0
+    /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack; Node allows about 2300 nested callbacks, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). */
+    private val MAX_RUN_DEPTH = 4000
     private var ticks = 0
     /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
     private fun tick() { if ((++ticks and 0x3FF) == 0) realm.checkInterrupt() }
@@ -185,7 +187,7 @@ class VM(val realm: Realm) {
         val outermost = depth == 0
         val prevRealm = if (outermost) Realm.enter(realm) else null
         depth++
-        if (depth > 400) { depth--; if (outermost) Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
+        if (depth > MAX_RUN_DEPTH) { depth--; if (outermost) Realm.leave(prevRealm); throw realm.rangeError("Maximum call stack size exceeded") }
         var f = base
         val runStart = if (OP_PROFILE && outermost) System.nanoTime() else 0L
         val savedFrame = currentFrame; val savedInline = inlineDepth

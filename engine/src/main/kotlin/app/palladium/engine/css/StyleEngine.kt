@@ -186,17 +186,7 @@ class StyleEngine(var env: Env) {
 
     fun pendingImports(): List<ImportRule> = imports.toList().also { imports.clear() }
 
-    /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
-    private fun supports(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
-    private fun supportsNow(c: String): Boolean {
-        val t = c.trim().lowercase()
-        if (t.startsWith("not ")) return !supports(t.substring(4))
-        if (t.startsWith("selector(")) return true
-        val parts = SUPPORTS_DECL.findAll(t).toList()
-        if (parts.isEmpty()) return false
-        val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
-        return if (t.contains(" or ")) ok.any { it } else ok.all { it }
-    }
+    private fun supports(c: String): Boolean = supportsCondition(c)
 
     /** What the indexed selectors look at besides an element and its ancestors, for [restyle]: siblings before it, siblings after it, descendants. */
     var siblingSensitive = false; private set
@@ -369,7 +359,12 @@ class StyleEngine(var env: Env) {
         val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
         // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
         var custom: Map<String, String> = parent?.customProps ?: emptyMap()
-        if (sorted.any { it.decl.prop.startsWith("--") }) { val m = HashMap(custom); for (x in sorted) if (x.decl.prop.startsWith("--")) m[x.decl.prop] = x.decl.value; custom = m }
+        if (sorted.any { it.decl.prop.startsWith("--") }) {
+            // only what differs from the inherited value is kept (a design system declares its hundreds of tokens on many elements, mostly with the values they inherit anyway)
+            val own = HashMap<String, String>(); for (x in sorted) if (x.decl.prop.startsWith("--")) own[x.decl.prop] = x.decl.value
+            own.entries.removeIf { custom[it.key] == it.value }
+            if (own.isNotEmpty()) custom = CustomProps.extend(custom, own)
+        }
         val longs = LinkedHashMap<String, String>()
         for (m in sorted) {
             val p = m.decl.prop
@@ -567,6 +562,19 @@ class StyleEngine(var env: Env) {
     }
 
     companion object {
+        /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
+        fun supportsCondition(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
+        private fun supportsNow(c: String): Boolean {
+            val t = c.trim().lowercase()
+            if (t.startsWith("not ")) return !supportsCondition(t.substring(4))
+            if (t.startsWith("selector(")) return true
+            val parts = SUPPORTS_DECL.findAll(t).toList()
+            if (parts.isEmpty()) return false
+            val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
+            return if (t.contains(" or ")) ok.any { it } else ok.all { it }
+        }
+
+
         private val SUPPORTS_MEMO = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
         private val SUPPORTS_DECL = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)")
         private const val MAX_HAS_WALK = 20000
@@ -589,3 +597,28 @@ class StyleEngine(var env: Env) {
 
 // sets the hot paths test against, built once
 private val SET_STYLEENGINE_1 = setOf("and", "or", "not")
+
+
+/**
+ * An element's custom properties: its own differing declarations over its parent's map, which is shared, not copied. nytimes.com declares about 1500
+ * `--x` variables and used to copy the whole inherited map for each element that declared any: 3 million map entries, about 100 MB. Lookups walk at most
+ * [MAX_DEPTH] links; past that the chain is flattened into one map. `equals` is conservative (same parent object and equal own declarations, else not
+ * equal): it only decides that a restyled element kept its style, where a false "different" costs a restyle at most.
+ */
+class CustomProps private constructor(private val parent: Map<String, String>, private val own: Map<String, String>, val depth: Int) : AbstractMap<String, String>() {
+    private val flat: Map<String, String> by lazy(LazyThreadSafetyMode.PUBLICATION) { HashMap(parent).also { it.putAll(own) } }
+    override fun get(key: String): String? = own[key] ?: parent[key]
+    override fun containsKey(key: String) = own.containsKey(key) || parent.containsKey(key)
+    override val entries: Set<Map.Entry<String, String>> get() = flat.entries
+    override val size: Int get() = flat.size
+    override fun equals(other: Any?) = other === this || (other is CustomProps && other.parent === parent && own == other.own)
+    override fun hashCode() = own.hashCode() * 31 + System.identityHashCode(parent)
+    companion object {
+        const val MAX_DEPTH = 6
+        fun extend(parent: Map<String, String>, own: HashMap<String, String>): Map<String, String> = when {
+            parent.isEmpty() -> own
+            parent is CustomProps && parent.depth >= MAX_DEPTH -> HashMap(parent.flat).also { it.putAll(own) }
+            else -> CustomProps(parent, own, (parent as? CustomProps)?.depth?.plus(1) ?: 1)
+        }
+    }
+}
