@@ -20,7 +20,7 @@ class Closure(proto: JSObject?, @JvmField val code: FunctionCode, @JvmField val 
 class Handler(@JvmField val type: Int, @JvmField val catchPc: Int, @JvmField val finallyPc: Int, @JvmField val sp: Int, @JvmField val scope: Scope?, @JvmField val scopeDepth: Int)
 
 class Completion(val type: Int, val value: Any?, val target: Int = 0, val hDepth: Int = 0, val sDepth: Int = 0, val stDepth: Int = 0) {
-    companion object { const val NORMAL = 0; const val THROW = 1; const val RETURN = 2; const val JUMP = 3; val NONE = Completion(NORMAL, null) }
+    companion object { const val NORMAL = 0; const val THROW = 1; const val RETURN = 2; const val JUMP = 3; const val TERMINATE = 4; val NONE = Completion(NORMAL, null) }
 }
 
 class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
@@ -174,6 +174,9 @@ class VM(val realm: Realm) {
                     return r
                 } catch (e: JSException) {
                     f = unwind(currentFrame ?: f, base, e.value) ?: throw e
+                } catch (e: ScriptTerminated) {
+                    // the time budget ran out: `finally` blocks still run (React's scheduler resets its "working" flags in one; skipped, it never schedules again)
+                    f = unwindTerminated(currentFrame ?: f, base, e) ?: throw e
                 } catch (e: StackOverflowError) {
                     val err = realm.makeError(realm.rangeErrorProto, "Maximum call stack size exceeded")
                     f = unwind(currentFrame ?: f, base, err) ?: throw JSException(err)
@@ -205,6 +208,30 @@ class VM(val realm: Realm) {
                 f.sp = h.sp
                 if (h.catchPc >= 0) { f.push(ex); f.pc = h.catchPc; currentFrame = f; return f }
                 if (h.finallyPc >= 0) { pendingPush(f, Completion(Completion.THROW, ex)); f.pc = h.finallyPc; currentFrame = f; return f }
+            }
+            if (f === base) return null
+            val c = f.caller ?: return null
+            inlineDepth--
+            f = c
+            currentFrame = f
+        }
+    }
+    /**
+     * Like [unwind] for a script ended by its budget: no `catch` sees it, only `finally` blocks run (each with a short grace period of its own),
+     * then it goes on up. Not for a page that is stopped or closed.
+     */
+    private fun unwindTerminated(start: Frame, base: Frame, ex: ScriptTerminated): Frame? {
+        if (realm.interrupted || Thread.currentThread().isInterrupted) return null
+        var f = start
+        while (true) {
+            val hs = f.handlers
+            while (hs != null && hs.isNotEmpty()) {
+                val h = hs.removeAt(hs.size - 1)
+                f.scope = h.scope; f.scopeDepth = h.scopeDepth
+                if (h.type == 1 || h.finallyPc < 0) continue
+                f.sp = h.sp
+                realm.grantGrace()
+                pendingPush(f, Completion(Completion.TERMINATE, ex)); f.pc = h.finallyPc; currentFrame = f; return f
             }
             if (f === base) return null
             val c = f.caller ?: return null
@@ -394,6 +421,7 @@ class VM(val realm: Realm) {
                     when (p.type) {
                         Completion.NORMAL -> {}
                         Completion.THROW -> { f.pc = pc; throw JSException(p.value) }
+                        Completion.TERMINATE -> { f.pc = pc; throw p.value as ScriptTerminated }
                         Completion.RETURN -> {
                             f.pc = pc
                             val target = finallyForReturn(f, p.value)

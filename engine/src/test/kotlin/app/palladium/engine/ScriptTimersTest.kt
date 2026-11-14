@@ -208,10 +208,13 @@ class ScriptTimersTest {
     }
 
     @Test fun aRunawayTimerCallbackIsCutOffAndLaterTimersStillRun() {
+        val cap = Page.longTaskCapMs; Page.longTaskCapMs = 500   // a visible page's callback may outrun its budget up to this cap
+        try {
         val p = page("setTimeout(function(){ while(true){} }, 120); setTimeout(function(){ document.title = 'later' }, 900)", live = true)
         p.scriptBudgetMs = 300
         p.startTimers()
         waitUntil("later timer", 8000) { title(p) == "later" }
+        } finally { Page.longTaskCapMs = cap }
         assertTrue(logs.any { it.startsWith("js: timer:") && it.contains("too long") }, "log=$logs")
     }
 

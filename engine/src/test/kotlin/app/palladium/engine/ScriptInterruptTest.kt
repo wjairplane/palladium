@@ -88,8 +88,9 @@ class ScriptInterruptTest {
     @Test fun endlessThenChain() = assertStops("then", "var p=Promise.resolve(); function g(){ return p.then(g) } g()")
 
     // ---- the page's own try/catch/finally must not swallow a termination
-    @Test fun terminationCannotBeCaughtOrFinallyd() = assertTitle("try { while(true){} } catch (e) { document.title = 'caught' } finally { document.title += 'finally' } document.title += 'continued'", "|after")
-    @Test fun terminationCannotBeCaughtInsideCallbacks() = assertTitle("try { [1,2].forEach(function(){ try { while(true){} } catch(e) { document.title += 'in' } finally { document.title += 'fin' } }) } catch (e) { document.title += 'out' }", "|after")
+    // a script the budget ends is not catchable, but its finally blocks run (React's scheduler resets its flags in one)
+    @Test fun terminationCannotBeCaughtButFinallyBlocksRun() = assertTitle("try { while(true){} } catch (e) { document.title = 'caught' } finally { document.title += 'finally' } document.title += 'continued'", "finally|after")
+    @Test fun terminationCannotBeCaughtInsideCallbacksButTheirFinallyRuns() = assertTitle("try { [1,2].forEach(function(){ try { while(true){} } catch(e) { document.title += 'in' } finally { document.title += 'fin' } }) } catch (e) { document.title += 'out' }", "fin|after")
 
     // ---- load deadline and shutdown
     @Test fun manySlowScriptsStopAtTheLoadDeadlineAndNothingKeepsRunning() {

@@ -350,6 +350,8 @@ class ScriptRunner(private val page: Page) {
             val remaining = if (clip != 0L) maxOf((clip - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
             r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = clip
             val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
+            val prevExtender = r.extender
+            r.extender = if (page.liveScripts && Page.extendLongTasks && what != "click handler") extender(t0) else null
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
             // how long, and how much of it was layouts the script forced: tells a slow loop from one that asks for layout again and again
@@ -358,11 +360,24 @@ class ScriptRunner(private val page: Page) {
             catch (e: OutOfMemoryError) { outOfMemory(what) }
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
             finally {
-                r.clearBudget(); Realm.leave(prev); task = prevTask; inGuarded--
+                r.clearBudget(); r.extender = prevExtender; Realm.leave(prev); task = prevTask; inGuarded--
                 val ms = (System.nanoTime() - t0) / 1_000_000   // a callback that got through but took a large part of its budget (React's synchronous renders), so a near miss shows in the log too
                 if (ms >= SLOW_CALLBACK_MS && !what.contains('/') && ++nSlowCallbacks <= MAX_SLOW_LINES && !stopped) page.platform.log("js: slow $what: $ms ms (${layoutBridge.layouts - l0} forced layouts)")
             }
         }
+    }
+
+    /**
+     * What happens when a callback's budget runs out on a live page that is visible: it goes on, 50 ms at a time, until [Page.longTaskCapMs].
+     * The budget is for runaways, and a slow phone takes seconds over work a desktop does in a few hundred ms: React 18's default-priority
+     * renders (hydration included) are synchronous, one callback that cannot yield, and ending it mid-way leaves a half-built page and
+     * React's scheduler stuck. Nothing but this callback waits (the UI thread never waits on scripts; a tap skips the page's handlers
+     * while it runs). No sign tells a loop from such work, so the cap is all that is left of the protection.
+     */
+    private fun extender(t0: Long): (Realm) -> Boolean = { rr ->
+        val now = System.nanoTime()
+        if (stopped || !visible || rr.interrupted || now - t0 > Page.longTaskCapMs * 1_000_000L) false
+        else { rr.deadlineNanos = now + 50_000_000L; true }
     }
 
     private fun engineFault(e: Throwable) { if (!stopped) logError("js: engine error in $task: ${describeFault(e)}") }
@@ -438,6 +453,7 @@ class ScriptRunner(private val page: Page) {
         r.hostImport = { spec, from -> if (!importLogged) { importLogged = true; page.platform.log("js: import() is not supported yet (first call: '${spec.take(100)}' from ${from.take(100)})") }; throw r.typeError("dynamic import is not supported") }
         r.currentTimeMillis = { Math.floor(wallStart + realNanos() / 1e6) }
         r.nowMillis = { realNanos() / 1e6 }   // performance.now, event and frame times: the timers' clock
+        r.throttle = Page.scriptThrottle
         JsShell.installConsole(r) { console(it) }
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h

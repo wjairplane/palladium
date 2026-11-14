@@ -597,6 +597,12 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
         /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */
         @JvmField @Volatile var defaultScriptBudgetMs = 5000L
+        /** Harness only: page scripts run this many times slower (a phone's pace), so the budgets see what they would there. */
+        @JvmField @Volatile var scriptThrottle = 1.0
+        /** False: a callback that outruns its budget ends at once, as before the budget could be extended (`PROFILE_NOEXTEND=1`, for comparing). */
+        @JvmField @Volatile var extendLongTasks = true
+        /** The longest a callback that outran its budget may go on while its page is visible (see ScriptRunner.extender). */
+        @JvmField @Volatile var longTaskCapMs = 20_000L
         private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
         private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)
         private val CSS_URL = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)")

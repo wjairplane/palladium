@@ -78,6 +78,8 @@ object LoadProfile {
         }
         app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
         app.palladium.engine.layout.LayoutStats.traceAll = true
+        System.getenv("PROFILE_THROTTLE")?.toDoubleOrNull()?.let { app.palladium.engine.page.Page.scriptThrottle = it }   // page scripts n times slower (sleeps in proportion to the time run), as on a phone
+        if (System.getenv("PROFILE_NOEXTEND") == "1") app.palladium.engine.page.Page.extendLongTasks = false
         System.getenv("PROFILE_BUDGET_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.defaultScriptBudgetMs = it }   // a long budget: does a script the time budget stops finish?
         // PROFILE_SAVE=<dir>: keep every response body under <dir>/<n>-<name> plus an index; PROFILE_PATCH=<file>: lines "urlPart<TAB>old<TAB>new" replace text in matching responses
         val saveDir = System.getenv("PROFILE_SAVE")?.let { java.io.File(it).also { d -> d.mkdirs() } }
@@ -123,6 +125,17 @@ object LoadProfile {
                 Thread.sleep(40)
             }
         }.also { it.isDaemon = true; it.start() }
+        // PROFILE_TAP="class substring@ms": a tap on the first element with that class ms after the load starts (while scripts are busy), through Tab.click as the app does
+        System.getenv("PROFILE_TAP")?.let { spec ->
+            val cls = spec.substringBefore('@'); val at = spec.substringAfter('@').toLongOrNull() ?: 3000L
+            Thread {
+                try {
+                    Thread.sleep(at)
+                    val el = tab.page.doc.documentElement?.descendants()?.firstOrNull { (it.getAttribute("class") ?: "").contains(cls) }
+                    if (el == null) platform.log("profile tap: no element with class containing '$cls'") else ui.execute { tab.click(el, "profile-tap") }
+                } catch (e: Throwable) { platform.log("profile tap failed: $e") }
+            }.also { it.isDaemon = true; it.start() }
+        }
         t0 = System.currentTimeMillis()
         tab.load(if (java.io.File(src).exists()) java.io.File(src).toURI().toString() else src)
         done.await(180, TimeUnit.SECONDS)
