@@ -95,6 +95,10 @@ class Lexer(val src: String) {
     }
 
     private fun identName(): Pair<String, Boolean> {
+        // a plain ASCII name (nearly all of them): one substring, no builder
+        val s0 = pos; var p = pos
+        while (p < src.length) { val c = src[p]; if ((c in 'a'..'z') || (c in 'A'..'Z') || c == '_' || c == '$' || (p > s0 && c in '0'..'9')) p++ else break }
+        if (p > s0 && (p >= src.length || (src[p] != '\\' && src[p].code < 128))) { pos = p; return src.substring(s0, p) to false }
         val sb = StringBuilder(); var esc = false
         while (pos < src.length) {
             val c = src[pos]

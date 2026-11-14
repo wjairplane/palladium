@@ -4,6 +4,8 @@ class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
     var captured = false
     var slot = -1
     var used = false
+    /** The shared [Analyzer.Resolution] of each kind for this variable (a reference to it need not allocate one). */
+    @JvmField var res0: Analyzer.Resolution? = null; @JvmField var res1: Analyzer.Resolution? = null; @JvmField var res2: Analyzer.Resolution? = null
     val lexical get() = kind == "let" || kind == "const" || kind == "class"
     val isConst get() = kind == "const" || kind == "fnname-const"
 }
@@ -332,6 +334,15 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
 
     // ------------------------------------------------------------------ resolution
     class Resolution(val kind: Int, val v: VarInfo?) // kind 0=var 1=global 2=dynamic
+    private val noVar1 = Resolution(1, null); private val noVar2 = Resolution(2, null)
+    private fun res(kind: Int, v: VarInfo?): Resolution {
+        if (v == null) return if (kind == 2) noVar2 else noVar1
+        return when (kind) {
+            0 -> v.res0 ?: Resolution(0, v).also { v.res0 = it }
+            1 -> v.res1 ?: Resolution(1, v).also { v.res1 = it }
+            else -> v.res2 ?: Resolution(2, v).also { v.res2 = it }
+        }
+    }
     val resolutions = java.util.IdentityHashMap<Ident, Resolution>()
 
     private fun resolveAll() {
@@ -349,15 +360,15 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             if (v != null && inParams != null && s in inParams && v.kind != "param" && v.kind != "this" && v.kind != "arguments" && !v.kind.startsWith("fnname")) v = null
             if (v != null) {
                 if (mark) v.used = true
-                if (s.kind == "global") return Resolution(if (dynamic) 2 else 1, v)
+                if (s.kind == "global") return res(if (dynamic) 2 else 1, v)
                 if (mark && (crossedFn || dynamic || s.dynamic)) v.captured = true
-                return if (dynamic) Resolution(2, v) else Resolution(0, v)
+                return if (dynamic) res(2, v) else res(0, v)
             }
             if (s.dynamic && (s.kind == "function" || s.kind == "eval")) dynamic = true
             if (s.kind == "function") crossedFn = true
             s = s.parent
         }
-        return Resolution(if (dynamic) 2 else 1, null)
+        return res(if (dynamic) 2 else 1, null)
     }
 
     /** Assign registers (per function) and runtime slots (per scope). */
