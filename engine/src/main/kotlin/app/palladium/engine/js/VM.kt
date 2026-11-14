@@ -300,8 +300,10 @@ class VM(val realm: Realm) {
                 Op.PUSH_SCOPE -> { f.scope = scopeFor(consts[code[pc++]] as ScopeInfo, f.scope); f.scopeDepth++ }
                 Op.POP_SCOPE -> { f.scope = f.scope!!.parent; f.scopeDepth-- }
                 Op.COPY_SCOPE -> f.scope = f.scope!!.copy()
-                Op.GET_PROP -> { val key = consts[code[pc++]]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getProp(o, key!!) }
-                Op.SET_PROP -> { val key = consts[code[pc++]]; val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setProp(o, key!!, v, strict); f.stack[f.sp - 1] = v }
+                Op.GET_PROP -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic) }
+                Op.GET_METHOD -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic); f.push(o) }
+                Op.GET_LENGTH -> { val o = f.stack[f.sp - 1]; if (o is JSArray && o.sparseLength < 0) { pc += 2; f.stack[f.sp - 1] = Dbl.of(o.dense.size) } else if (o is String) { pc += 2; f.stack[f.sp - 1] = Dbl.of(o.length) } else { val key = consts[code[pc]]; pc += 2; f.pc = pc; f.stack[f.sp - 1] = getProp(o, key!!) } }
+                Op.SET_PROP -> { val key = consts[code[pc]]; val strict = code[pc + 1] == 1; val ic = code[pc + 2]; pc += 3; val v = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setPropIC(o, key!!, v, strict, f.code, ic); f.stack[f.sp - 1] = v }
                 Op.GET_ELEM -> { val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getElem(o, k) }
                 Op.SET_ELEM -> { val strict = code[pc++] == 1; val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; setElem(o, k, v, strict); f.stack[f.sp - 1] = v }
                 Op.CALL -> {
@@ -411,7 +413,7 @@ class VM(val realm: Realm) {
                 Op.OBJECT -> f.push(JSObject(realm.objectProto, realm.emptyShape))
                 Op.ARRAY -> { pc++; f.push(JSArray(realm.arrayProto)) }
                 Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
-                Op.DEFINE_PROP -> { val k = consts[code[pc++]]!!; val v = f.stack[--f.sp]; f.pc = pc; (f.stack[f.sp - 1] as JSObject).defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
+                Op.DEFINE_PROP -> { val k = consts[code[pc]]!!; val ic = code[pc + 1]; pc += 2; val v = f.stack[--f.sp]; f.pc = pc; defineIC(f.stack[f.sp - 1] as JSObject, k, v, f.code, ic) }
                 Op.CLOSURE -> {
                     val c = consts[code[pc++]] as FunctionCode
                     f.push(realm.makeClosure(c, f.scope))
@@ -734,9 +736,138 @@ class VM(val realm: Realm) {
         if (p == null || (!p.isAccessor && (p.value == "" || p.value == null))) fn.defineData("name", nm, PC)
     }
 
+    // ---- inline-cached property access (entries and their validity rules: see PropIC)
+    private val MISS = Any()
+
+    /** Reads [key] through entry [e], whose receiver shape already matched [start]'s: the value, or MISS when the chain, the property or its kind changed. */
+    private fun icGetHit(start: JSObject, e: PropIC, recv: Any?): Any? {
+        var h = start
+        val d = e.depth
+        if (d > 0) {
+            h = h.proto ?: return MISS; if (h.shape !== e.h1) return MISS
+            if (d > 1) { h = h.proto ?: return MISS; if (h.shape !== e.h2) return MISS
+                if (d > 2) { h = h.proto ?: return MISS; if (h.shape !== e.h3) return MISS } }
+        }
+        val i = e.idx
+        if (i < 0) return if (h.proto == null) Undefined else MISS
+        val p = h.slots[i]!!
+        if (p.flags and 8 == 0) return p.value
+        val g = p.getter   // an accessor: call it with the original receiver, as JSObject.get does
+        return if (g is JSObject && g.isCallable) realm.call(g, recv, NO_ARGS) else Undefined
+    }
+
+    fun getPropIC(o: Any?, key: Any, code: FunctionCode, ici: Int): Any? {
+        val start: JSObject = when (o) { is JSObject -> o; is String -> realm.stringProto; is Double -> realm.numberProto; else -> return getProp(o, key) }
+        val s = start.shape
+        var e = code.ics[ici]
+        while (e != null) { if (e.shape === s) { val v = icGetHit(start, e, o); if (v !== MISS) { if (OP_PROFILE) OpProfile.props[0]++; return v } }; e = e.next }
+        if (OP_PROFILE) { OpProfile.props[3]++; if (start.shape === Shape.DICT) { OpProfile.props[1]++; OpProfile.natives.merge("DICT " + start.javaClass.simpleName + " n=" + (if (start.propCount > 64) ">64" else if (start.propCount > 20) ">20" else "<=20") + " key=" + key, 1L, Long::plus) } else if (o !is JSObject) OpProfile.props[2]++ else if (code.ics[ici] != null) OpProfile.props[7]++ }
+        val v = if (o is JSObject) o.get(key, o) else getProp(o, key)
+        if (Shape.ENABLED) icFillGet(start, key, code, ici)
+        return v
+    }
+
+    /** Remembers where [key] is (or that it is nowhere) for objects of [start]'s shape, if that can be validated with shapes alone. */
+    private fun icFillGet(start: JSObject, key: Any, code: FunctionCode, ici: Int) {
+        if (key !is String || key == "length" || Shape.isIndexName(key)) return
+        var h = start; var depth = 0
+        var h1: Shape? = null; var h2: Shape? = null; var h3: Shape? = null
+        while (true) {
+            val sh = h.shape
+            if (sh === Shape.DICT) return
+            val idx = sh.indexOf(key)
+            if (idx >= 0) {
+                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, null); return
+            }
+            val nx = h.proto
+            if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3, null); return }
+            if (++depth > 3) return
+            h = nx
+            when (depth) { 1 -> h1 = h.shape; 2 -> h2 = h.shape; else -> h3 = h.shape }
+        }
+    }
+
+    fun setPropIC(o: Any?, key: Any, v: Any?, strict: Boolean, code: FunctionCode, ici: Int) {
+        if (o is JSObject) {
+            val s = o.shape
+            var e = code.ics[ici]
+            while (e != null) {
+                if (e.shape === s) {
+                    val ns = e.newShape
+                    if (ns == null) { val p = o.slots[e.idx]!!; if (p.flags and (PW or 8) == PW) { if (OP_PROFILE) OpProfile.props[4]++; p.value = v; return } }
+                    else if (o.extensible && icChainAbsent(o, e)) {
+                        val n = s.count
+                        if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
+                        if (OP_PROFILE) OpProfile.props[5]++; o.slots[n] = Prop(v, PWEC); o.shape = ns; return
+                    }
+                }
+                e = e.next
+            }
+            if (OP_PROFILE) OpProfile.props[6]++
+            setProp(o, key, v, strict)
+            if (Shape.ENABLED) icFillSet(o, s, key, code, ici)
+            return
+        }
+        setProp(o, key, v, strict)
+    }
+
+    /** The chain above [o] still has the shapes in [e] (the name is absent) and ends where it did. */
+    private fun icChainAbsent(o: JSObject, e: PropIC): Boolean {
+        var h: JSObject = o
+        val d = e.depth
+        if (d > 0) {
+            h = h.proto ?: return false; if (h.shape !== e.h1) return false
+            if (d > 1) { h = h.proto ?: return false; if (h.shape !== e.h2) return false
+                if (d > 2) { h = h.proto ?: return false; if (h.shape !== e.h3) return false } }
+        }
+        return h.proto == null
+    }
+
+    /** After a slow set on [o] (whose shape was [before]): cache the overwrite of an own data property, or the addition of a new name. */
+    private fun icFillSet(o: JSObject, before: Shape, key: Any, code: FunctionCode, ici: Int) {
+        if (key !is String || key == "length" || Shape.isIndexName(key) || before === Shape.DICT) return
+        val sh = o.shape
+        if (sh === before) {   // an overwrite: the name was an own writable data property
+            val idx = sh.indexOf(key)
+            if (idx >= 0 && o.slots[idx]!!.flags and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null, null)
+            return
+        }
+        // an addition: one new slot, and nothing on the chain has the name (so no setter, no read-only property)
+        if (sh === Shape.DICT || sh.count != before.count + 1 || sh.keys[before.count] != key) return
+        var h: JSObject = o; var depth = 0
+        var h1: Shape? = null; var h2: Shape? = null; var h3: Shape? = null
+        while (true) {
+            val nx = h.proto ?: break
+            if (++depth > 3) return
+            h = nx
+            val hs = h.shape
+            if (hs === Shape.DICT || hs.indexOf(key) >= 0) return
+            when (depth) { 1 -> h1 = hs; 2 -> h2 = hs; else -> h3 = hs }
+        }
+        code.ics[ici] = PropIC.chain(code.ics[ici], before, -1, depth, h1, h2, h3, sh)
+    }
+
+    /** DEFINE_PROP of an object literal: the same literal makes objects of one shape, so adding the name is a cached transition. */
+    private fun defineIC(o: JSObject, key: Any, v: Any?, code: FunctionCode, ici: Int) {
+        val s = o.shape
+        var e = code.ics[ici]
+        while (e != null) {
+            if (e.shape === s) {
+                val n = s.count
+                if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
+                o.slots[n] = Prop(v, PWEC); o.shape = e.newShape!!; return
+            }
+            e = e.next
+        }
+        o.defineOwnProperty(key, Desc(v, writable = true, enumerable = true, configurable = true))
+        val sh = o.shape
+        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && s !== Shape.DICT && sh !== Shape.DICT && sh.count == s.count + 1 && sh.keys[s.count] == key && o.extensible && o.slots[s.count]!!.flags == PWEC)
+            code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null, sh)
+    }
+
     // ---- property access
     fun getProp(o: Any?, key: Any): Any? = when (o) {
-        is JSObject -> { if (OP_PROFILE) { var x: JSObject? = o; var d = 0; while (x != null && x.getOwnProperty(key) == null) { x = x.proto; d++ }; OpProfile.props[if (x == null) 3 else minOf(d, 2)]++ }; o.get(key, o) }
+        is JSObject -> o.get(key, o)
         is String -> if (key == "length") o.length.toDouble() else { val i = JS.arrayIndex(key); if (i >= 0 && i < o.length) o[i].toString() else realm.stringProto.get(key, o) }
         is Double, is Int -> realm.numberProto.get(key, o)
         is Boolean -> realm.booleanProto.get(key, o)

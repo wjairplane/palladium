@@ -34,6 +34,10 @@ object Op {
     const val DEFINE_PRIVATE_GETTER = 162; const val DEFINE_PRIVATE_SETTER = 163; const val ADD_PRIVATE_METHOD = 164; const val CALL_STATIC_INIT = 165; const val BIND_THIS = 166
     const val LOAD_IMPORT = 167; const val TO_OBJECT = 168; const val DUP_UNDER = 169; const val SET_HOME = 170; const val ASYNC_ITER_STEP = 171; const val CHECK_THIS_INIT = 172
     const val ARRAY_SET_LENGTH = 173; const val SET_CLASS_BINDING = 174; const val GET_ITER_SYNC_FOR_ASYNC = 175; const val AWAIT_RESULT = 176; const val THROW_CONST = 177; const val JUMP_NULLISH_CALLEE = 178; const val LOAD_GLOBAL_THIS = 179
+    /** [obj] -> [fn, obj]: the property read of a method call (replaces DUP, GET_PROP, SWAP). Operands: name, cache slot. */
+    const val GET_METHOD = 180
+    /** `.length` of anything: arrays and strings answer without a lookup. Operands: name, cache slot. */
+    const val GET_LENGTH = 181
 }
 
 class FunctionCode(
@@ -41,6 +45,8 @@ class FunctionCode(
     val strict: Boolean, val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean,
     val kind: String, val lines: IntArray, val source: String,
 ) {
+    /** Inline caches of this code's property sites. Entries are immutable and hold only shapes (per-realm, no pages' objects), so compiled code shared between pages stays safe; see [PropIC]. */
+    @JvmField var ics: Array<PropIC?> = NO_ICS
     var isClassConstructor = false
     var derived = false
     var hasSimpleParams = true
@@ -71,7 +77,7 @@ class FunctionCode(
         }
         return null
     }
-    companion object { private val EMPTY = IntArray(0) }
+    companion object { private val EMPTY = IntArray(0); private val NO_ICS = arrayOfNulls<PropIC>(0) }
 }
 
 /** A tagged template's strings; its template object is made once per realm and kept by the realm ([Realm.templateObject]): compiled code is shared between pages ([CompiledScripts]) and must not point at a page's realm. */
@@ -89,15 +95,20 @@ object OpProfile {
     @JvmField var calls = LongArray(8)   // 0 closure inline, 1 native, 2 bound, 3 other; 4 args total for closure calls
     @JvmField var props = LongArray(8)   // 0 get own hit, 1 get proto hit depth 1, 2 depth 2+, 3 miss, 4 set existing, 5 set new, 6 get on primitive
     @JvmField val natives = HashMap<String, Long>()
-    fun count(op: Int) { counts[op]++ }
+    @JvmField val pairs = LongArray(256 * 256)
+    @JvmField val triples = HashMap<Int, Long>()
+    private var prev = 0; private var prev2 = 0
+    fun count(op: Int) { counts[op]++; pairs[prev * 256 + op]++; if (prev2 != 0) triples.merge((prev2 shl 16) or (prev shl 8) or op, 1L, Long::plus); prev2 = prev; prev = op }
     init { if (OP_PROFILE) Runtime.getRuntime().addShutdownHook(Thread { dump() }) }
     fun dump() {
         val names = Op::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }.associate { it.getInt(null) to it.name }
         val total = counts.sum()
         System.err.println("---- opcode histogram: $total ops, cold-dispatched $cold")
         counts.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(45).forEach { System.err.println("%5.1f%% %12d %s".format(it.value * 100.0 / total, it.value, names[it.index] ?: it.index)) }
+        pairs.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(40).forEach { System.err.println("pair %5.1f%% %s %s".format(it.value * 100.0 / total, names[it.index / 256], names[it.index % 256])) }
+        triples.entries.sortedByDescending { it.value }.take(30).forEach { System.err.println("triple %5.1f%% %s %s %s".format(it.value * 100.0 / total, names[(it.key shr 16) and 255], names[(it.key shr 8) and 255], names[it.key and 255])) }
         natives.entries.sortedByDescending { it.value }.take(25).forEach { System.err.println("native %9d %s".format(it.value, it.key)) }
         System.err.println("calls: closure=${calls[0]} native=${calls[1]} bound=${calls[2]} other=${calls[3]} closureArgs=${calls[4]}")
-        System.err.println("props: getOwn=${props[0]} getProto1=${props[1]} getProto2+=${props[2]} getMiss=${props[3]} setExisting=${props[4]} setNew=${props[5]} getPrimitive=${props[6]}")
+        System.err.println("get: icHit=${props[0]} icMiss=${props[3]} (dictionary receiver ${props[1]}, primitive ${props[2]}, site had entries ${props[7]}); set: icHitExisting=${props[4]} icHitAdd=${props[5]} icMiss=${props[6]}")
     }
 }

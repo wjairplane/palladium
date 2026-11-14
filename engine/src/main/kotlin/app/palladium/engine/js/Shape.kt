@@ -13,7 +13,9 @@ package app.palladium.engine.js
  * cached, so they are always correct, only slower. `-Dpalladium.js.noshapes=true` puts every object in dictionary mode and turns every cache
  * and fast path off: the reference behaviour the tests compare against.
  */
-class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val count: Int) {
+class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val count: Int, @JvmField val parent: Shape? = null) {
+    private val root: Shape = parent?.root ?: this
+    private val maxTransitions = if (count == 0) ROOT_TRANSITIONS else MAX_TRANSITIONS
     private var lastKey: Any? = null
     private var lastChild: Shape? = null
     private var transitions: HashMap<Any, Shape>? = null
@@ -39,17 +41,30 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val c
         val lk = lastKey
         if (lk != null && (lk === key || lk == key)) return lastChild
         transitions?.get(key)?.let { return it }
-        if (nTransitions >= MAX_TRANSITIONS) return null
+        if (nTransitions >= maxTransitions) return null
         val ks = keys.copyOf(count + 1); ks[count] = key
-        val child = Shape(ks, count + 1)
+        val child = Shape(ks, count + 1, this)
         if (lk == null) { lastKey = key; lastChild = child } else (transitions ?: HashMap<Any, Shape>().also { transitions = it })[key] = child
         nTransitions++
         return child
     }
 
+    /**
+     * The shape this one becomes when the name at slot [index] is deleted: the last name goes back to the parent, any other is rebuilt from the
+     * root without it (a page that deletes from String.prototype, as polyfills do, keeps shapes and caches). Null if the rebuilt path may not grow.
+     */
+    fun without(index: Int): Shape? {
+        if (index == count - 1) return parent
+        var s = root
+        for (i in 0 until count) if (i != index) s = s.add(keys[i]!!) ?: return null
+        return s
+    }
+
     companion object {
-        const val MAX_PROPS = 64
-        const val MAX_TRANSITIONS = 64
+        const val MAX_PROPS = 128
+        const val MAX_TRANSITIONS = 256
+        /** The root has a child for every different first name of an object: far more than other shapes. */
+        const val ROOT_TRANSITIONS = 4096
         /** Off switch for shapes, caches and fast paths, for tests: everything takes the dictionary path. */
         @JvmField val ENABLED = System.getProperty("palladium.js.noshapes") != "true"
         /** The shape of an object that has no realm's root yet (made by native code); the first added name moves it onto the current realm's tree. */
@@ -57,5 +72,7 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val c
         /** Marks dictionary mode: the properties are in `JSObject.dict`. Never matches a cache. */
         @JvmField val DICT = Shape(arrayOfNulls(0), -1)
         fun newRoot() = Shape(arrayOfNulls(0), 0)
+        /** Names that are array indices keep their objects in dictionary mode (integer order is applied when listing keys). */
+        fun isIndexName(key: Any) = key is String && key.isNotEmpty() && key[0] <= '9' && key[0] >= '0' && JS.arrayIndex(key) >= 0
     }
 }

@@ -91,7 +91,9 @@ class Realm {
 
     init {
         functionProto.realm = this
-        Builtins.install(this)
+        // the builtins are made with this realm current, so their objects join its shape tree (not dictionary mode)
+        val prev = enter(this)
+        try { Builtins.install(this) } finally { leave(prev) }
     }
 
     // ================================================================== errors

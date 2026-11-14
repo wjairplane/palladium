@@ -35,6 +35,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             consts.add(v); return consts.size - 1
         }
         fun temp(): Int = nRegs++
+        var icCount = 0
+        /** A new inline-cache slot for a property site. */
+        fun ic(): Int = icCount++
         fun jump(op: Int): Int { emit(op, -1); return n - 1 }
         fun patch(at: Int) { code[at] = n }
         fun patchTo(at: Int, target: Int) { code[at] = target }
@@ -89,6 +92,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         fc.fileName = fileName
         fc.script = scriptSrc
         if (c.callSites.isNotEmpty()) fc.callSites = c.callSites.toIntArray()
+        if (c.icCount > 0) fc.ics = arrayOfNulls(c.icCount)
         return fc
     }
 
@@ -612,7 +616,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PRIVATE) }
             m.computed -> { expr(m.prop); c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_ELEM, if (strict()) 1 else 0) }
-            else -> { c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0) }
+            else -> { c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0, c.ic()) }
         }
         c.emit(Op.POP)
     }
@@ -644,7 +648,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             } else {
                 val name = (pp.key as StrLit).value
                 if (p.rest != null) { val kr = c.temp(); c.emit(Op.PUSH_CONST, c.const(name)); c.emit(Op.STORE_REG, kr); keyRegs.add(kr) }
-                c.emit(Op.GET_PROP, c.const(name))
+                emitGet(c.const(name))
             }
             target(pp.value)
         }
@@ -765,7 +769,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 "proto" -> { expr(p.value!!); c.emit(Op.SET_PROTO_LIT) }
                 "init" -> {
                     if (p.computed) { expr(p.key); c.emit(Op.TO_PROPKEY); expr(p.value!!); c.emit(Op.DEFINE_ELEM) }
-                    else { val nm = (p.key as StrLit).value; expr(p.value!!); nameAnon(p.value, nm); c.emit(Op.DEFINE_PROP, c.const(nm)) }
+                    else { val nm = (p.key as StrLit).value; expr(p.value!!); nameAnon(p.value, nm); c.emit(Op.DEFINE_PROP, c.const(nm), c.ic()) }
                 }
                 "method", "get", "set" -> {
                     if (p.computed) { expr(p.key); c.emit(Op.TO_PROPKEY) } else c.emit(Op.PUSH_CONST, c.const((p.key as StrLit).value))
@@ -817,9 +821,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                     c.emit(Op.SET_PRIVATE); c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp); return
                 }
-                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); c.emit(Op.GET_PROP, c.const((a.prop as Ident).name)) }
+                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
                 if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
-                if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0)
+                if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
             }
             else -> { expr(a); c.emit(Op.POP); c.emit(Op.THROW_REF, c.const("Invalid left-hand side expression in update operation")) }
@@ -866,7 +870,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     when {
                         t.prop is PrivateName -> { load(Ident("#" + (t.prop as PrivateName).name)); expr(e.value); c.emit(Op.SET_PRIVATE) }
                         t.computed -> { expr(t.prop); expr(e.value); c.emit(Op.SET_ELEM, if (strict()) 1 else 0) }
-                        else -> { expr(e.value); c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0) }
+                        else -> { expr(e.value); c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic()) }
                     }
                 }
                 is ArrayPattern, is ObjectPattern -> { expr(e.value); c.emit(Op.DUP); assignPattern(t) }
@@ -898,11 +902,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     } else { expr(e.value); c.emit(binOp(e.op)); c.emit(Op.SET_PRIVATE) }
                     return
                 }
-                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); c.emit(Op.GET_PROP, c.const((t.prop as Ident).name)) }
+                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
                 if (logical) {
                     val j = c.jump(if (e.op == "&&=") Op.JUMP_FALSE_KEEP else if (e.op == "||=") Op.JUMP_TRUE_KEEP else Op.JUMP_NOT_NULLISH_KEEP)
                     c.emit(Op.POP); expr(e.value)
-                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0)
+                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                     val k = c.jump(Op.JUMP)
                     c.patch(j)
                     // stack: obj [key] value -> value
@@ -910,7 +914,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     c.patch(k)
                 } else {
                     expr(e.value); c.emit(binOp(e.op))
-                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0)
+                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 }
             }
             else -> { expr(e.value); c.emit(Op.THROW_REF, c.const("Invalid left-hand side in assignment")) }
@@ -928,11 +932,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         if (m.optional && exits != null) exits.add(c.jump(Op.JUMP_NULLISH_UNDEF))
         memberTail(m)
     }
+    /** A named property read; `.length` has its own op (arrays and strings answer without a lookup). */
+    private fun emitGet(nameConst: Int) { if (c.consts[nameConst] == "length") c.emit(Op.GET_LENGTH, nameConst, c.ic()) else c.emit(Op.GET_PROP, nameConst, c.ic()) }
     private fun memberTail(m: Member) {
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.GET_PRIVATE) }
             m.computed -> { expr(m.prop); c.line(m); c.emit(Op.GET_ELEM) }
-            else -> { c.line(m.prop); c.emit(Op.GET_PROP, c.const((m.prop as Ident).name)) }
+            else -> { c.line(m.prop); emitGet(c.const((m.prop as Ident).name)) }
         }
     }
 
@@ -960,9 +966,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             callee is Member -> {
                 if (exits != null) chainExprInner(callee.obj, exits) else expr(callee.obj)
                 if (callee.optional && exits != null) exits.add(c.jump(Op.JUMP_NULLISH_UNDEF))
-                c.emit(Op.DUP)
-                memberTail(callee)
-                c.emit(Op.SWAP)
+                if (!callee.computed && callee.prop !is PrivateName) { c.line(callee.prop); c.emit(Op.GET_METHOD, c.const((callee.prop as Ident).name), c.ic()) }
+                else { c.emit(Op.DUP); memberTail(callee); c.emit(Op.SWAP) }
             }
             callee is Ident && resolution(callee).kind == 2 -> c.emit(Op.LOAD_NAME_CALLEE, c.const(callee.name))
             else -> {

@@ -1,0 +1,45 @@
+package app.palladium.engine.js
+
+/**
+ * One inline-cache entry of a property site (GET_PROP, GET_METHOD, SET_PROP, DEFINE_PROP). Immutable, and it holds only [Shape]s, never a
+ * JS object: shapes belong to a realm's tree and carry nothing but names, so compiled code that the script cache shares between pages
+ * keeps no page alive, and a stale entry from another realm simply never matches (its shapes are not that realm's). A site holds a short
+ * chain of entries (polymorphic up to [MAX_ENTRIES] shapes); replacing a site's chain is one reference write, so pages running on other
+ * threads that share the code never see a half-built entry.
+ *
+ * What an entry promises, given that the receiver's shape is [shape] (shapes are never DICT or exotic here: those objects are not cached):
+ *  - get, [depth] 0: the property is at slot [idx] of the receiver. Depth n > 0: it is not an own property, the receiver's prototype has shape
+ *    [h1] (and its prototype [h2], then [h3], up to n objects), and the nth of them has it at [idx]. The shapes of the objects in between
+ *    say the name is absent from them, so a later add, delete or attribute-independent change anywhere on the chain changes a shape and
+ *    misses; a changed prototype link fails the shape check of the new prototype or is caught because [proto] is read on each use.
+ *    [idx] -1: the name is on no object of the chain, which ends [depth] objects up (the last one has no prototype): the answer is undefined.
+ *  - set, [newShape] null: own writable data property at [idx] (checked on the Prop at each use: attributes live in the Prop, so freeze and
+ *    defineProperty need no invalidation).
+ *  - set/define with [newShape]: the name is new: the receiver (extensible, for sets) moves to [newShape], and for sets the chain of [depth]
+ *    objects has the shapes [h1..h3] (no setter or read-only property of that name) and ends at a null prototype.
+ * Attributes and accessors are checked on the Prop at every hit (a hit on an accessor falls to the slow path), so changing a property's
+ * attributes needs no invalidation.
+ */
+class PropIC(
+    @JvmField val shape: Shape, @JvmField val idx: Int, @JvmField val depth: Int,
+    @JvmField val h1: Shape?, @JvmField val h2: Shape?, @JvmField val h3: Shape?,
+    @JvmField val newShape: Shape?, @JvmField val next: PropIC?,
+) {
+    companion object {
+        const val MAX_ENTRIES = 4
+        /** [entry] added in front of [old], keeping at most [MAX_ENTRIES]. */
+        fun chain(old: PropIC?, shape: Shape, idx: Int, depth: Int, h1: Shape?, h2: Shape?, h3: Shape?, newShape: Shape?): PropIC {
+            // receivers of one shape can sit on different prototype chains (two classes' constructors both start from an empty object),
+            // so entries differ by the whole chain, not the receiver shape alone; an identical entry is not added twice
+            val kept = ArrayList<PropIC>(MAX_ENTRIES)
+            var e = old
+            while (e != null && kept.size < MAX_ENTRIES - 1) {
+                if (!(e.shape === shape && e.idx == idx && e.depth == depth && e.h1 === h1 && e.h2 === h2 && e.h3 === h3 && e.newShape === newShape)) kept.add(e)
+                e = e.next
+            }
+            var keep: PropIC? = null   // the chain is immutable: copy the entries that stay
+            for (i in kept.indices.reversed()) { val k = kept[i]; keep = PropIC(k.shape, k.idx, k.depth, k.h1, k.h2, k.h3, k.newShape, keep) }
+            return PropIC(shape, idx, depth, h1, h2, h3, newShape, keep)
+        }
+    }
+}

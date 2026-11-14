@@ -23,8 +23,36 @@ Top sites: args array per call 107 MB, `emptyArray()` in `release` 94 MB (Kotlin
 
 JsBench baseline: see `bench-base` table in the report section below.
 
-## Done
-(nothing yet)
+## Design as built
+
+**Shapes** (`Shape.kt`, `Objects.kt`): `JSObject` has `shape` + `slots: Array<Prop?>` (+ `dict` for dictionary mode). A Shape is the ordered key list (keys array copied per shape, <= 128 names) with
+a lazily built key->slot table above 8 names; transitions per name (one-entry fast slot, then a HashMap; <= 256 children, root <= 4096). The root is per realm (`Realm.emptyShape`);
+objects made by native code start on the static `Shape.EMPTY` and move to the *current realm's* tree on the first added name (the builtins are made with the realm entered, see `Realm.init`),
+no current realm -> dictionary. Values stay in `Prop` objects (shared by reference with `getOwnProperty` callers), so attribute/accessor changes need no shape change.
+Dictionary mode (`Shape.DICT`, LinkedHashMap) for: index-like names, > 128 names, too many transitions, exotic classes whose lookups are overridden (`init { toDict() }` in
+JSProxy, JSTypedArray, StorageObj, ComputedStyleObj, StyleObj, DatasetObj; **a new JSObject subclass that overrides get/getOwnProperty/set must do the same**). Delete: last name -> parent shape,
+otherwise rebuilt from the root without the name (`Shape.without`), so a page that deletes from String.prototype (BBC does) keeps shapes. Order: insertion order, `ownKeys` sorts integer names first as before.
+`-Dpalladium.js.noshapes=true` (gradle `-Pnoshapes`): every object in dictionary mode, no caches: the reference path.
+
+**Inline caches** (`PropCache.kt`, VM `getPropIC/setPropIC/defineIC`): per site an immutable chain (<= 4) of `PropIC` entries in `FunctionCode.ics` (so they are shared by every closure and realm
+using the code). Entries hold only Shapes (no JS objects, no realm), so the shared compiled-script cache keeps no page alive, and another realm's objects never match (their shapes come from
+another tree). Replacing a chain is one reference write, so pages on other threads sharing the code are safe. Get: receiver shape (own hit), or receiver shape + up to 3 prototype shapes
+(prototype hit; the proto link is read on each use, so setPrototypeOf is caught), or "absent on the whole chain" (undefined). Accessors are called from the entry; data/accessor kind is read
+from the live Prop each time. Set: existing own writable data property (Prop flags checked each time), or add-transition (receiver extensible, chain shapes unchanged, chain ends in null, so
+no setter/read-only property can intervene). DEFINE_PROP of object literals caches the add-transition. Entries are keyed by receiver shape *and* chain (two classes' constructors both start
+from an empty object). Never cached: `length` and index-like names (arrays and strings synthesise them), dictionary objects. Primitive receivers (string, number) start the chain at their
+prototype. New ops: `GET_METHOD` (replaces DUP/GET_PROP/SWAP), `GET_LENGTH` (arrays and strings answer directly).
+
+**Calls**: `CALL` copies the arguments from the caller's operand stack into the callee's pooled `argBuf` (no array per call); `Frame.argc` says how many are real; `VM.call` keeps this
+out of `loop` (HotSpot does not JIT methods over 8000 bytecode bytes: `loop` is ~7.6 KB, keep it under; check with `javap -c -p`).
+
+## Done (in commit order, see git log for numbers)
+1. measurement tooling, opcode histogram (OP_PROFILE), notes
+2. shared empty args, boxed small ints, pooled frames for native->JS calls
+3. node-differential `props.js` (118 cases)
+4. no argument array per call
+5. shapes (storage only)
+6. inline caches, GET_METHOD/GET_LENGTH, delete keeps shapes, fuzzer (`JsFuzzTest`, 1500 programs vs node)
 
 ## Next / ideas in order
 see commit log.

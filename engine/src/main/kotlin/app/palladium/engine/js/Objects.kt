@@ -65,7 +65,7 @@ open class JSObject(@JvmField var proto: JSObject?) {
         if (n == slots.size) slots = slots.copyOf(if (n < 4) 4 else n * 2)
         slots[n] = p; shape = next
     }
-    private fun isIndexLike(key: Any) = key is String && key.isNotEmpty() && key[0] <= '9' && key[0] >= '0' && JS.arrayIndex(key) >= 0
+    private fun isIndexLike(key: Any) = Shape.isIndexName(key)
     /** Leaves shape mode for good (deletes, index-like names, too many names, exotic objects). */
     fun toDict() {
         if (dict != null) return
@@ -74,7 +74,15 @@ open class JSObject(@JvmField var proto: JSObject?) {
         for (i in 0 until s.count) m[s.keys[i]!!] = slots[i]!!
         dict = m; shape = Shape.DICT; slots = NO_SLOTS
     }
-    fun removeProp(key: Any) { if (dict == null && shape.indexOf(key) < 0) return; toDict(); dict!!.remove(key) }
+    fun removeProp(key: Any) {
+        if (dict == null) {
+            val i = shape.indexOf(key)
+            if (i < 0) return
+            val ns = if (Shape.ENABLED) shape.without(i) else null
+            if (ns != null) { val n = shape.count; System.arraycopy(slots, i + 1, slots, i, n - i - 1); slots[n - 1] = null; shape = ns; return }
+        }
+        toDict(); dict!!.remove(key)
+    }
     val propCount: Int get() = dict?.size ?: shape.count
     fun clearProps() { dict = null; shape = Shape.EMPTY; slots = NO_SLOTS }
     /** The names in insertion order (a copy). */
