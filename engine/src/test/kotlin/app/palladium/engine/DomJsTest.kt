@@ -47,6 +47,17 @@ class DomJsTest {
             "[\"\",\"\",\":\",\"undefined\",\"undefined\"]", "http://x.test/dir/", "https://site.test/z?k=v#new"), o)
     }
 
+    /** `matches` and `closest` with text that isn't a selector throw a SyntaxError the page can catch (they used to escape as an engine fault). */
+    @Test fun invalidSelectorsThrowSyntaxErrors() {
+        val o = run("<p id=p class=x>x</p>", """
+            var p = document.getElementById('p');
+            for (var f of [() => p.matches('@media screen and (min-width: 600px)'), () => p.closest('@@'), () => p.querySelector('['), () => p.matches('.x')]) {
+                try { console.log(f()) } catch (e) { console.log(e.name) }
+            }
+        """)
+        assertEquals(listOf("SyntaxError", "SyntaxError", "SyntaxError", "true"), o)
+    }
+
     @Test fun langDirAndTitleReflect() {
         val o = run("<html lang=en-x-mtfrom-de dir=RTL><body><p id=p title=tip>x</p></body></html>", """
             var h = document.documentElement, p = document.getElementById('p');
