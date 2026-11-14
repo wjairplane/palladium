@@ -92,7 +92,7 @@ object IteratorHelpers {
                         if (mapped !is JSObject) throw typeError("${JS.toStringSafe(mapped)} is not an object")
                         val m = vm.getMethod(mapped, symIterator)
                         if (m == null) IterRecord(mapped, mapped.get("next", mapped))
-                        else { val it = call(m, mapped, emptyArray()) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object"); IterRecord(it, it.get("next", it)) }
+                        else { val it = call(m, mapped, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object"); IterRecord(it, it.get("next", it)) }
                     } as IterRecord
                 }
                 out
@@ -135,19 +135,19 @@ object IteratorHelpers {
         // Iterator.from
         method(wrapProto, "next", 0) { t, _, _ ->
             val rec = (t as JSObject).host as IterRecord
-            call(rec.next, rec.iterator, emptyArray())
+            call(rec.next, rec.iterator, NO_ARGS)
         }
         method(wrapProto, "return", 0) { t, _, _ ->
             val rec = (t as JSObject).host as IterRecord
             val it = rec.iterator as JSObject
             val ret = it.get("return", it)
-            if (JS.isNullish(ret)) iterResult(Undefined, true) else call(ret, it, emptyArray())
+            if (JS.isNullish(ret)) iterResult(Undefined, true) else call(ret, it, NO_ARGS)
         }
         method(iterCtor, "from", 1) { _, a, _ ->
             val o = a.arg(0)
             if (o !is JSObject && o !is String) throw typeError("${JS.toStringSafe(o)} is not an object")
             val m = vm.getMethod(o, symIterator)
-            val it: JSObject = if (m != null) (call(m, o, emptyArray()) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object")) else (o as? JSObject ?: throw typeError("${JS.toStringSafe(o)} is not an object"))
+            val it: JSObject = if (m != null) (call(m, o, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object")) else (o as? JSObject ?: throw typeError("${JS.toStringSafe(o)} is not an object"))
             if (ordinaryHasInstance(iterCtor, it)) it
             else { val w = JSObject(wrapProto); w.host = IterRecord(it, it.get("next", it)); w }
         }

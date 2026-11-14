@@ -44,7 +44,7 @@ open class Scope(@JvmField val parent: Scope?, @JvmField val slots: Array<Any?>,
     var extra: HashMap<String, Any?>? = null
     fun copy(): Scope = Scope(parent, slots.copyOf(), info).also { it.extra = extra?.let { e -> HashMap(e) } }
 }
-class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, emptyArray(), null)
+class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, NO_ARGS, null)
 
 /**
  * Scope analysis: declarations, resolution, captured-variable marking.

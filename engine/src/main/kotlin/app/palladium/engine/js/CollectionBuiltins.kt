@@ -182,12 +182,12 @@ object CollectionBuiltins {
             return SetLike(v, size, has, keys)
         }
         fun otherKeys(o: SetLike, f: (Any?) -> Boolean) {
-            val it = call(o.keys, o.obj, emptyArray()) as? JSObject ?: throw typeError("keys() result is not an object")
+            val it = call(o.keys, o.obj, NO_ARGS) as? JSObject ?: throw typeError("keys() result is not an object")
             val next = it.get("next", it)
             while (true) {
-                val res = call(next, it, emptyArray()) as? JSObject ?: throw typeError("Iterator result is not an object")
+                val res = call(next, it, NO_ARGS) as? JSObject ?: throw typeError("Iterator result is not an object")
                 if (JS.toBoolean(res.get("done", res))) return
-                if (!f(res.get("value", res))) { val rt = it.get("return", it); if (!JS.isNullish(rt)) call(rt, it, emptyArray()); return }
+                if (!f(res.get("value", res))) { val rt = it.get("return", it); if (!JS.isNullish(rt)) call(rt, it, NO_ARGS); return }
             }
         }
         fun newSet(keys: Collection<Any?>): JSSet { val s = JSSet(setProto); for (k in keys) s.table.put(k, k); return s }

@@ -112,7 +112,7 @@ object ElementApis {
         method(listProto, "item", 1) { t, a, _ -> cl(t).classList.getOrNull(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
         method(listProto, "toString", 0) { t, _, _ -> cl(t).className }
         method(listProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); cl(t).classList.forEachIndexed { i, c -> call(f, a.arg(1), arrayOf(c, i.toDouble(), t)) }; Undefined }
-        method(listProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> val arr = newArray(cl(t).classList); call(arr.get(symIterator, arr), arr, emptyArray()) }
+        method(listProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> val arr = newArray(cl(t).classList); call(arr.get(symIterator, arr), arr, NO_ARGS) }
         getter(listProto, "length") { t, _, _ -> cl(t).classList.size.toDouble() }
         accessor(listProto, "value", { t, _, _ -> cl(t).className }) { t, a, _ -> cl(t).setAttribute("class", str(a.arg(0))); Undefined }
         val lists = java.util.WeakHashMap<Element, ClassListObj>()

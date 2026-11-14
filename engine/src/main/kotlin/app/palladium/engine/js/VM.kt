@@ -32,7 +32,7 @@ class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     @JvmField var scopeDepth = 0
     @JvmField var thisVal: Any? = Undefined
     @JvmField var newTarget: Any? = Undefined
-    @JvmField var args: Array<Any?> = emptyArray()
+    @JvmField var args: Array<Any?> = NO_ARGS
     @JvmField var handlers: ArrayList<Handler>? = null
     @JvmField var pending: ArrayList<Completion>? = null
     @JvmField var caller: Frame? = null
@@ -104,10 +104,15 @@ class VM(val realm: Realm) {
     fun callFunction(fn: Closure, thisArg: Any?, args: Array<Any?>): Any? {
         val code = fn.code
         if (code.isClassConstructor) throw realm.typeError("Class constructor ${fn.debugName()} cannot be invoked without 'new'")
-        val f = newFrame(fn, thisArg, args, Undefined)
-        if (code.isGenerator) return startGenerator(fn, f)
-        if (code.isAsync) return startAsync(f)
-        return execute(f)
+        if (code.isGenerator || code.isAsync) {
+            val f = newFrame(fn, thisArg, args, Undefined)
+            return if (code.isGenerator) startGenerator(fn, f) else startAsync(f)
+        }
+        // a plain function called from native code (Array.map's callback, a timer) reuses a pooled frame too; it goes back only after a normal return
+        val f = newFrame(fn, thisArg, args, Undefined, reuse = true)
+        val r = execute(f)
+        release(f)
+        return r
     }
 
     fun constructFunction(fn: Closure, args: Array<Any?>, newTarget: JSObject): Any? {
@@ -126,7 +131,7 @@ class VM(val realm: Realm) {
         val n = f.regs.size
         if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 32) return
         java.util.Arrays.fill(f.regs, Undefined); java.util.Arrays.fill(f.stack, null)
-        f.sp = 0; f.args = emptyArray(); f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
+        f.sp = 0; f.args = NO_ARGS; f.thisVal = Undefined; f.newTarget = Undefined; f.scope = null; f.caller = null; f.outer = null
         f.handlers = null; f.pending = null; f.homeOverride = null; f.delegate = null; f.generator = null; f.isConstruct = false; f.scopeDepth = 0; f.fn = null
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
     }
@@ -271,7 +276,7 @@ class VM(val realm: Realm) {
                 Op.PUSH_TRUE -> f.push(true)
                 Op.PUSH_FALSE -> f.push(false)
                 Op.PUSH_CONST -> f.push(consts[code[pc++]])
-                Op.PUSH_INT -> f.push(code[pc++].toDouble())
+                Op.PUSH_INT -> f.push(Dbl.of(code[pc++]))
                 Op.PUSH_TDZ -> f.push(TDZ)
                 Op.POP -> f.sp--
                 Op.DUP -> f.push(f.stack[f.sp - 1])
@@ -592,11 +597,11 @@ class VM(val realm: Realm) {
                 Op.CALL_STATIC_INIT -> {
                     val mode = code[pc++]
                     f.pc = pc
-                    if (mode == 0) { val fn = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1]; if (fn is Closure) fn.homeObject = ctor as JSObject; callValue(fn, ctor, emptyArray()) }
+                    if (mode == 0) { val fn = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1]; if (fn is Closure) fn.homeObject = ctor as JSObject; callValue(fn, ctor, NO_ARGS) }
                     else {
                         val init = f.stack[--f.sp]; val key = f.stack[--f.sp]; val ctor = f.stack[f.sp - 1] as JSObject
                         if (init is Closure) init.homeObject = ctor
-                        val v = if (init is JSObject && init.isCallable) callValue(init, ctor, emptyArray()) else Undefined
+                        val v = if (init is JSObject && init.isCallable) callValue(init, ctor, NO_ARGS) else Undefined
                         if (mode == 2) { val m = ctor.privates ?: HashMap<PrivateKey, Prop>().also { ctor.privates = it }; m[key as PrivateKey] = Prop(v, PW) }
                         else { if (v is Closure && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, key!!); ctor.defineOwnProperty(JS.toPropertyKey(key), Desc(v, writable = true, enumerable = true, configurable = true), true) }
                     }
@@ -614,7 +619,7 @@ class VM(val realm: Realm) {
                 Op.REGEXP -> { val site = consts[code[pc++]] as RegexSite; f.pc = pc; f.push(realm.newRegExp(site.pattern, site.flags)) }
 
                 Op.GET_ASYNC_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getAsyncIterator(o) }
-                Op.ASYNC_ITER_STEP -> { val rec = f.stack[f.sp - 1] as IterRecord; f.pc = pc; f.push(callValue(rec.next, rec.iterator, emptyArray())) }
+                Op.ASYNC_ITER_STEP -> { val rec = f.stack[f.sp - 1] as IterRecord; f.pc = pc; f.push(callValue(rec.next, rec.iterator, NO_ARGS)) }
                 Op.AWAIT_RESULT -> {
                     val t = code[pc++]
                     val res = f.stack[--f.sp]
@@ -750,7 +755,7 @@ class VM(val realm: Realm) {
     // ---- private names
     fun getPrivate(o: Any?, key: PrivateKey): Any? {
         val p = (o as? JSObject)?.privates?.get(key) ?: throw realm.typeError("Cannot read private member #${key.name} from an object whose class did not declare it")
-        if (p.isAccessor) { val g = p.getter; if (!JS.isCallable(g)) throw realm.typeError("'#${key.name}' was defined without a getter"); return callValue(g, o, emptyArray()) }
+        if (p.isAccessor) { val g = p.getter; if (!JS.isCallable(g)) throw realm.typeError("'#${key.name}' was defined without a getter"); return callValue(g, o, NO_ARGS) }
         return p.value
     }
     fun setPrivate(o: Any?, key: PrivateKey, v: Any?) {
@@ -778,7 +783,7 @@ class VM(val realm: Realm) {
         }
         val fields = fn.fields ?: return
         for (fd in fields) {
-            val v = if (fd.init is JSObject && (fd.init as JSObject).isCallable) callValue(fd.init, o, emptyArray()) else Undefined
+            val v = if (fd.init is JSObject && (fd.init as JSObject).isCallable) callValue(fd.init, o, NO_ARGS) else Undefined
             if (fd.isPrivate) {
                 val map = o.privates ?: HashMap<PrivateKey, Prop>().also { o.privates = it }
                 if (map.containsKey(fd.key)) throw realm.typeError("Cannot initialize #${(fd.key as PrivateKey).name} twice on the same object")
@@ -916,14 +921,14 @@ class VM(val realm: Realm) {
             val r = IterRecord(o, null); r.array = o; return r
         }
         val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
-        val it = callValue(m, o, emptyArray())
+        val it = callValue(m, o, NO_ARGS)
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
         return IterRecord(it, it.get("next", it))
     }
     /** Like [getIterator] but never uses the array fast path (the record always has a real iterator object). */
     fun getIteratorObject(o: Any?): IterRecord {
         val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
-        val it = callValue(m, o, emptyArray())
+        val it = callValue(m, o, NO_ARGS)
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
         return IterRecord(it, it.get("next", it))
     }
@@ -934,7 +939,7 @@ class VM(val realm: Realm) {
             val wrapped = realm.createAsyncFromSyncIterator(sync)
             return IterRecord(wrapped, (wrapped as JSObject).get("next", wrapped)).also { it.async = true }
         }
-        val it = callValue(m, o, emptyArray())
+        val it = callValue(m, o, NO_ARGS)
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.asyncIterator method is not an object")
         return IterRecord(it, it.get("next", it)).also { r -> r.async = true }
     }
@@ -953,7 +958,7 @@ class VM(val realm: Realm) {
             if (rec.index < arr.length) { val v = arr.getIndex(rec.index++); return if (v === Hole) Undefined else v }
             rec.done = true; return Hole
         }
-        val r = callValue(rec.next, rec.iterator, emptyArray())
+        val r = callValue(rec.next, rec.iterator, NO_ARGS)
         if (r !is JSObject) { rec.done = true; throw realm.typeError("Iterator result ${JS.toStringSafe(r)} is not an object") }
         if (JS.toBoolean(r.get("done", r))) { rec.done = true; return Hole }
         return r.get("value", r)
@@ -965,7 +970,7 @@ class VM(val realm: Realm) {
         val it = rec.iterator as? JSObject ?: return
         val ret = it.get("return", it)
         if (JS.isNullish(ret)) return
-        var r = callValue(ret, it, emptyArray())
+        var r = callValue(ret, it, NO_ARGS)
         if (rec.async && r is JSObject) r = realm.awaitSync(r)   // for-await closes by awaiting return(); best effort without suspending
         if (r !is JSObject) throw realm.typeError("Iterator result is not an object")
     }

@@ -343,7 +343,7 @@ object TypedArrays {
         }
         method(taProto, "toLocaleString", 0) { t, _, _ ->
             val ta = validTA(t)
-            (0 until ta.length).joinToString(",") { val v = ta.getIndexed(it); val f = JS.toObject(v).get("toLocaleString"); JS.toString(call(f, v, emptyArray())) }
+            (0 until ta.length).joinToString(",") { val v = ta.getIndexed(it); val f = JS.toObject(v).get("toLocaleString"); JS.toString(call(f, v, NO_ARGS)) }
         }
         taProto.defineData("toString", arrayProto.getOwnData("toString"), PWC)
 

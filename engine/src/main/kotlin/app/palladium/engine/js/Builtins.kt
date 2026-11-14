@@ -80,7 +80,7 @@ object Builtins {
         method(proto, "isPrototypeOf", 1) { t, a, _ -> val v = a.arg(0); if (v !is JSObject) false else { val o = toObj(t, "isPrototypeOf"); var p = v.getProto(); var res = false; while (p != null) { if (p === o) { res = true; break }; p = p.getProto() }; res } }
         method(proto, "propertyIsEnumerable", 1) { t, a, _ -> toObj(t, "propertyIsEnumerable").getOwnProperty(JS.toPropertyKey(a.arg(0)))?.enumerable ?: false }
         method(proto, "toString", 0) { t, _, _ -> objectToString(r, t) }
-        method(proto, "toLocaleString", 0) { t, _, _ -> val o = toObj(t, "toLocaleString"); call(o.get("toString", t), t, emptyArray()) }
+        method(proto, "toLocaleString", 0) { t, _, _ -> val o = toObj(t, "toLocaleString"); call(o.get("toString", t), t, NO_ARGS) }
         method(proto, "valueOf", 0) { t, _, _ -> toObj(t, "valueOf") }
         accessor(proto, "__proto__", { t, _, _ -> toObj(t, "__proto__").getProto() ?: JSNull }, { t, a, _ -> val v = a.arg(0); if (t is JSObject && (v is JSObject || v === JSNull)) { if (!t.setProto(v as? JSObject)) throw typeError("Object.prototype.__proto__ setter failed") }; Undefined })
         method(proto, "__defineGetter__", 2) { t, a, _ -> toObj(t, "").defineOwnProperty(JS.toPropertyKey(a.arg(0)), Desc(get = fnArg(a.arg(1), ""), enumerable = true, configurable = true), true); Undefined }
@@ -181,11 +181,11 @@ object Builtins {
         val fp = functionProto
         fp.defineData("length", 0.0, PC); fp.defineData("name", "", PC)
         val F = ctor("Function", 1, fp) { _, a, nt -> createDynamicFunction(r, a, "normal", nt) }
-        method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else emptyArray()) }
-        method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) emptyArray() else createListFromArrayLike(args)) }
+        method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS) }
+        method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) NO_ARGS else createListFromArrayLike(args)) }
         method(fp, "bind", 1) { t, a, _ ->
             val target = fnArg(t, "Bind")
-            val bf = BoundFunction(target.getProto(), target, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else emptyArray())
+            val bf = BoundFunction(target.getProto(), target, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS)
             bf.realm = r
             var len = 0.0
             if (target.getOwnProperty("length") != null) { val l = target.get("length", target); if (l is Double) len = if (l.isInfinite()) (if (l > 0) l else 0.0) else maxOf(0.0, JS.toIntegerOrInfinity(l) - (a.size - 1).coerceAtLeast(0)) }

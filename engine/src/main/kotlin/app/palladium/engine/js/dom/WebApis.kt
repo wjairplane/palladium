@@ -78,7 +78,7 @@ object WebApis {
         method(spProto, "sort", 0) { t, _, _ -> sp(t).list.sortBy { it.first }; changed(sp(t)); Undefined }
         method(spProto, "toString", 0) { t, _, _ -> sp(t).serialize() }
         method(spProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); sp(t).list.toList().forEach { call(f, a.arg(1), arrayOf(it.second, it.first, t)) }; Undefined }
-        fun iter(name: String, f: (Pair<String, String>) -> Any?) = method(spProto, name, 0) { t, _, _ -> val arr = newArray(sp(t).list.map(f)); call(arr.get(symIterator, arr), arr, emptyArray()) }
+        fun iter(name: String, f: (Pair<String, String>) -> Any?) = method(spProto, name, 0) { t, _, _ -> val arr = newArray(sp(t).list.map(f)); call(arr.get(symIterator, arr), arr, NO_ARGS) }
         iter("keys") { it.first }; iter("values") { it.second }; iter("entries") { newArray(listOf(it.first, it.second)) }
         spProto.defineData(symIterator, spProto.get("entries", spProto), PWC)
         getter(spProto, "size") { t, _, _ -> sp(t).list.size.toDouble() }

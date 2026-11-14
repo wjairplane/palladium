@@ -24,7 +24,7 @@ object ArrayBuiltins {
             if (mapFn !== Undefined && !JS.isCallable(mapFn)) throw typeError("${JS.toStringSafe(mapFn)} is not a function")
             val usingIter = if (items is JSObject || items is String) vm.getMethod(items, symIterator) else null
             if (usingIter != null) {
-                val res = if (JS.isConstructor(t) && t !== A) construct(t as JSObject, emptyArray()) as JSObject else JSArray(arrayProto)
+                val res = if (JS.isConstructor(t) && t !== A) construct(t as JSObject, NO_ARGS) as JSObject else JSArray(arrayProto)
                 var k = 0L
                 if (res is JSArray && items is JSArray && res.proto === arrayProto && mapFn === Undefined && arrayIterIntact() && items.sparseLength < 0) {
                     for (v in items.dense) res.dense.add(if (v === Hole) Undefined else v); return@method res
@@ -98,7 +98,7 @@ object ArrayBuiltins {
             val o = obj(t, "splice"); val len = lengthOf(o)
             val start = relIndex(a.arg(0), len, 0)
             val delCount = if (a.isEmpty()) 0L else if (a.size == 1) len - start else minOf(maxOf(JS.toIntegerOrInfinity(a.arg(1)), 0.0), (len - start).toDouble()).toLong()
-            val items = if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray()
+            val items = if (a.size > 2) a.copyOfRange(2, a.size) else NO_ARGS
             val d = dense(o)
             if (d != null && speciesDefault(r, o) && d.lengthWritable) {
                 val removed = JSArray(arrayProto)
@@ -146,8 +146,8 @@ object ArrayBuiltins {
                 sb.toString()
             } finally { joinStack.remove(o) }
         }
-        method(P, "toString", 0) { t, _, _ -> val o = obj(t, "toString"); val j = o.get("join", o); if (JS.isCallable(j)) call(j, o, emptyArray()) else Builtins.objectToString(r, o) }
-        method(P, "toLocaleString", 0) { t, _, _ -> val o = obj(t, "toLocaleString"); if (!joinStack.add(o)) return@method ""; try { (0 until lengthOf(o)).joinToString(",") { k -> val v = get(o, k); if (JS.isNullish(v)) "" else JS.toString(vm.callValue(vm.getProp(v, "toLocaleString"), v, emptyArray())) } } finally { joinStack.remove(o) } }
+        method(P, "toString", 0) { t, _, _ -> val o = obj(t, "toString"); val j = o.get("join", o); if (JS.isCallable(j)) call(j, o, NO_ARGS) else Builtins.objectToString(r, o) }
+        method(P, "toLocaleString", 0) { t, _, _ -> val o = obj(t, "toLocaleString"); if (!joinStack.add(o)) return@method ""; try { (0 until lengthOf(o)).joinToString(",") { k -> val v = get(o, k); if (JS.isNullish(v)) "" else JS.toString(vm.callValue(vm.getProp(v, "toLocaleString"), v, NO_ARGS)) } } finally { joinStack.remove(o) } }
         method(P, "reverse", 0) { t, _, _ ->
             val o = obj(t, "reverse")
             val d = dense(o); if (d != null) { d.dense.reverse(); return@method d }

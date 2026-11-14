@@ -88,7 +88,7 @@ open class JSObject(@JvmField var proto: JSObject?) {
             if (p != null) {
                 if (!p.isAccessor) return p.value
                 val g = p.getter
-                return if (g is JSObject && g.isCallable) Realm.current().call(g, receiver, emptyArray()) else Undefined
+                return if (g is JSObject && g.isCallable) Realm.current().call(g, receiver, NO_ARGS) else Undefined
             }
             o = o.getProto()
         }

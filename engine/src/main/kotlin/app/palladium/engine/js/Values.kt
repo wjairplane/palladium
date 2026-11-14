@@ -127,6 +127,9 @@ object JSNumber {
 }
 
 /** Core abstract operations. */
+/** The shared empty argument list: Kotlin's emptyArray() allocates a new array each time. */
+@JvmField val NO_ARGS: Array<Any?> = arrayOfNulls(0)
+
 object JS {
     /** Longest string a script can build; beyond it a RangeError, so `s += s` can't exhaust the app's memory. */
     const val MAX_STRING = 1 shl 26
@@ -216,7 +219,7 @@ object JS {
         val order = if (hint == "string") listOf("toString", "valueOf") else listOf("valueOf", "toString")
         for (m in order) {
             val f = v.get(m, v)
-            if (isCallable(f)) { val r = realm.call(f, v, emptyArray()); if (r !is JSObject) return r }
+            if (isCallable(f)) { val r = realm.call(f, v, NO_ARGS); if (r !is JSObject) return r }
         }
         throw realm.typeError("Cannot convert object to primitive value")
     }
@@ -395,4 +398,11 @@ object ShortestDigits {
         }
         return sb.toString().trimEnd('0').ifEmpty { "0" } to k
     }
+}
+
+/** Boxed doubles for small integers, made once: PUSH_INT and integer results of bit operations would otherwise allocate a Double each time. */
+object Dbl {
+    private const val LO = -128; private const val HI = 1023
+    private val table = Array<Any>(HI - LO + 1) { (it + LO).toDouble() }
+    @JvmStatic fun of(i: Int): Any = if (i in LO..HI) table[i - LO] else i.toDouble()
 }

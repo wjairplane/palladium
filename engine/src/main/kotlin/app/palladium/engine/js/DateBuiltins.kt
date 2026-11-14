@@ -192,7 +192,7 @@ object DateBuiltins {
         method(P, "toUTCString", 0) { t, _, _ -> fmt(t) { utcString(it) } }
         P.defineData("toGMTString", P.getOwnData("toUTCString"), PWC)
         method(P, "toISOString", 0) { t, _, _ -> val tv = dt(t).time; if (tv.isNaN()) throw rangeError("Invalid time value"); isoString(tv) }
-        method(P, "toJSON", 1) { t, _, _ -> val o = JS.toObject(t); val tv = JS.toPrimitive(o, "number"); if (tv is Double && !tv.isFinite()) JSNull else call(o.get("toISOString", o), o, emptyArray()) }
+        method(P, "toJSON", 1) { t, _, _ -> val o = JS.toObject(t); val tv = JS.toPrimitive(o, "number"); if (tv is Double && !tv.isFinite()) JSNull else call(o.get("toISOString", o), o, NO_ARGS) }
         method(P, "toLocaleString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "datetime") } }
         method(P, "toLocaleDateString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "date") } }
         method(P, "toLocaleTimeString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "time") } }
@@ -201,7 +201,7 @@ object DateBuiltins {
             val hint = a.arg(0)
             val order = when (hint) { "string", "default" -> listOf("toString", "valueOf"); "number" -> listOf("valueOf", "toString"); else -> throw typeError("Invalid hint: ${JS.toStringSafe(hint)}") }
             var res: Any? = null
-            for (m in order) { val f = t.get(m, t); if (JS.isCallable(f)) { val v = call(f, t, emptyArray()); if (v !is JSObject) { res = v; break } } }
+            for (m in order) { val f = t.get(m, t); if (JS.isCallable(f)) { val v = call(f, t, NO_ARGS); if (v !is JSObject) { res = v; break } } }
             res ?: throw typeError("Cannot convert object to primitive value")
         }
         P.props[symToPrimitive]!!.flags = PC
