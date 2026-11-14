@@ -253,5 +253,60 @@
     },
   });
 
+  // ---------------------------------------------------------------- <video>, <audio>, new Audio(): the surface, without playback
+  // Like a browser that can decode nothing: canPlayType() says "", play() rejects with NotSupportedError, the element never leaves
+  // readyState 0 and `error` is MEDIA_ERR_SRC_NOT_SUPPORTED once it has a source. No events fire. Detection code (autoplay checks
+  // in ad libraries, players choosing a fallback) gets the answers such a browser gives. The elements share one prototype here, so
+  // each member answers only for video/audio and reads as undefined on other elements.
+  if (g.Element && g.HTMLMediaElement) {
+    const EP = g.Element.prototype, MEDIA = g.HTMLMediaElement;
+    const isMedia = (o) => o instanceof MEDIA;
+    const states = new WeakMap();
+    const st = (el) => { let s = states.get(el); if (!s) states.set(el, s = { time: 0, volume: 1, muted: el.hasAttribute('muted'), rate: 1, defRate: 1, srcObject: null }); return s; };
+    const hasSource = (el) => { if (el.getAttribute('src')) return true; for (const c of el.children) if (c.localName === 'source' && c.getAttribute('src')) return true; return false; };
+    // a member the DOM bindings already give other elements (`currentSrc` of an img) stays theirs there
+    const prop = (name, get, set) => { const prev = Object.getOwnPropertyDescriptor(EP, name); return Object.defineProperty(EP, name, {
+      get() { return isMedia(this) ? get(this, st(this)) : prev && prev.get ? prev.get.call(this) : undefined; },
+      set(v) { if (isMedia(this) && set) set(this, st(this), v); else if (prev && prev.set) prev.set.call(this, v); else Object.defineProperty(this, name, { value: v, writable: true, configurable: true, enumerable: true }); },
+      configurable: true, enumerable: false }); };
+    const method = (name, fn) => Object.defineProperty(EP, name, {
+      get() { return isMedia(this) ? fn : undefined; },
+      set(v) { Object.defineProperty(this, name, { value: v, writable: true, configurable: true, enumerable: true }); },
+      configurable: true, enumerable: false });
+    class MediaError { constructor(code, message) { this.code = code; this.message = message; } }
+    Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
+    const noRanges = () => ({ length: 0, start() { throw new DOMException('The index provided is greater than or equal to the maximum bound.', 'IndexSizeError'); }, end() { throw new DOMException('The index provided is greater than or equal to the maximum bound.', 'IndexSizeError'); } });
+    const flag = (name, attr = name.toLowerCase()) => prop(name, (el) => el.hasAttribute(attr), (el, s, v) => { if (v) el.setAttribute(attr, ''); else el.removeAttribute(attr); });
+    const str = (name, attr = name.toLowerCase()) => prop(name, (el) => el.getAttribute(attr) || '', (el, s, v) => el.setAttribute(attr, String(v)));
+    flag('autoplay'); flag('loop'); flag('controls'); flag('defaultMuted', 'muted'); flag('disableRemotePlayback');
+    str('preload');
+    prop('poster', (el) => el.localName === 'video' ? (el.getAttribute('poster') || '') : undefined, (el, s, v) => el.setAttribute('poster', String(v)));
+    prop('paused', () => true); prop('ended', () => false); prop('seeking', () => false);
+    prop('readyState', () => 0); prop('networkState', (el) => hasSource(el) ? 3 : 0);
+    prop('duration', () => NaN); prop('currentSrc', () => '');
+    prop('videoWidth', (el) => el.localName === 'video' ? 0 : undefined); prop('videoHeight', (el) => el.localName === 'video' ? 0 : undefined);
+    prop('error', (el) => hasSource(el) ? new MediaError(4, 'MEDIA_ELEMENT_ERROR: Format error') : null);
+    prop('currentTime', (el, s) => s.time, (el, s, v) => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'HTMLMediaElement': The provided double value is non-finite."); s.time = v; });
+    prop('volume', (el, s) => s.volume, (el, s, v) => { v = Number(v); if (!(v >= 0 && v <= 1)) throw new DOMException("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" + v + ') is outside the range [0, 1].', 'IndexSizeError'); s.volume = v; });
+    prop('muted', (el, s) => s.muted, (el, s, v) => { s.muted = !!v; });
+    prop('playbackRate', (el, s) => s.rate, (el, s, v) => { s.rate = Number(v); });
+    prop('defaultPlaybackRate', (el, s) => s.defRate, (el, s, v) => { s.defRate = Number(v); });
+    prop('preservesPitch', () => true, () => {});
+    prop('srcObject', (el, s) => s.srcObject, (el, s, v) => { s.srcObject = v; });
+    prop('mediaKeys', () => null);
+    prop('buffered', noRanges); prop('seekable', noRanges); prop('played', noRanges);
+    prop('textTracks', () => ({ length: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} }));
+    method('canPlayType', function canPlayType() { return ''; });
+    method('play', function play() { return Promise.reject(new DOMException(hasSource(this) ? 'Failed to load because no supported source was found.' : 'The element has no supported sources.', 'NotSupportedError')); });
+    method('pause', function pause() {});
+    method('load', function load() { const s = st(this); s.time = 0; });
+    method('fastSeek', function fastSeek(t) { st(this).time = Number(t); });
+    method('addTextTrack', function addTextTrack() { return { mode: 'disabled', cues: null, addCue() {}, removeCue() {} }; });
+    Object.assign(MEDIA, { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 });
+    function Audio(src) { const a = g.document.createElement('audio'); a.setAttribute('preload', 'auto'); if (src !== undefined) a.setAttribute('src', String(src)); return a; }
+    Audio.prototype = g.HTMLAudioElement ? g.HTMLAudioElement.prototype : EP;
+    def(g, { MediaError, Audio });
+  }
+
   def(g, { DOMException, TextEncoder, TextDecoder, Blob, File, Headers, FormData, AbortSignal, AbortController, Request, Response, ProgressEvent, XMLHttpRequest, fetch: fetchImpl });
 })(globalThis);
