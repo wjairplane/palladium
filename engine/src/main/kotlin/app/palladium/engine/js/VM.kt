@@ -263,6 +263,7 @@ class VM(val realm: Realm) {
         while (true) {
             if (++steps and 0xFFFF == 0) { interruptCheck?.let { if (it()) { f.pc = pc; throw realm.makeException(realm.errorProto, "Script execution interrupted") } } }
             val op = code[pc++]
+            if (OP_PROFILE) OpProfile.count(op)
             when (op) {
                 Op.NOP -> {}
                 Op.PUSH_UNDEF -> f.push(Undefined)
@@ -297,6 +298,7 @@ class VM(val realm: Realm) {
                     else args = arrayFromList(f.stack[--f.sp])
                     val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
                     f.pc = pc
+                    if (OP_PROFILE) { if (fn is Closure) { OpProfile.calls[0]++; OpProfile.calls[4] += args.size.toLong() } else if (fn is NativeFunction) { OpProfile.calls[1]++; OpProfile.natives.merge(fn.debugName(), 1L, Long::plus) } else if (fn is BoundFunction) OpProfile.calls[2]++ else OpProfile.calls[3]++ }
                     if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
                         val nf = newFrame(fn, thisV, args, Undefined, reuse = true)
                         nf.caller = f; inlineDepth++; tick()
@@ -479,6 +481,7 @@ class VM(val realm: Realm) {
 
     /** Rarely-executed opcodes, kept out of [loop] so the hot interpreter method stays small enough for the JIT. Returns the new pc. */
     private fun coldOp(op: Int, f: Frame, pc0: Int): Int {
+        if (OP_PROFILE) OpProfile.cold++
         var pc = pc0
         val code = f.code.code
         val consts = f.code.consts
@@ -692,7 +695,7 @@ class VM(val realm: Realm) {
 
     // ---- property access
     fun getProp(o: Any?, key: Any): Any? = when (o) {
-        is JSObject -> o.get(key, o)
+        is JSObject -> { if (OP_PROFILE) { var x: JSObject? = o; var d = 0; while (x != null && x.getOwnProperty(key) == null) { x = x.proto; d++ }; OpProfile.props[if (x == null) 3 else minOf(d, 2)]++ }; o.get(key, o) }
         is String -> if (key == "length") o.length.toDouble() else { val i = JS.arrayIndex(key); if (i >= 0 && i < o.length) o[i].toString() else realm.stringProto.get(key, o) }
         is Double, is Int -> realm.numberProto.get(key, o)
         is Boolean -> realm.booleanProto.get(key, o)

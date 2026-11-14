@@ -77,3 +77,27 @@ class FunctionCode(
 /** A tagged template's strings; its template object is made once per realm and kept by the realm ([Realm.templateObject]): compiled code is shared between pages ([CompiledScripts]) and must not point at a page's realm. */
 class TemplateSite(val cooked: List<String?>, val raw: List<String>)
 class RegexSite(val pattern: String, val flags: String)
+
+/**
+ * Opcode histogram of the interpreter loop. [OP_PROFILE] is a compile-time constant: flip it to true and rebuild to profile (a dump of the
+ * counts goes to stderr at exit); with false the branch in [VM.loop] is removed by the compiler, so the shipped loop pays nothing.
+ */
+const val OP_PROFILE = false
+object OpProfile {
+    @JvmField val counts = LongArray(256)
+    @JvmField var cold = 0L
+    @JvmField var calls = LongArray(8)   // 0 closure inline, 1 native, 2 bound, 3 other; 4 args total for closure calls
+    @JvmField var props = LongArray(8)   // 0 get own hit, 1 get proto hit depth 1, 2 depth 2+, 3 miss, 4 set existing, 5 set new, 6 get on primitive
+    @JvmField val natives = HashMap<String, Long>()
+    fun count(op: Int) { counts[op]++ }
+    init { if (OP_PROFILE) Runtime.getRuntime().addShutdownHook(Thread { dump() }) }
+    fun dump() {
+        val names = Op::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }.associate { it.getInt(null) to it.name }
+        val total = counts.sum()
+        System.err.println("---- opcode histogram: $total ops, cold-dispatched $cold")
+        counts.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(45).forEach { System.err.println("%5.1f%% %12d %s".format(it.value * 100.0 / total, it.value, names[it.index] ?: it.index)) }
+        natives.entries.sortedByDescending { it.value }.take(25).forEach { System.err.println("native %9d %s".format(it.value, it.key)) }
+        System.err.println("calls: closure=${calls[0]} native=${calls[1]} bound=${calls[2]} other=${calls[3]} closureArgs=${calls[4]}")
+        System.err.println("props: getOwn=${props[0]} getProto1=${props[1]} getProto2+=${props[2]} getMiss=${props[3]} setExisting=${props[4]} setNew=${props[5]} getPrimitive=${props[6]}")
+    }
+}
