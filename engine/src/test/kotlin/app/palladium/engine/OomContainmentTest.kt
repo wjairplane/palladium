@@ -33,7 +33,9 @@ class OomContainmentTest {
         try { return body(n) } finally { Thread.setDefaultUncaughtExceptionHandler(prev) }
     }
 
-    private fun resetProfiler() { Profiler.enabled = false; Profiler.tickHook = null; Profiler.forceTight = null; Profiler.samplerFailures = 0 }
+    private fun resetProfiler() = Profiler.resetForTests()
+
+    @BeforeTest fun cleanProfilerBefore() = resetProfiler()
 
     @Test fun profilerSurvivesAnOutOfMemoryErrorWhileSampling() = counting { uncaught ->
         try {

@@ -36,6 +36,9 @@ object Profiler {
     @Volatile internal var forceTight: Boolean? = null
     internal fun memoryTight() = forceTight ?: Memory.underPressure()
 
+    /** Tests only: forget the process-wide state (failures, forced heap state, the pending notice, the hook). */
+    internal fun resetForTests() { enabled = false; tickHook = null; forceTight = null; samplerFailures = 0; notice = null }
+
     /** A line for the next [end] to hand out: the sampler has no log of its own. */
     @Volatile private var notice: String? = null
 
@@ -125,11 +128,13 @@ object Profiler {
             }
         } catch (e: InterruptedException) {
         } catch (e: Throwable) {
-            samplerFailures++
+            // the failure count is published last: whoever sees it may then rely on the notice and the cleanup being in place
+            val failures = samplerFailures + 1
             dropSamples()
             threads.clear()
             synchronized(lock) { sampler = null }
-            notice = "profiler: stopped after ${e.javaClass.simpleName}" + if (samplerFailures >= 2) ", off for this process" else ""
+            notice = "profiler: stopped after ${e.javaClass.simpleName}" + if (failures >= 2) ", off for this process" else ""
+            samplerFailures = failures
         }
     }
 
