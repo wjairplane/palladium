@@ -93,6 +93,11 @@ object LoadProfile {
         }
         if (System.getenv("PROFILE_FONTS") == "0") app.palladium.engine.page.Page.webFontsDefault = false
         tab = Tab(platform, http, listener)
+        // PROFILE_HIDE="atMs:forMs": the page is hidden (the app is paused) at atMs after the start for forMs, then shown again, as when the user switches apps
+        System.getenv("PROFILE_HIDE")?.let { spec ->
+            val at = spec.substringBefore(':').toLong(); val len = spec.substringAfter(':').toLong()
+            Thread { try { Thread.sleep(at); tab.visible = false; platform.log("harness: page hidden"); Thread.sleep(len); tab.visible = true; platform.log("harness: page visible") } catch (e: Throwable) {} }.also { it.isDaemon = true; it.start() }
+        }
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
         // sampling profiler: stack of the engine threads every 5 ms
@@ -232,7 +237,7 @@ object LoadProfile {
             System.err.println("---- images: $shownN of $total <img> would draw; ${p.images.size} URLs requested, ${p.images.values.count { it is app.palladium.engine.layout.ImageInfo }} decoded")
         }
         System.getenv("PROFILE_PNG")?.let { f ->
-            val sc = p.initialScale; val hh = minOf(8000.0, p.contentHeight * sc).toInt().coerceAtLeast(100)
+            val sc = p.initialScale; val hh = minOf(System.getenv("PROFILE_PNG_H")?.toDoubleOrNull() ?: 8000.0, p.contentHeight * sc).toInt().coerceAtLeast(100)   // PROFILE_PNG_H: a shorter picture (a 512 MB heap cannot hold the 8000 px one)
             val im = BufferedImage(dw.toInt(), hh, BufferedImage.TYPE_INT_ARGB); val g2 = im.createGraphics(); val gfx = AwtGfx(g2, im.width, im.height)
             gfx.save(); gfx.concat(sc, 0.0, 0.0, sc, 0.0, 0.0); p.paint(gfx, PaintOptions(0.0, 0.0, p.layoutWidth, hh / sc)); gfx.restore()
             javax.imageio.ImageIO.write(im, "png", java.io.File(f))

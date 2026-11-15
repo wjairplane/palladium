@@ -50,3 +50,17 @@ nytimes.com resets `--hp-grid-gap` on every grid cell with `--hp-grid-gap: initi
 ## Replay fidelity
 - `Snapshot` (desktop replay) now answers every CORS preflight (`OPTIONS`) itself: responses were keyed by URL only, so a recorded preflight and its GET shared one entry and replayed GraphQL requests failed with `CORS preflight failed`.
 - Replays and live loads need 25-30 s before the whole page has hydrated on this machine (script thread time); the PNG must be taken late (`LoadProfile <url> 1385 30`).
+
+## 2026-11-15: tablet shows the skeleton again (no masthead, "Today's Paper" in the box corner): hiding the page killed React mid-render
+Device log: `timer: script ran too long (at Du < Eu < mu, vendor-u8E3U9GY.js:8) [2530 ms]` and `slow event: 2501 ms`, then skeleton for good, also after the page was shown again. Desktop mode is off on the tablet, so the UA is `HttpClient.userAgent` (the Android one), which is what `LoadProfile` sends.
+
+What I checked (snapshot recorded live today, replayed with `PROFILE_THROTTLE=4`, 1385 px, web fonts on, `-Xmx512m` and `-Xmx3g`):
+- Slower CPU alone is not it: at throttle 4 (3 GB heap) the lead grid, masthead and nav appear (hydration finishes ~75 s after the load); at 512 MB it is slower still (GC: 320 collections, the memory guard drops caches three times) but it also finishes (~100 s) without any `ran too long`. The load deadline passing ("scripts go on") is normal.
+- The 20 s cap (`Page.longTaskCapMs`) is not what cut the device's task: the cut came at the budget (2.5 s), i.e. the extender said no at its first call.
+- The extender (`ScriptRunner.extender`) refuses when the page is not visible. Hiding the page (`Tab.visible = false`, what `MainActivity.onPause` does) while a callback is past its budget therefore ends it at once. New harness switch `PROFILE_HIDE=atMs:forMs` reproduces it: hide for 3 s at 43.5 s (throttle 4): `timer: script ran too long [2514 ms]` / `slow timer: 2514 ms`, the same pair as on the device, and the page stays skeleton forever (PNG `hideb43500-top.png`). Hide at 41.5 s: same with an `import()` task.
+- Why it never recovers: ending a task by exception skips React's bookkeeping. `renderRootSync` sets `executionContext |= RenderContext` and restores it after the loop, not in a `finally`; the engine's termination runs `finally` blocks but no `catch`, and the restore is neither, so every later `performConcurrentWorkOnRoot` throws "Should not already be working". Any kill inside React's render or commit is permanent for that page.
+
+Fix: a task that outruns its budget while the page is hidden is parked where it is (`Thread.sleep` in the extender, 100 ms steps) until the page is visible again, and the hidden time is not counted against the 20 s cap. It still ends at once if the page is stopped or closed. Log line: `js: <task>: paused while the page is hidden`. Tests (`LongTasksTest`): a callback past its budget survives a hide longer than the cap and finishes after the show; a parked callback ends when the page is stopped.
+Result: the same PROFILE_HIDE run with the fix keeps hydrating and shows masthead, nav, lead grid (`fix43500-top.png`).
+
+Not done: a real runaway on a visible page still ends at the 20 s cap and leaves React stuck (no way to tell it from slow work); a kill inside React could be repaired by reloading the page, not attempted.

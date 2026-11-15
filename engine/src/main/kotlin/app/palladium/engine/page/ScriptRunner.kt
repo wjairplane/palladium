@@ -379,16 +379,35 @@ class ScriptRunner(private val page: Page) {
     }
 
     /**
-     * What happens when a callback's budget runs out on a live page that is visible: it goes on, 50 ms at a time, until [Page.longTaskCapMs].
-     * The budget is for runaways, and a slow phone takes seconds over work a desktop does in a few hundred ms: React 18's default-priority
-     * renders (hydration included) are synchronous, one callback that cannot yield, and ending it mid-way leaves a half-built page and
-     * React's scheduler stuck. Nothing but this callback waits (the UI thread never waits on scripts; a tap skips the page's handlers
-     * while it runs). No sign tells a loop from such work, so the cap is all that is left of the protection.
+     * What happens when a callback's budget runs out on a live page: it goes on, 50 ms at a time, until [Page.longTaskCapMs] of time
+     * the page was visible. The budget is for runaways, and a slow phone takes seconds over work a desktop does in a few hundred ms:
+     * React 18's default-priority renders (hydration included) are synchronous, one callback that cannot yield, and ending it mid-way
+     * leaves a half-built page and React stuck for good (its render loop sets `executionContext` without a `finally`, so every later
+     * render throws "Should not already be working"). Nothing but this callback waits (the UI thread never waits on scripts; a tap
+     * skips the page's handlers while it runs). No sign tells a loop from such work, so the cap is all that is left of the protection.
+     *
+     * A page that is hidden meanwhile (the user switched apps, the screen went off) is not a runaway: the callback is parked
+     * where it is until the page is shown again, and the hidden time does not count towards the cap. Ending it there left NYT's
+     * skeleton on the screen for good (the tablet's log: "timer: script ran too long ... [2530 ms]" at the moment the page was hidden).
      */
-    private fun extender(t0: Long): (Realm) -> Boolean = { rr ->
-        val now = System.nanoTime()
-        if (stopped || !visible || rr.interrupted || now - t0 > Page.longTaskCapMs * 1_000_000L) false
-        else { rr.deadlineNanos = now + 50_000_000L; true }
+    private fun extender(start: Long): (Realm) -> Boolean {
+        var t0 = start
+        return fun(rr: Realm): Boolean {
+            if (stopped || rr.interrupted) return false
+            if (!visible) {
+                val w0 = System.nanoTime()
+                page.platform.log("js: $task: paused while the page is hidden")
+                while (!visible && !stopped && !rr.interrupted) {
+                    try { Thread.sleep(100) } catch (e: InterruptedException) { return false }
+                }
+                if (stopped || rr.interrupted) return false
+                t0 += System.nanoTime() - w0
+            }
+            val now = System.nanoTime()
+            if (now - t0 > Page.longTaskCapMs * 1_000_000L) return false
+            rr.deadlineNanos = now + 50_000_000L
+            return true
+        }
     }
 
     private fun engineFault(e: Throwable) { if (!stopped) logError("js: engine error in $task: ${describeFault(e)}") }

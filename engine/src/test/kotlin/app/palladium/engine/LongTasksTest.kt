@@ -73,4 +73,27 @@ class LongTasksTest {
         val p = live("setTimeout(function () { try { while (true) {} } finally { while (true) {} } }, 10); setTimeout(function () { document.getElementById('n').textContent = 'alive' }, 700)", budgetMs = 300)
         waitUntil("the second timer", 10_000) { n(p) == "alive" }
     }
+
+    @Test fun aPageHiddenWhileACallbackRunsParksItInsteadOfEndingIt() {
+        Page.longTaskCapMs = 600   // the hidden time must not count: the page stays hidden for longer than the cap
+        val p = live("$spin setTimeout(function () { console.log('started'); spin(900); document.getElementById('n').textContent = 'finished' }, 1000)", budgetMs = 300)   // after the load, which ends the page's own virtual-time run
+        waitUntil("the callback") { logs.any { "started" in it } }
+        p.setScriptsVisible(false)
+        waitUntil("the callback to park") { logs.any { "paused while the page is hidden" in it } }
+        Thread.sleep(1300)
+        assertTrue(logs.none { "ran too long" in it }, logs.toString())
+        p.setScriptsVisible(true)
+        waitUntil("the callback to finish") { n(p) == "finished" }
+        assertTrue(logs.none { "ran too long" in it }, logs.toString())
+    }
+
+    @Test fun aParkedCallbackEndsWhenThePageIsStopped() {
+        val p = live("setTimeout(function () { console.log('started'); while (true) {} }, 1000); setTimeout(function () { document.getElementById('n').textContent = 'later' }, 1050)", budgetMs = 300)
+        waitUntil("the callback") { logs.any { "started" in it } }
+        p.setScriptsVisible(false)
+        waitUntil("the callback to park") { logs.any { "paused while the page is hidden" in it } }
+        p.stopScripts()
+        Thread.sleep(400)
+        assertEquals("0", n(p))   // stopped: nothing runs any more, and shutdown does not hang on the parked thread
+    }
 }
