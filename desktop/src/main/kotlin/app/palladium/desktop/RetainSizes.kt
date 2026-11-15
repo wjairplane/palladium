@@ -36,6 +36,7 @@ object RetainSizes {
     fun report(root: Any, depth: Int = 4, top: Int = 30) {
         val labels = System.getenv("SOAK_JSLABELS") == "1"
         val owner = IdentityHashMap<Any, String>(); val byOwner = HashMap<String, Long>(); val ownerCount = HashMap<String, Int>()
+        val strCount = HashMap<String, Int>(); var strN = 0; var strBytes = 0L
         val srcSeen = IdentityHashMap<Any, Boolean>(); var srcBytes = 0L; var srcFns = 0; var srcDistinct = 0L
         val seen = IdentityHashMap<Any, Boolean>()
         val chainOf = IdentityHashMap<Any, String>()
@@ -53,6 +54,7 @@ object RetainSizes {
             val fs = if (c.isArray) emptyList() else fieldsOf(c)
             val sz = shallow(o, fs); total += sz
             byChain.merge(chain, sz, Long::plus); byClass.merge(c.simpleName.ifEmpty { c.name }, sz, Long::plus)
+            if (o is String) { strN++; val len = o.length.toLong(); strBytes += len; strCount.merge(o, 1, Int::plus) }
             if (labels) {
                 val own = jsLabel(o) ?: owner[o] ?: "(not script)"
                 byOwner.merge(own, sz, Long::plus); if (jsLabel(o) != null) ownerCount.merge(own, 1, Int::plus)
@@ -65,6 +67,12 @@ object RetainSizes {
         }
         println("retained from ${root.javaClass.simpleName}: ${total shr 20} MB in ${seen.size} objects")
         println("  by chain:"); byChain.entries.sortedByDescending { it.value }.take(top).forEach { println("    ${it.value shr 20} MB  ${it.key}") }
+        run {
+            var distinct = 0L; var dupBytes = 0L; var dupObjs = 0L
+            for ((k, n) in strCount) { distinct += k.length; dupBytes += (n - 1).toLong() * k.length; dupObjs += n - 1 }
+            println("  strings: $strN objects, ${strBytes shr 20} MB of chars, ${strCount.size} distinct values (${distinct shr 20} MB); duplicates would save about ${dupBytes shr 20} MB of chars and $dupObjs objects (~${dupObjs * 24 shr 20} MB of String headers)")
+            strCount.entries.sortedByDescending { (it.value - 1).toLong() * it.key.length }.take(12).forEach { println("    x${it.value} len ${it.key.length}: ${it.key.take(50).replace('\n', ' ')}") }
+        }
         if (labels) {
             println("  by JS owner (an object, its slots and what only it reached; count of such objects):")
             byOwner.entries.sortedByDescending { it.value }.take(top).forEach { println("    ${it.value shr 20} MB  ${it.key}  x${ownerCount[it.key] ?: 0}") }

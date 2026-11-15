@@ -9,7 +9,7 @@ import java.util.IdentityHashMap
  * --add-opens java.base/java.util=ALL-UNNAMED (and java.util.concurrent, java.lang, java.lang.ref, java.util.concurrent.atomic).
  */
 object RefPath {
-    fun find(extraRoots: List<Pair<String, Any?>>, isTarget: (Any) -> Boolean, limit: Int = 3_000_000): List<String>? {
+    fun find(extraRoots: List<Pair<String, Any?>>, isTarget: (Any) -> Boolean, limit: Int = 3_000_000, skipVia: Set<String> = emptySet()): List<String>? {
         val seen = IdentityHashMap<Any, Boolean>()
         val parent = IdentityHashMap<Any, Pair<Any?, String>>()
         val queue = ArrayDeque<Any>()
@@ -34,7 +34,7 @@ object RefPath {
                 for (f in k.declaredFields) {
                     if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
                     if (f.declaringClass == java.lang.ref.Reference::class.java && f.name == "referent") continue   // weak references don't keep their target
-                    try { f.isAccessible = true; push(f.get(o), o, "." + k.simpleName + "." + f.name) } catch (e: Throwable) {}
+                    try { f.isAccessible = true; val via = "." + k.simpleName + "." + f.name; if (via !in skipVia) push(f.get(o), o, via) } catch (e: Throwable) {}
                 }
                 k = k.superclass
             }

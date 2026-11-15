@@ -98,7 +98,7 @@ class Lexer(val src: String) {
         // a plain ASCII name (nearly all of them): one substring, no builder
         val s0 = pos; var p = pos
         while (p < src.length) { val c = src[p]; if ((c in 'a'..'z') || (c in 'A'..'Z') || c == '_' || c == '$' || (p > s0 && c in '0'..'9')) p++ else break }
-        if (p > s0 && (p >= src.length || (src[p] != '\\' && src[p].code < 128))) { pos = p; return src.substring(s0, p) to false }
+        if (p > s0 && (p >= src.length || (src[p] != '\\' && src[p].code < 128))) { pos = p; return app.palladium.engine.page.Intern.of(src.substring(s0, p)) to false }
         val sb = StringBuilder(); var esc = false
         while (pos < src.length) {
             val c = src[pos]
@@ -186,7 +186,7 @@ class Lexer(val src: String) {
             if (c == '\n' || c == '\r') error("Unterminated string")
             sb.append(c); pos++
         }
-        return sb.toString()
+        return app.palladium.engine.page.Intern.of(sb.toString())
     }
 
     /** Parse an escape after the backslash; returns null for invalid escapes (templates). */

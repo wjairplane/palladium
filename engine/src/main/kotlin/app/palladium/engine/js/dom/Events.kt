@@ -31,7 +31,14 @@ private class Listener(val type: String, val cb: Any?, val capture: Boolean, val
 
 /** EventTarget machinery (listeners, capture/target/bubble dispatch) plus the Event constructors. */
 class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
-    private val listeners = IdentityHashMap<JSObject, ArrayList<Listener>>()
+    /**
+     * An object's listeners live on the object itself (in its private-elements table, under a key no script can name), not in a table of
+     * the hub: a hub-wide map held every node that ever got a listener, removed from the page or not, and through the `__reactFiber$`
+     * property of its wrapper whole detached React trees (NYT grew by about 7 MB a second this way).
+     */
+    private val listenersKey = PrivateKey("eventListeners")
+    @Suppress("UNCHECKED_CAST") private fun listenersOf(o: JSObject): ArrayList<Listener>? = o.privates?.get(listenersKey)?.value as ArrayList<Listener>?
+    private fun listenersFor(o: JSObject): ArrayList<Listener> = listenersOf(o) ?: ArrayList<Listener>().also { l -> (o.privates ?: HashMap<PrivateKey, Prop>().also { o.privates = it })[listenersKey] = Prop(l, PW) }
     private val protos = HashMap<String, JSObject>()
 
     fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event", composed: Boolean = false): EventObj =
@@ -128,10 +135,10 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
 
     private fun invoke(o: JSObject, ev: EventObj, capture: Boolean?) {
         ev.currentTarget = o
-        val ls = listeners[o]?.filter { it.type == ev.type && !it.removed && (capture == null || it.capture == capture) } ?: emptyList()
+        val ls = listenersOf(o)?.filter { it.type == ev.type && !it.removed && (capture == null || it.capture == capture) } ?: emptyList()
         for (l in ls) {
             if (l.removed) continue
-            if (l.once) { l.removed = true; listeners[o]?.remove(l) }
+            if (l.once) { l.removed = true; listenersOf(o)?.remove(l) }
             call(o, l.cb, ev)
             if (ev.stoppedNow) return
         }
@@ -197,7 +204,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
             if (cb is JSObject) {
                 val o = targetOf(t); val type = JS.toStringSafe(a.arg(0))
                 val capture = if (a.arg(2) is JSObject) optBool(a.arg(2), "capture") else JS.toBoolean(a.arg(2))
-                val list = listeners.getOrPut(o) { ArrayList() }
+                val list = listenersFor(o)
                 if (list.none { it.type == type && it.cb === cb && it.capture == capture }) list.add(Listener(type, cb, capture, optBool(a.arg(2), "once")))
             }
             Undefined
@@ -205,7 +212,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         method(holder, "removeEventListener", 2) { t, a, _ ->
             val o = targetOf(t); val type = JS.toStringSafe(a.arg(0))
             val capture = if (a.arg(2) is JSObject) optBool(a.arg(2), "capture") else JS.toBoolean(a.arg(2))
-            listeners[o]?.firstOrNull { it.type == type && it.cb === a.arg(1) && it.capture == capture }?.let { it.removed = true; listeners[o]?.remove(it) }
+            listenersOf(o)?.firstOrNull { it.type == type && it.cb === a.arg(1) && it.capture == capture }?.let { it.removed = true; listenersOf(o)?.remove(it) }
             Undefined
         }
         method(holder, "dispatchEvent", 1) { t, a, _ ->

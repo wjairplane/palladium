@@ -371,6 +371,7 @@ class ScriptRunner(private val page: Page) {
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
             finally {
                 r.clearBudget(); r.extender = prevExtender; Realm.leave(prev); task = prevTask; inGuarded--
+                if (inGuarded == 0) try { r.vm.scrubPools() } catch (e: Throwable) {}   // stale references in pooled frames would keep detached trees alive
                 val ms = (System.nanoTime() - t0) / 1_000_000   // a callback that got through but took a large part of its budget (React's synchronous renders), so a near miss shows in the log too
                 if (ms >= SLOW_CALLBACK_MS && !what.contains('/') && ++nSlowCallbacks <= MAX_SLOW_LINES && !stopped) page.platform.log("js: slow $what: $ms ms (${layoutBridge.layouts - l0} forced layouts)")
             }
@@ -1059,6 +1060,9 @@ class ScriptRunner(private val page: Page) {
             val id = nextId++
             pending.add(id); hasPending = true
             timers.add(Timer(id, time() + delay, seq++, fn, if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray(), if (repeat) maxOf(delay, 4L) else null, level))
+            // a cleared timer stays in the queue until its time (only the head is dropped): code that re-arms a long timeout on every event
+            // (idle and debounce timers) would pile up closures, each with the scope it captured, for minutes
+            if (timers.size > 512 && timers.size > 3 * pending.size) timers.removeIf { it.id !in pending }
             id.toDouble()
         }
         fun clear(a: Array<Any?>) { if (a.arg(0) is Double) pending.remove(JS.toNumber(a.arg(0)).toInt()); hasPending = pending.isNotEmpty() }

@@ -152,6 +152,14 @@ class VM(val realm: Realm) {
         if (f.scopeDepth != 0) f.scopeDepth = 0
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
     }
+    /**
+     * Clears the stale operand-stack entries of the pooled frames. [release] leaves them (they are never read before the frame is reused), but
+     * a pooled frame can wait a long time, and what it still points to (React's reconciler leaves fibers there) keeps whole detached trees alive.
+     * The page's script runner calls this when a task ends.
+     */
+    fun scrubPools() {
+        for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); f = f.next } }
+    }
     private fun takeFrame(fn: Closure): Frame {
         val n = fn.code.nRegs
         if (n < POOL_REGS) {

@@ -160,7 +160,7 @@ object CssParser {
                 if (bang >= 0) { important = true; value = value.substring(0, bang).trim() }
                 val prop = head.trim()
                 if (prop.isEmpty()) continue
-                out.add(Declaration(if (prop.startsWith("--")) prop else prop.lowercase(), value, important))
+                out.add(Declaration(app.palladium.engine.page.Intern.of(if (prop.startsWith("--")) prop else prop.lowercase()), app.palladium.engine.page.Intern.of(value), important))
             }
             return out
         }

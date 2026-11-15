@@ -30,7 +30,7 @@ object Memory {
     fun underPressure(): Boolean = usedMb() > maxMb() * PRESSURE
 
     /** Caches that belong to no page: the compiled scripts and the text-pieces cache shared by all pages. */
-    fun dropShared() { CompiledScripts.clear(); app.palladium.engine.paint.SvgCache.clear(); app.palladium.engine.layout.TextUtil.clearCache() }
+    fun dropShared() { Intern.clear(); CompiledScripts.clear(); app.palladium.engine.paint.SvgCache.clear(); app.palladium.engine.layout.TextUtil.clearCache() }
 
     /**
      * Called after a layout of [page]. Returns without doing anything below [PRESSURE] (and at most once per 5 s). Above it: drop the

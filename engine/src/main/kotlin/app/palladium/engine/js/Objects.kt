@@ -6,10 +6,18 @@ const val PC = 4
 const val PWEC = 7
 const val PWC = 5
 
+/** The getter and setter of an accessor property, kept apart so that the millions of data properties of a big page don't each carry two empty fields. */
+class Accessor(@JvmField var get: Any?, @JvmField var set: Any?)
+
 class Prop(@JvmField var value: Any?, @JvmField var flags: Int) {
-    @JvmField var getter: Any? = null
-    @JvmField var setter: Any? = null
-    val isAccessor get() = getter != null || setter != null || (flags and 8) != 0
+    @JvmField var acc: Accessor? = null
+    var getter: Any?
+        get() = acc?.get
+        set(v) { val a = acc; if (a != null) { a.get = v; if (v == null && a.set == null) acc = null } else if (v != null) acc = Accessor(v, null) }
+    var setter: Any?
+        get() = acc?.set
+        set(v) { val a = acc; if (a != null) { a.set = v; if (v == null && a.get == null) acc = null } else if (v != null) acc = Accessor(null, v) }
+    val isAccessor get() = acc != null || (flags and 8) != 0
     val writable get() = flags and PW != 0
     val enumerable get() = flags and PE != 0
     val configurable get() = flags and PC != 0

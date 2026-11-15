@@ -48,6 +48,52 @@ object MemSoak {
         "timers ${(f("timers") as Collection<*>).size}, pending ids ${(f("pending") as Collection<*>).size}, frames ${(f("frames") as Collection<*>).size}, held ${(f("held") as Collection<*>).size}, soon ${(f("soon") as Collection<*>).size}, dynQueue ${(f("dynQueue") as Collection<*>).size}"
     } catch (e: Throwable) { "counts: $e" }
 
+    private fun ctorName(o: app.palladium.engine.js.JSObject) = ((o.proto?.ownProp("constructor")?.value as? app.palladium.engine.js.JSObject)?.ownProp("name")?.value as? String)
+    private fun brief(v: Any?): String = when (v) {
+        is String -> "\"" + v.take(60) + "\""
+        is app.palladium.engine.js.JSArray -> "Array(${v.length})"
+        is app.palladium.engine.js.Closure -> "fn " + v.code.name
+        is app.palladium.engine.js.JSObject -> (ctorName(v) ?: v.className)
+        else -> v.toString().take(40)
+    }
+    /** SOAK_JSFIND=<constructor name>: the first script object built by that constructor (and the path to it): its keys and values, and the constructor's source. */
+    private fun jsFind(p: app.palladium.engine.page.Page, name: String) {
+        var hit: app.palladium.engine.js.JSObject? = null
+        // "Name:detached": only objects whose stateNode is a DOM node that is no longer in the document
+        val ctor = name.substringBefore(':'); val detached = name.endsWith(":detached")
+        fun detachedNode(o: app.palladium.engine.js.JSObject): Boolean {
+            val sn = o.ownProp("stateNode")?.value ?: return false
+            val f = try { sn.javaClass.getDeclaredField("node").also { it.isAccessible = true }.get(sn) } catch (e: Throwable) { return false }
+            return f is app.palladium.engine.dom.Element && !f.isConnected
+        }
+        val path = RefPath.find(listOf("page" to p), { it is app.palladium.engine.js.JSObject && ctorName(it) == ctor && (!detached || detachedNode(it)) && run { hit = it; true } }, limit = 60_000_000, skipVia = (System.getenv("SOAK_SKIP") ?: "").split(',').filter { it.isNotBlank() }.toSet())
+        println("  jsfind $name: " + (path?.takeLast(30)?.joinToString("\n    ") ?: "none"))
+        val h = hit ?: return
+        val d = h.dict
+        val keys: List<Any> = if (d != null) d.keys.toList() else (0 until h.shape.count).map { h.shape.keys[it]!! }
+        println("  keys: " + keys.take(30).joinToString(", ") { k -> "$k=" + brief(h.ownProp(k)?.value) })
+        (h.proto?.ownProp("constructor")?.value as? app.palladium.engine.js.Closure)?.let { println("  ctor source: " + it.code.source.take(500).replace("\n", " ")) }
+        val pr = h.proto
+        if (pr != null) println("  proto keys: " + ((0 until pr.shape.count).map { pr.shape.keys[it].toString() } + (pr.dict?.keys?.map { it.toString() } ?: emptyList())).take(40).joinToString(", "))
+    }
+
+    /** SOAK_EXPERIMENT=1: what do the module tables hold by themselves? Clears them by reflection (the page is not usable afterwards) and prints the live set between steps. */
+    private fun experiment(p: app.palladium.engine.page.Page, used: () -> Long) {
+        val sr = p.javaClass.getDeclaredField("scripts").also { it.isAccessible = true }.get(p) ?: return
+        fun field(o: Any, n: String): Any? { var k: Class<*>? = o.javaClass; while (k != null) { try { return k.getDeclaredField(n).also { it.isAccessible = true }.get(o) } catch (e: NoSuchFieldException) { k = k.superclass } }; return null }
+        println("  experiment: live ${used()} MB at start")
+        p.http.cache.dropMemory(); println("  experiment: after dropping the HTTP cache's memory copies: live ${used()} MB")
+        app.palladium.engine.js.CompiledScripts.clear(); println("  experiment: after clearing the compiled-script cache: live ${used()} MB")
+        app.palladium.engine.layout.TextUtil.clearCache(); println("  experiment: after clearing the text-piece cache: live ${used()} MB")
+        (field(sr, "modFetches") as? MutableMap<*, *>)?.let { println("    modFetches entries ${it.size}"); it.clear() }
+        println("  experiment: after clearing modFetches: live ${used()} MB")
+        val realm = field(sr, "realm") ?: return
+        val ms = field(realm, "modules"); val map = ms?.let { field(it, "map") } as? Map<*, *>
+        var n = 0
+        map?.values?.forEach { rec -> if (rec != null) { try { val f = rec.javaClass.getDeclaredField("code"); f.isAccessible = true; f.set(rec, null); n++ } catch (e: Throwable) { println("    cannot clear: $e"); return } } }
+        println("  experiment: after dropping the top-level code of $n module records: live ${used()} MB")
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         if (System.getenv("SOAK_FONTS") == "0") app.palladium.engine.page.Page.webFontsDefault = false   // the control: no web fonts
         val url = args[0]; val dw = args.getOrNull(1)?.toDouble() ?: 1385.0; val dh = args.getOrNull(2)?.toDouble() ?: 830.0
@@ -115,12 +161,14 @@ object MemSoak {
                     val el = System.currentTimeMillis() - d0
                     if (el >= nextReport) {
                         nextReport += every
-                        println("  dwell ${el / 1000} s on ${u.take(30)}: live ${used()} MB; timers pending: ${tab.scriptsBusy}; ${runnerCounts(tab.page)}")
+                        println("  dwell ${el / 1000} s on ${u.take(30)}: live ${used()} MB; timers pending: ${tab.scriptsBusy}; ${runnerCounts(tab.page)}; DOM ${tab.page.doc.documentElement?.descendants()?.count()} elements, tree ${tab.page.tree?.boxes?.size} boxes")
                         if (System.getenv("SOAK_HISTO") == "1") ProcessBuilder("jcmd", ProcessHandle.current().pid().toString(), "GC.class_histogram").redirectErrorStream(true).start().inputStream.bufferedReader().readLines().filter { !it.startsWith("Picked up") }.take(16).forEach { println("      $it") }
+                        System.getenv("SOAK_JSFIND")?.let { name -> jsFind(tab.page, name) }
                         System.getenv("SOAK_SIZES_AT_DWELL")?.toIntOrNull()?.let { RetainSizes.report(tab.page, it, 14) }
                     }
                 }
             }
+            if (System.getenv("SOAK_EXPERIMENT") != null) experiment(tab.page, ::used)
             val peakBefore = (rt.totalMemory() - rt.freeMemory()) shr 20
             // scroll through the first screens
             for (k in 0..6) { scrollY = k * 600.0; paint(); Thread.sleep(150) }
@@ -141,6 +189,7 @@ object MemSoak {
                 val out = ProcessBuilder("jcmd", ProcessHandle.current().pid().toString(), "GC.class_histogram").redirectErrorStream(true).start().inputStream.bufferedReader().readLines()
                 out.filter { !it.startsWith("Picked up") }.take(26).forEach { println("    $it") }
             }
+            if (System.getenv("SOAK_JSLOG") == "1") synchronized(logs) { logs.filter { it.startsWith("js:") || it.startsWith("console:") || it.startsWith("scripts:") || it.startsWith("memory:") }.take(60).forEach { println("    " + it.take(400)) } }
             if (System.getenv("SOAK_LOG") == "1") logs.filter { it.startsWith("load:") || it.contains("profile:") || it.contains("scripts:") }.forEach { println("    " + it.take(300)) }
         }
         if (System.getenv("SOAK_SIZES") != null) RetainSizes.report(tab.page, System.getenv("SOAK_SIZES")!!.toIntOrNull() ?: 4)
