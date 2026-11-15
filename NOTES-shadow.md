@@ -12,7 +12,8 @@ Hand-over file: kept current at every commit (done, next, design, known gaps).
 - [x] Step 5 `CSSStyleSheet` constructor (`replace`, `replaceSync`, `insertRule`, `deleteRule`, `cssRules`), `adoptedStyleSheets` on Document and ShadowRoot (one live array each; `push`/`pop`/`shift`/`unshift`/`splice`/`sort`/`reverse`/`fill`/`copyWithin` and assignment tell the engine; `arr[i] = x` and `arr.length = n` are not observed)
 - [x] Step 6 events: path with retargeting, `composed`, `composedPath()` (open and closed roots), `relatedTarget`, UA clicks composed, at-target phases as the modern DOM has them (capture listeners in the capture pass)
 - [x] Step 7 (so far) `Element.hasAttributes/toggleAttribute/get|set|remove|hasAttributeNS`; a function with its own `toString` is converted through it (`JS.toStringSafe`: MDN's l10n returns such functions and Lit printed `function n`). MDN now loads with 0 script errors.
-- [ ] Step 8 "In this article" black box
+- [x] Step 8 "In this article" black box: diagnosed and fixed. Cause: `box-shadow: -2px 0 0 var(--color-border-primary)` on the TOC links (`.reference-toc a`, a 2 px bar at the link's left edge). `Painter` drew the outer shadow's whole shape, also under the transparent border box, so each link became a black block. Outer shadows are now clipped out of the border box (`Painter.outerShadow`; CSS Backgrounds 3). It was a pre-existing paint bug, not related to Shadow DOM; it changes every page with a box-shadow on a transparent box (intended).
+- [x] Also found through MDN once its components rendered: (a) the header's menu sat 380 px too low: the children of a `display: contents` box were built with the contents box's style as parent style, so a child of a grid (here `mdn-user-menu`, now with content) was not blockified into a grid item; (b) `<dialog>` had no API (`open`, `show`, `showModal`, `close`, `returnValue`, `close` event; a modal is fixed and centred by the UA sheet); (c) `select()`/`setSelectionRange()` were missing.
 
 ## Design
 - Tree structure: a `ShadowRoot` has `parent == null`; its `host` is reached through the field. So selectors, `contains`, `descendants()`, `document.querySelector` and the like never cross it; `isConnected`, `getRootNode`, event paths and the flat tree do (`Node.composedParent()`, `treeRoot()`, `composedRoot()`, `Element.deepDescendants()`).
@@ -35,3 +36,7 @@ Hand-over file: kept current at every commit (done, next, design, known gaps).
 
 ## Behaviour changes outside shadow DOM
 - Event dispatch now follows the modern DOM at the target: capture listeners of the target run in the capture pass, the others in the bubble pass (before: all in registration order at the target). A bubbling-less event at the document now reaches nothing above it; `window` is in the path of events at the document or below it (as before).
+
+## MDN known gaps after this (1385 px, replay)
+- The sidebar ad (`mdn-placement-sidebar`) is wider than its column and runs off the right edge; not diagnosed (layout of the ad's shadow content, a live third-party ad: `snap4` has the one drawn when it was recorded).
+- The search modal opens and shows its input; results need `search-index.json` (recorded in the replay); typing is not simulated.

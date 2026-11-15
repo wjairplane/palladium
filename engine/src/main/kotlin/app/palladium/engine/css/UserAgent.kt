@@ -14,6 +14,7 @@ details > summary:first-of-type { display: list-item }
 p, dl, menu, ul, ol, pre, listing, xmp, blockquote, figure, fieldset { margin-block-start: 1em; margin-block-end: 1em }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
 center { text-align: -webkit-center }
+dialog[data-pd-modal] { position: fixed; top: 0; bottom: 0 }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background: canvas; color: canvastext }
 h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold }
 h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold }

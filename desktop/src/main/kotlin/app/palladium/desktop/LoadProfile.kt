@@ -235,6 +235,7 @@ object LoadProfile {
         // PROFILE_BOX=<class substring | tag=name>: that element and its flat-tree ancestors with display, position and border box (to find what moved)
         System.getenv("PROFILE_BOX")?.let { sel -> val pg = tab.page; val tr = pg.ensureLayout()
             val el = pg.doc.documentElement!!.deepDescendants().firstOrNull { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }
+            if (System.getenv("PROFILE_KIDS") == "1" && el != null) for (c in el.flatChildren()) if (c is app.palladium.engine.dom.Element) { val b = tr.boxes[c]; val st = tr.styles[c]; System.err.println("kid <${c.localName}${c.getAttribute("class")?.let { ".$it".take(40) } ?: ""}> display=${st?.display} pos=${st?.position} ${b?.let { "x=%.0f y=%.0f w=%.0f h=%.0f".format(it.x, it.y, it.w, it.h) }}") }
             var n: app.palladium.engine.dom.Node? = el
             while (n != null) { if (n is app.palladium.engine.dom.Element) { val b = tr.boxes[n]; val st = tr.styles[n]; System.err.println("box <${n.localName}${n.getAttribute("class")?.let { ".$it".take(40) } ?: ""}> display=${st?.display} pos=${st?.position} ${b?.let { "x=%.0f y=%.0f w=%.0f h=%.0f".format(it.x, it.y, it.w, it.h) }}") }; n = n.composedParent() } }
         // PROFILE_SHADOWS=1: every shadow host with the start of its shadow tree's markup

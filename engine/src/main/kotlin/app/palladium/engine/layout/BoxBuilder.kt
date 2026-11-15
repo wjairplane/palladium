@@ -76,7 +76,7 @@ class BoxBuilder(
             val saved = enterCounters(c, cs)
             for (g in c.flatChildren()) when (g) {
                 is Text -> if (g.data.isNotEmpty()) out.add(TextBox(textStyle(cs), g, g.data))
-                is Element -> out.addAll(childBoxes(g, cs, container))
+                is Element -> out.addAll(childBoxes(g, parentStyle, container))   // the children of a display:contents box are boxes of its parent: a grid item stays one
                 else -> {}
             }
             leaveCounters(c, saved)

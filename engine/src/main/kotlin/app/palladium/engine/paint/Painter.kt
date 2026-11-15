@@ -147,6 +147,14 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         for ((a, r) in scrollers) if (cb == null || !isAncestorOrSelf(a, cb)) { dx += r[0]; dy += r[1] }
         return dx to dy
     }
+    /** An outer box shadow is only seen outside the border box (CSS Backgrounds 3: it is clipped inside it): `box-shadow: -2px 0 0 #000` on a link is a bar at its left edge, not a black box behind it. */
+    private fun outerShadow(g: Gfx, shadow: PathData, box: PathData, sh: app.palladium.engine.css.Shadow) {
+        g.save()
+        val frame = PathData().rect(-1e5, -1e5, 2e5, 2e5); frame.ops.addAll(box.ops); frame.evenOdd = true
+        g.clipPath(frame)
+        g.drawShadow(shadow, sh.color, sh.blur)
+        g.restore()
+    }
     private fun isAncestorOrSelf(a: Box, b: Box): Boolean { var x: Box? = b; while (x != null) { if (x === a) return true; x = x.parent }; return false }
 
     private fun stickyOffset(b: Box): Double {
@@ -386,7 +394,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (s.visibility == "visible") g.hitArea(x, f.y, w, f.h, b.element)   // hidden boxes take no taps (Wikipedia's invisible full-screen menu mask)
         if (s.visibility != "visible" || hitOnly) return
         val radii = radiiFor(s, w, f.h)
-        for (sh in s.boxShadow) if (!sh.inset) g.drawShadow(PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), sh.color, sh.blur)
+        for (sh in s.boxShadow) if (!sh.inset) outerShadow(g, PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), PathData().rrect(x, f.y, w, f.h, radii), sh)
         if (s.backgroundColor != Color.TRANSPARENT) g.fillPath(PathData().rrect(x, f.y, w, f.h, radii), Paint.Solid(s.backgroundColor))
         if (s.backgrounds.isNotEmpty()) paintBgImages(g, s, x, f.y, w, f.h, x, f.y, w, f.h, PathData().rrect(x, f.y, w, f.h, radii), b)
         val bw = doubleArrayOf(b.bt, if (f.last) b.br else 0.0, b.bb, if (f.first) b.bl else 0.0)
@@ -505,7 +513,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val shape = PathData().rrect(0.0, 0.0, w, h, radii)
         for (sh in s.boxShadow.reversed()) if (!sh.inset) {
             val rr = DoubleArray(8) { if (radii[it] > 0) radii[it] + sh.spread else radii[it] }
-            g.drawShadow(PathData().rrect(sh.x - sh.spread, sh.y - sh.spread, w + sh.spread * 2, h + sh.spread * 2, rr), sh.color, sh.blur)
+            outerShadow(g, PathData().rrect(sh.x - sh.spread, sh.y - sh.spread, w + sh.spread * 2, h + sh.spread * 2, rr), shape, sh)
         }
         val skipBg = isRoot || (rootBgFromBody && b.element?.isHtml("body") == true)
         if (!skipBg) {

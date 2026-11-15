@@ -201,6 +201,8 @@ object ElementApis {
         // ---- misc element behaviour and layout stubs (no layout information is exposed to scripts yet)
         method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent", composed = true)); Undefined }
         for (n in listOf("focus", "blur")) method(elementProto, n, 0) { _, _, _ -> Undefined }
+        // text selection is not modelled: these exist so a component that selects a field's text on open (MDN's search) doesn't fail
+        for (n in listOf("select", "setSelectionRange", "setRangeText")) if (elementProto.getOwnProperty(n) == null) method(elementProto, n, 0) { _, _, _ -> Undefined }
         GeometryApis.install(r, elementProto, host, wrapObj)
         /** ParentNode methods work on elements and on fragments. */
         fun parentOf(t: Any?): app.palladium.engine.dom.Node = (t as? NodeObj)?.node?.takeIf { it is Element || it is DocumentFragment } ?: throw typeError("Illegal invocation")

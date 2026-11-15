@@ -330,6 +330,26 @@ object DomBindings {
             if (v is String && v.lowercase() == "until-found") e.setAttribute("hidden", "until-found") else if (JS.toBoolean(v)) e.setAttribute("hidden", "") else e.removeAttribute("hidden")
             Undefined
         }
+        // <dialog>: `open` reflects the attribute; show() and showModal() open it (a modal one is fixed and centred by the UA sheet), close() shuts it and fires `close`
+        fun dlg(t: Any?): Element = el(t).takeIf { it.isHtml("dialog") } ?: throw typeError("Illegal invocation")
+        accessor(elementProto, "open", { t, _, _ -> el(t).let { e -> if (e.isHtml("dialog", "details")) e.hasAttribute("open") else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("dialog", "details")) { if (JS.toBoolean(a.arg(0))) e.setAttribute("open", "") else e.removeAttribute("open") } else (t as JSObject).defineData("open", a.arg(0), PWEC) }; Undefined
+        }
+        method(elementProto, "show", 0) { t, _, _ -> dlg(t).setAttribute("open", ""); Undefined }
+        method(elementProto, "showModal", 0) { t, _, _ ->
+            val e = dlg(t); if (e.hasAttribute("open")) throw domError("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute.", "InvalidStateError")
+            if (!e.isConnected) throw domError("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a document.", "InvalidStateError")
+            e.setAttribute("data-pd-modal", ""); e.setAttribute("open", ""); Undefined
+        }
+        method(elementProto, "close", 0) { t, a, _ ->
+            val e = dlg(t)
+            if (e.hasAttribute("open")) {
+                if (a.arg(0) !== Undefined) (t as JSObject).defineData("returnValue", str(a.arg(0)), PWEC)
+                e.removeAttribute("open"); e.removeAttribute("data-pd-modal")
+                hub.dispatch(wrap(e) as JSObject, hub.create("close", false, false))
+            }
+            Undefined
+        }
         // element.attributes: an array of Attr-like objects (name, value, ...) with length, item and getNamedItem; a snapshot, not a live NamedNodeMap
         val attrProto = JSObject(objectProto)
         class AttrObj(val owner: Element, val key: String) : JSObject(attrProto)
