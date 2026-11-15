@@ -102,6 +102,7 @@ object MemSoak {
             }
             if (System.getenv("SOAK_LOG") == "1") logs.filter { it.startsWith("load:") || it.contains("profile:") || it.contains("scripts:") }.forEach { println("    " + it.take(300)) }
         }
+        if (System.getenv("SOAK_SIZES") != null) RetainSizes.report(tab.page, System.getenv("SOAK_SIZES")!!.toIntOrNull() ?: 4)
         if (System.getenv("SOAK_PATH") != null) {
             // after one more load, who still holds the previous pages' documents?
             val cur = tab.page.doc
