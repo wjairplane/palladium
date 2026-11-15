@@ -663,6 +663,10 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         var w: Double? = if (wSpec is Len.Auto || wSpec is Len.Keyword) null else wSpec.resolve(cbW).let { if (s.borderBoxSizing) it - extraH else it }
         var h: Double? = if (hSpec is Len.Auto || hSpec is Len.Keyword || hSpec.hasPct && !percentHeightResolvable(r)) null else hSpec.resolve(percentBaseHeight(r)).let { if (s.borderBoxSizing) it - extraV else it }
         val ratio = s.aspectRatio ?: (if (iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
+        if (w == null && h == null && r.ratioOnly && cbW > 0.0 && s.aspectRatio == null && !inShrinkToFit(r)) {
+            // viewBox only: the ratio is known, the size is not: as wide as the containing block, as in browsers
+            w = max(0.0, cbW - r.ml - r.mr - extraH)
+        }
         if (w == null && h == null) {
             w = iw; h = ih
             if (w == null && h != null && ratio != null) w = h * ratio
@@ -685,6 +689,22 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (wSpec is Len.Auto) ww *= k }
         // auto-width replaced in a narrower container (block-level images with max-width:100% done by CSS)
         r.w = ww + extraH; r.h = hh + extraV
+    }
+
+    /** True if [r] sits (at any depth) in a box whose width comes from its content: a table cell, a float, an absolutely positioned or inline-level box, a flex or grid item. */
+    private fun inShrinkToFit(r: Box): Boolean {
+        var c: Box = r
+        while (true) {
+            val p = c.parent ?: return false
+            if (p is BlockBox) {
+                val st = p.style
+                if (p.kind == Kind.TABLE_CELL || p.kind == Kind.FLEX || p.kind == Kind.GRID && c === r) return true
+                if (st.float != "none" || st.position == "absolute" || st.position == "fixed" || st.display.startsWith("inline")) return true
+                val pp = p.parent
+                if (pp is BlockBox && (pp.kind == Kind.FLEX || pp.kind == Kind.GRID)) return true
+            }
+            c = p
+        }
     }
 
     fun controlSize(r: ReplacedBox): Pair<Double, Double> {

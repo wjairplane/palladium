@@ -1,6 +1,7 @@
 package app.palladium.desktop
 
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.Request
 import app.palladium.engine.net.Response
 import java.io.File
 import java.security.MessageDigest
@@ -13,7 +14,8 @@ object Snapshot {
     private fun key(u: String) = MessageDigest.getInstance("SHA-1").digest(u.toByteArray()).joinToString("") { "%02x".format(it) }
     fun install(http: HttpClient) {
         val dir = System.getenv("SNAP")?.let { File(it).also { d -> d.mkdirs() } } ?: return
-        if (File(dir, "COMPLETE").exists()) http.replay = { req ->
+        if (File(dir, "COMPLETE").exists()) http.replay = replay@{ req ->
+            if (req.method == "OPTIONS") return@replay preflight(req)   // responses are keyed by URL, so a recorded preflight and its GET shared one entry: answer preflights alike
             var k = key(req.url); var meta = File(dir, "$k.meta")
             // a request whose query changes on every load (a timestamp, a cache buster) is answered by the one recorded without its query, if any
             if (!meta.exists() && System.getenv("SNAP_IGNORE_QUERY") == "1") { val qless = key(req.url.substringBefore('?')); File(dir, "$qless.meta").takeIf { it.exists() }?.let { k = qless; meta = it } }
@@ -31,6 +33,15 @@ object Snapshot {
                 r
             }
         }
+    }
+    /** A permissive answer to a CORS preflight: the origin, method and headers it asks for are allowed. */
+    private fun preflight(req: Request): Response {
+        val h = HashMap<String, List<String>>()
+        h["Access-Control-Allow-Origin"] = listOf(req.headers["Origin"] ?: "*")
+        h["Access-Control-Allow-Methods"] = listOf("GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+        req.headers["Access-Control-Request-Headers"]?.let { h["Access-Control-Allow-Headers"] = listOf(it) }
+        h["Access-Control-Allow-Credentials"] = listOf("true")
+        return Response(req.url, 204, h, ByteArray(0))
     }
     /** SOAK_SNAPS=dir1:dir2:...: replays the recorded responses of several sites in one HttpClient (responses are keyed by URL, so sites don't collide). */
     fun installMulti(http: HttpClient, dirs: List<File>) {

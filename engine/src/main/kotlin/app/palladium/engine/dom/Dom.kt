@@ -204,9 +204,10 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     @Volatile private var classCache: List<String>? = null
     fun attrsReplaced() { classCache = null }
 
+    /** Attribute names are kept lowercase in every namespace (as the parser stores them): a script's `setAttribute('viewBox', ...)` on an SVG element must be found by `getAttribute` and by the engine's own `viewbox` lookups. */
     fun getAttribute(n: String): String? = attrs[n.lowercase()]
     fun hasAttribute(n: String) = attrs.containsKey(n.lowercase())
-    fun setAttribute(n: String, v: String) { val k = if (namespace == HTML_NS) n.lowercase() else n; val old = attrs.put(k, v); if (k == "class") classCache = null; document?.attributeChanged(this, n, old); if (customDef != null) document?.ceAttribute(this, k, old, v) }
+    fun setAttribute(n: String, v: String) { val k = n.lowercase(); val old = attrs.put(k, v); if (k == "class") classCache = null; document?.attributeChanged(this, n, old); if (customDef != null) document?.ceAttribute(this, k, old, v) }
     fun removeAttribute(n: String) { val k = n.lowercase(); val old = attrs.remove(k); if (k == "class") classCache = null; document?.attributeChanged(this, n, old); if (customDef != null && old != null) document?.ceAttribute(this, k, old, null) }
 
     /** Custom element state (see the JS layer's CustomElements): 0 = undefined (not upgraded, or not a custom name), 1 = custom, 2 = failed. */

@@ -119,7 +119,18 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                     val useClips = if (c.style.position == "fixed") emptyList() else if (c.style.position == "absolute") filterClipsFor(c, clips, scrollers) else clips
                     val (adx, ady) = scrollAdjust(c, scrollers)
                     out.add(Layer(c, cx + adx, cy + ady, useClips, order++))
-                    if (!createsSC(c)) walk(c, cx + c.x + c.relX + adx, cy + c.y + c.relY + ady, useClips, scrollers)
+                    if (!createsSC(c)) {
+                        // a positioned box with overflow clipping (a carousel's `position: relative; overflow: hidden`) clips the layers inside it, too
+                        var nClips = useClips; var nScrollers = scrollers; var sx = 0.0; var sy = 0.0
+                        if (c is BlockBox && c.style.clipsOverflow) {
+                            val el = c.element
+                            if (el != null) scrollEls.add(el)
+                            sx = el?.scrollLeft ?: 0.0; sy = el?.scrollTop ?: 0.0
+                            val rect = doubleArrayOf(cx + adx + c.x + c.relX + c.bl, cy + ady + c.y + c.relY + c.bt, c.w - c.bl - c.br, c.h - c.bt - c.bb)
+                            nClips = useClips + listOf(rect); nScrollers = scrollers + listOf(c to doubleArrayOf(sx, sy, rect[0], rect[1], rect[2], rect[3]))
+                        }
+                        walk(c, cx + c.x + c.relX + adx - sx, cy + c.y + c.relY + ady - sy, nClips, nScrollers)
+                    }
                     continue
                 }
                 if (c is BlockBox && c.style.clipsOverflow) {
@@ -131,7 +142,11 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 } else walk(c, cx + c.x + c.relX, cy + c.y + c.relY, clips, scrollers)
             }
         }
-        walk(sc, 0.0, 0.0, emptyList(), emptyList())
+        // the stacking context's own overflow clip applies to its layers too (they are painted outside its contents), except those whose containing block is outside it
+        if (sc is BlockBox && sc.style.clipsOverflow && sc.parent != null) {
+            val rect = doubleArrayOf(sc.bl, sc.bt, sc.w - sc.bl - sc.br, sc.h - sc.bt - sc.bb)
+            walk(sc, 0.0, 0.0, listOf(rect), listOf(sc to doubleArrayOf(0.0, 0.0, rect[0], rect[1], rect[2], rect[3])))
+        } else walk(sc, 0.0, 0.0, emptyList(), emptyList())
         return out
     }
     private fun filterClipsFor(c: Box, clips: List<DoubleArray>, scrollers: List<Pair<Box, DoubleArray>>): List<DoubleArray> {
@@ -186,6 +201,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (transformed) noCull++
         applyTransform(g, b)
         if (s.clipPath != "none") clipPathFor(b)?.let { g.clipPath(it) }
+        if (s.clip != "auto") legacyClip(b)?.let { g.clipRect(it[0], it[1], it[2], it[3]) }
         val cm = if (hitOnly) null else filterMatrix(s.filter)
         val blur = if (hitOnly) 0.0 else filterBlur(s.filter)
         val alpha = if (hitOnly) 1.0 else s.opacity * filterOpacity(s.filter)   // opacity, filters and masks change pixels, not what a point hits
@@ -257,6 +273,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 if (l.box.isFixedPos) g.translate(opts.scrollX, opts.scrollY)
                 g.translate(l.box.x + l.box.relX, l.box.y + l.box.relY)
                 shifted(fx + l.box.x + l.box.relX, fy + l.box.y + l.box.relY) {
+                    if (l.box.style.clip != "auto") legacyClip(l.box)?.let { g.clipRect(it[0], it[1], it[2], it[3]) }
                     paintDecorations(g, l.box, false)
                     paintContents(g, l.box)
                     if (!hitOnly) paintOutline(g, l.box)
@@ -793,6 +810,23 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             }
         }
         return m
+    }
+
+    /**
+     * The legacy `clip: rect(top, right, bottom, left)` of an absolutely positioned box, as x, y, w, h in its border box: sites hide
+     * text for screen readers only with `position: absolute; clip: rect(0 0 0 0)` (NYT's "Skip to content" showed as "SK" without it).
+     * `auto` is the box's own edge. Null if it doesn't apply (not absolute or fixed, or not a rect()).
+     */
+    private fun legacyClip(b: Box): DoubleArray? {
+        if (b.style.position != "absolute" && b.style.position != "fixed") return null
+        val v = b.style.clip.trim()
+        if (!v.startsWith("rect(") || !v.endsWith(")")) return null
+        val parts = v.substring(5, v.length - 1).split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size != 4) return null
+        val u = UnitCtx(b.style.fontSize, 16.0, opts.viewportW, opts.viewportH)
+        fun len(t: String, auto: Double) = if (t == "auto") auto else LenParser.parse(t, u)?.resolve(0.0) ?: auto
+        val top = len(parts[0], 0.0); val right = len(parts[1], b.w); val bottom = len(parts[2], b.h); val left = len(parts[3], 0.0)
+        return doubleArrayOf(left, top, max(0.0, right - left), max(0.0, bottom - top))
     }
 
     private fun clipPathFor(b: Box): PathData? {

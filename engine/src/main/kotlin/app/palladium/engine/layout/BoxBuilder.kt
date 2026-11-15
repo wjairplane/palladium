@@ -219,6 +219,7 @@ class BoxBuilder(
             rb.intrinsicW = w ?: vb?.getOrNull(2)?.takeIf { h == null || true && vb.size == 4 && cs.width is Len.Auto }?.let { if (w == null && h != null && vb[3] != 0.0) h * vb[2] / vb[3] else it } ?: 300.0
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
+            rb.ratioOnly = w == null && h == null && vb != null && vb.size == 4 && vb[2] > 0.0 && vb[3] > 0.0
         }
         if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
             // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives

@@ -53,6 +53,10 @@ object NetApis {
             val off = if (b.size >= 3 && b[0] == 0xEF.toByte() && b[1] == 0xBB.toByte() && b[2] == 0xBF.toByte()) 3 else 0
             String(b, off, b.size - off, Charsets.UTF_8)
         }
+        method(net, "digest", 2) { _, a, _ ->
+            val alg = str(a.arg(0)).takeIf { it in setOf("SHA-1", "SHA-256", "SHA-384", "SHA-512") } ?: throw typeError("Unrecognized algorithm name")
+            TypedArrays.newUint8Array(r, java.security.MessageDigest.getInstance(alg).digest(TypedArrays.bytesOf(a.arg(1)) ?: ByteArray(0)))
+        }
         /** A request as the script made it, checked and ready to go to the network (built on the script thread). */
         class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean, val noCors: Boolean = false)
         class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray, val opaque: Boolean = false)

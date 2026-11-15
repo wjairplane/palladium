@@ -19,3 +19,20 @@ Fix: `SheetWatcher` (like `ImageWatcher`): a stylesheet link inserted by script 
 With the route import going, the next module failed: `lottie-react` does `document.createElement('canvas').getContext('2d').fillRect(...)` while loading. Palladium had no canvas API at all. Added `canvas-prelude.js`: `getContext('2d')` returns a context that draws nothing (all methods, state properties, `getImageData` zeros, `measureText` estimate), `toDataURL`, `toBlob`, `ImageData`, `Path2D`, gradient classes. Other context types return null (so WebGL probes say "unsupported"); `OffscreenCanvas` stays undefined. A shown canvas stays blank (as before). Test: `CanvasStubTest`.
 
 Result: masthead, nav, date and the home route's React tree now render (10k fibers); see "Status" below for what is still different.
+
+## Finding 3: `crypto.subtle` missing
+Apollo's persisted queries hash the query text with `crypto.subtle.digest('SHA-256', ...)`; without it every GraphQL request died before it was sent (`ApolloError: Cannot read properties of undefined (reading 'digest')`), the error boundary around the lead column rendered an empty `<div>`, and the SSR'd smartphone list was left in the right rail. Added `crypto.subtle.digest` (SHA-1/256/384/512, Promise of an ArrayBuffer; `__net.digest` in `NetApis`, JS side in `net-prelude.js`). Test: `CryptoSubtleTest`.
+
+## Finding 4: "SK" at the top left
+The skip links are `position:absolute; clip:rect(0 0 0 0); width:1px; height:1px; padding:11px 12px` (the legacy "visually hidden" idiom); the engine ignored `clip`, so a 25 px box showed its first letters. Implemented `clip: rect(...)` for absolute/fixed boxes (`Painter.legacyClip`, also in the z-index:auto layer path). Test: `LegacyClipTest`.
+
+## Finding 5: script-built SVG lost its viewBox (masthead logo 184 px wide, then 300x150)
+React builds the `<svg>` with `setAttribute('viewBox', ...)`. `Element.setAttribute` kept the case for non-HTML elements but `getAttribute` (and the engine's own `viewbox` lookups) lowercase, so the attribute was never found: the logo box was the 300x150 default. Fixed by lowercasing in `setAttribute` for every namespace (the parser already stores lowercase). Test: `SvgAttributeCaseTest`.
+Also: an `<svg viewBox>` with no width/height has a ratio but no size; in normal flow it is as wide as its containing block (CSS 2.1 10.3.2). The engine used the viewBox width (184 px logo in a 485 px link). Fixed in `sizeReplaced` (`ReplacedBox.ratioOnly`), not in shrink-to-fit contexts (float, inline-block, table cell, flex/grid item), where Chromium gives 0 and the engine keeps the viewBox size. Checked against Chromium numerically (block 500x68, in a paragraph 500x500, with margins 460x63, explicit height 368x50). Test: `SvgViewBoxSizeTest`.
+
+## Finding 6: `overflow:hidden` did not clip positioned/transformed descendants of a positioned box
+NYT's carousels are `position:relative; overflow:hidden` with transformed slides: the slides spilled out of the right rail. `Painter.collectLayers` dropped the clip of a z-index:auto positioned box (and of a stacking context's own overflow) for the layers inside it. Fixed; test `OverflowClipLayersTest` (8 cases).
+
+## Replay fidelity
+- `Snapshot` (desktop replay) now answers every CORS preflight (`OPTIONS`) itself: responses were keyed by URL only, so a recorded preflight and its GET shared one entry and replayed GraphQL requests failed with `CORS preflight failed`.
+- Replays and live loads need 25-30 s before the whole page has hydrated on this machine (script thread time); the PNG must be taken late (`LoadProfile <url> 1385 30`).

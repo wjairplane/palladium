@@ -163,6 +163,8 @@ class ReplacedBox(style: ComputedStyle, node: Node?, val kind: ReplacedKind) : B
     var inlineLevel = true
     override val isInlineLevel get() = inlineLevel
     var intrinsicW: Double? = null; var intrinsicH: Double? = null
+    /** An `<svg>` with a viewBox but no width or height: it has an aspect ratio and no size, so with `width: auto` it fills its containing block (CSS 2.1 10.3.2). */
+    var ratioOnly = false
     var image: ImageInfo? = null
     /** The address the image was asked for under (what the painter draws). */
     var imageUrl: String? = null

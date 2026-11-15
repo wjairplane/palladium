@@ -172,7 +172,7 @@ object StyleBuilder {
         cs.outlineWidth = if (cs.outlineStyle == "none") 0.0 else (m["outline-width"] ?: "medium").let { when (it) { "thin" -> 1.0; "medium" -> 3.0; "thick" -> 5.0; else -> LenParser.parse(it, u)?.resolve(0.0) ?: 3.0 } }
         cs.outlineColor = color("outline-color", Color.CURRENT).let { if (it == Color.CURRENT) cs.color else it }
         cs.outlineOffset = m["outline-offset"]?.let { LenParser.parse(it, u)?.resolve(0.0) } ?: 0.0
-        cs.mixBlendMode = str("mix-blend-mode", "normal"); cs.isolation = str("isolation", "auto"); cs.clipPath = str("clip-path", "none"); cs.willChange = str("will-change", "auto"); cs.contain = str("contain", "none")
+        cs.mixBlendMode = str("mix-blend-mode", "normal"); cs.isolation = str("isolation", "auto"); cs.clipPath = str("clip-path", "none"); cs.clip = str("clip", "auto"); cs.willChange = str("will-change", "auto"); cs.contain = str("contain", "none")
         cs.lineClamp = m["line-clamp"]?.toIntOrNull()
         cs.webkitTextFillColor = m["-webkit-text-fill-color"]?.let { Color.parse(it) }?.let { if (it == Color.CURRENT) cs.color else it } ?: parent?.webkitTextFillColor
         cs.appearance = str("appearance", "auto"); cs.resize = str("resize", "none"); cs.scrollBehavior = str("scroll-behavior", "auto")

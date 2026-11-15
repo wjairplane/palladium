@@ -308,5 +308,26 @@
     def(g, { MediaError, Audio });
   }
 
+  // ---------------------------------------------------------------- crypto.subtle.digest (SHA-1/256/384/512; no keys or ciphers)
+  // NYT's Apollo persisted queries hash the query with it; without it every GraphQL request failed before it was sent.
+  if (g.crypto && !g.crypto.subtle) {
+    const toBytes = (d) => {
+      if (d instanceof ArrayBuffer) return new Uint8Array(d);
+      if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+      throw new TypeError("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type '(ArrayBuffer or ArrayBufferView)'.");
+    };
+    const subtle = {
+      digest(alg, data) {
+        try {
+          const name = String(alg && typeof alg === 'object' ? alg.name : alg).toUpperCase();
+          if (name !== 'SHA-1' && name !== 'SHA-256' && name !== 'SHA-384' && name !== 'SHA-512') throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+          const out = N.digest(name, toBytes(data));
+          return Promise.resolve(out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+        } catch (e) { return Promise.reject(e); }
+      },
+    };
+    Object.defineProperty(g.crypto, 'subtle', { value: subtle, configurable: true, enumerable: true });
+  }
+
   def(g, { DOMException, TextEncoder, TextDecoder, Blob, File, Headers, FormData, AbortSignal, AbortController, Request, Response, ProgressEvent, XMLHttpRequest, fetch: fetchImpl });
 })(globalThis);

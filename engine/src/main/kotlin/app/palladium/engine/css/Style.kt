@@ -88,7 +88,7 @@ class ComputedStyle {
     var aspectRatio: Double? = null
     var outlineWidth = 0.0; var outlineStyle = "none"; var outlineColor = Color.CURRENT; var outlineOffset = 0.0
     var transitions: List<Transition> = emptyList(); var animations: List<AnimationSpec> = emptyList()
-    var mixBlendMode = "normal"; var isolation = "auto"; var willChange = "auto"; var clipPath = "none"; var contain = "none"
+    var mixBlendMode = "normal"; var isolation = "auto"; var willChange = "auto"; var clipPath = "none"; var clip = "auto"; var contain = "none"
     var lineClamp: Int? = null
     var webkitTextFillColor: Int? = null; var appearance = "auto"; var resize = "none"; var scrollBehavior = "auto"; var textSizeAdjust = "auto"; var colorScheme = "normal"; var accentColor: Int? = null
     var caretColor: Int? = null; var fontStretch = "normal"; var hyphens = "manual"; var writingMode = "horizontal-tb"; var textWrap = "wrap"
