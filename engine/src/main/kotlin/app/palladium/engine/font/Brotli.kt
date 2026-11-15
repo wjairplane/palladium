@@ -83,6 +83,12 @@ object Brotli {
             if (need > out.size) out = out.copyOf(minOf(maxOf(need, out.size * 2L), maxOut.toLong()).toInt())
         }
 
+        /** Room for a transform's pieces: the limit is checked on what is really written (the output is only a little over it at most). */
+        fun ensureSoft(extra: Int) {
+            val need = outLen.toLong() + extra
+            if (need > out.size) out = out.copyOf(minOf(maxOf(need, out.size * 2L), maxOut + 64L).toInt())
+        }
+
         fun varLen(): Int { // 1..256
             if (bit() == 0) return 1
             val n = bits(3)
@@ -192,6 +198,7 @@ object Brotli {
                 metaBlock(mlen)
                 if (last) break
             }
+            if (outLen > maxOut) throw BrotliException("output exceeds limit")
             return if (outLen == out.size) out else out.copyOf(outLen)
         }
 
@@ -285,7 +292,7 @@ object Brotli {
                     val idx = wordId and ((1 shl nb) - 1); val tr = wordId ushr nb
                     if (tr >= NUM_TRANSFORMS) throw BrotliException("bad transform")
                     val n = transform(dictionary, OFFSETS[copyLen] + idx * copyLen, copyLen, tr, limit)
-                    if (outLen > limit) throw BrotliException("dictionary word past the end of the meta-block")
+                    if (outLen > limit || outLen > maxOut) throw BrotliException("dictionary word past the end of the meta-block")
                     if (n < 0) throw BrotliException("bad transform")
                 }
             }
@@ -299,7 +306,7 @@ object Brotli {
             val ps = BrotliTables.PREFIX_SUFFIX; val map = BrotliTables.PREFIX_SUFFIX_MAP; val tt = BrotliTables.TRANSFORMS
             val pre = tt[t * 3]; val type = tt[t * 3 + 1]; val suf = tt[t * 3 + 2]
             val before = outLen
-            ensure(wl + 40)
+            ensureSoft(wl + 40)
             var p = map[pre]; val pl = ps[p++].toInt()
             for (i in 0 until pl) out[outLen++] = ps[p++]
             var ws = wo; var len = wl

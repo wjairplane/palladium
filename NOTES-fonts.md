@@ -4,7 +4,9 @@ Branch `claude/vibrant-pascal-rjo805`. Hand-over file, committed at every step.
 
 ## Status
 - Step 1 done: `FontFaceDef` (all descriptors, src hints, unicode-range), `FontMatcher` (CSS Fonts 4 matching), `FontSpec` now carries `stretch` and `variations` (`font-variation-settings` is an inherited property). Tests `FontFaceCssTest`. Engine suite 557 green.
-- Next: Brotli (pure Kotlin, dictionary resource generated from google/brotli MIT sources), WOFF, WOFF2, Sfnt reader; then loading + platform + relayout; then script API.
+- Step 3 done (formats): `Brotli` (pure Kotlin RFC 7932; dictionary `engine/src/main/resources/.../brotli-dictionary.bin` and `BrotliTables.kt` generated from the MIT-licensed google/brotli 1.2.1 sources: `c/common/dictionary_inc.h`, `transform.c`, `context.c`), `Woff`, `Woff2` (glyf/loca/hmtx transforms, written like the reference decoder), `Sfnt` (validation like OTS in miniature, cmap coverage, fvar axes, name), `SfntWriter`, `FontFormats.toSfnt/load`.
+  Verified: 173 Node brotli vectors (BROTLI_VECTORS=dir), 71 real Google Fonts woff2 (Roboto, Open Sans, Noto JP/KR/Arabic/Emoji, Material Icons...) are byte-identical to Google's reference decoder (wawoff2, the emscripten build) (FONT_CORPUS=dir; tests `BrotliTest`, `FontFormatsTest`), plus truncation/corruption fuzz. Test corpus generation: scratchpad scripts (fontTools subsets, wawoff2 compress/decompress), not committed.
+- Next: loading + platform + relayout (steps 2, 4, 5); then script API (6); then Chromium comparison and costs.
 
 ## Design
 - Pure-JVM `engine/.../font/`: `FontFaceDef` (parsed descriptors), `FontMatcher` (CSS Fonts matching: family list, weight/style/stretch, unicode-range per code point),
