@@ -115,6 +115,13 @@ class MainActivity : Activity(), TabListener {
             if (n != null && ms != null) (if (bn != null && bms != null) longArrayOf(n, ms, bn, bms) else longArrayOf(n, ms)) else null
         }
         Profiler.allocatedBytes = { android.os.Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() ?: -1L }
+        // what can make every phase of a load slower at once without any code changing: power saving, a hot device, a process that has just started (cold JIT)
+        Profiler.deviceState = {
+            val pm = getSystemService(android.os.PowerManager::class.java)
+            "power save " + (if (pm.isPowerSaveMode) "on" else "off") +
+                (if (android.os.Build.VERSION.SDK_INT >= 29) ", thermal status ${pm.currentThermalStatus}" else "") +
+                ", process up ${(android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) / 1000} s"
+        }
         if (!appInfoLogged) {
             appInfoLogged = true
             val rt = Runtime.getRuntime()

@@ -21,6 +21,10 @@ object Profiler {
     @Volatile var allocatedBytes: () -> Long = { -1L }
     /** Bytes the calling thread has allocated so far, or -1 where the runtime can't say (a desktop JVM can; ART can't cheaply). */
     @Volatile var threadAllocatedBytes: () -> Long = { -1L }
+    /** Device state for the report's header (the app: power-saving mode, thermal status, how long the process has run), or "". */
+    @Volatile var deviceState: () -> String = { "" }
+    /** Loads profiled so far in this process: the first loads of a fresh install run in a cold JIT and are slower than the later ones. */
+    @Volatile internal var loadsSeen = 0
     /** Reports left for this process: a long session of slow pages shouldn't fill the log with them. */
     @Volatile var reportsLeft = 40
 
@@ -43,7 +47,27 @@ object Profiler {
     /** Sample [t] while sessions are open (until it dies). */
     fun watch(t: Thread) { threads.removeAll { it.get().let { x -> x == null || x.state == Thread.State.TERMINATED } }; threads.add(WeakReference(t)) }
 
-    class Session internal constructor(val what: String) {
+    private const val PROBE_ROUNDS = 3_000_000
+    @Volatile private var probeSink = 0
+    /**
+     * Times a fixed amount of work ([PROBE_ROUNDS] rounds of integer mixing and a small allocation every 64th) on the calling thread, in ms.
+     * The amount never changes, so two figures compare directly: a load that is 3x slower with the same probe time has slower code or more
+     * work; a probe that is 3x slower says the device itself was slower during that load (thermal limit, power saving, a cold JIT, other apps).
+     */
+    fun cpuProbeMs(): Double {
+        val t0 = System.nanoTime()
+        var x = -1640531527; var sum = 0
+        val ring = arrayOfNulls<IntArray>(256)
+        for (i in 0 until PROBE_ROUNDS) {
+            x = x xor (x shl 13); x = x xor (x ushr 17); x = x xor (x shl 5)
+            sum += x
+            if (i and 63 == 0) { val v = x; ring[(i shr 6) and 255] = IntArray(8) { v + it } }
+        }
+        probeSink = sum + (ring[1]?.size ?: 0)
+        return (System.nanoTime() - t0) / 1e6
+    }
+
+    class Session internal constructor(val what: String, internal val probeStartMs: Double = -1.0, internal val loadNo: Int = 0) {
         internal val startNanos = System.nanoTime()
         internal val perThread = HashMap<String, ThreadSamples>()
         internal var ticks = 0
@@ -59,7 +83,10 @@ object Profiler {
     /** Open a session (null when off); close it with [end]. */
     fun begin(what: String): Session? {
         if (!enabled || samplerFailures >= 2 || memoryTight()) return null
-        val s = Session(what)
+        // a load's header says how fast this device was just before it (and after it, in the report): see cpuProbeMs
+        val isLoad = what.startsWith("load")
+        val probe = if (isLoad) cpuProbeMs() else -1.0
+        val s = Session(what, probe, if (isLoad) ++loadsSeen else 0)
         sessions.add(s)
         synchronized(lock) {
             if (sampler == null) sampler = Thread({ loop() }, "palladium-profiler").also { it.isDaemon = true; it.priority = Thread.MAX_PRIORITY; it.start() }
@@ -156,7 +183,9 @@ object Profiler {
         val a1 = allocatedBytes()
         val alloc = if (a1 >= 0 && s.alloc0 >= 0) ", ${(a1 - s.alloc0) shr 20} MB allocated" else ""
         val rt = Runtime.getRuntime()
-        out.add("profile: ${s.what} $ms ms, ${s.ticks} samples every $intervalMs ms; ${describeRuntime()}, ${rt.availableProcessors()} cores, heap ${(rt.totalMemory() - rt.freeMemory()) shr 20}/${rt.maxMemory() shr 20} MB$gc$alloc")
+        val probe = if (s.probeStartMs >= 0) ", load #${s.loadNo} of this process, cpu probe %.0f ms before and %.0f ms after".format(s.probeStartMs, cpuProbeMs()) else ""
+        val device = deviceState().let { if (it.isEmpty()) "" else ", $it" }
+        out.add("profile: ${s.what} $ms ms, ${s.ticks} samples every $intervalMs ms; ${describeRuntime()}, ${rt.availableProcessors()} cores, heap ${(rt.totalMemory() - rt.freeMemory()) shr 20}/${rt.maxMemory() shr 20} MB$gc$alloc$probe$device")
         for (c in counters) out.add("profile: $c")
         for ((name, ts) in s.perThread.entries.sortedByDescending { it.value.running }) {
             if (ts.running == 0) continue

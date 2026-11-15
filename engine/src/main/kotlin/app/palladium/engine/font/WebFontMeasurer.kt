@@ -16,8 +16,8 @@ class WebFontMeasurer(private val inner: TextMeasurer, val set: WebFontSet) : Te
     override fun width(text: String, font: FontSpec): Double {
         if (!set.active) return inner.width(text, font)
         val r = set.resolve(font) ?: return inner.width(text, font)
+        r.uniform(text)?.let { return inner.width(text, it) }
         val segs = r.split(text)
-        if (segs.size == 1) return inner.width(text, segs[0].spec)
         var w = 0.0
         for (s in segs) w += inner.width(s.text, s.spec)
         return w
@@ -33,8 +33,7 @@ class WebFontMeasurer(private val inner: TextMeasurer, val set: WebFontSet) : Te
     private fun primarySpec(font: FontSpec): FontSpec {
         if (!set.active) return font
         val r = set.resolve(font) ?: return font
-        val p = r.primary() ?: return font
-        return r.specFor(p)
+        return r.primarySpec()
     }
 }
 
@@ -43,10 +42,12 @@ class FontRunGfx(private val g: Gfx, private val set: WebFontSet, private val me
     override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) {
         val r = if (set.active) set.resolve(font) else null
         if (r == null) { g.drawText(text, x, baselineY, font, color, letterSpacing); return }
+        r.uniform(text)?.let { g.drawText(text, x, baselineY, it, color, letterSpacing); return }
         var cx = x
-        for (s in r.split(text)) {
+        val segs = r.split(text)
+        for ((i, s) in segs.withIndex()) {
             g.drawText(s.text, cx, baselineY, s.spec, color, letterSpacing)
-            cx += measurer.width(s.text, s.spec) + letterSpacing * s.text.length
+            if (i < segs.size - 1) cx += measurer.width(s.text, s.spec) + letterSpacing * s.text.length   // the advance is for the next piece only
         }
     }
 }

@@ -4,6 +4,7 @@ import app.palladium.engine.font.*
 import app.palladium.engine.layout.*
 import app.palladium.engine.net.HttpClient
 import app.palladium.engine.page.*
+import app.palladium.engine.paint.*
 import com.sun.net.httpserver.HttpServer
 import org.junit.jupiter.api.Timeout
 import java.net.InetSocketAddress
@@ -15,8 +16,10 @@ import kotlin.test.*
 class WebFontPageTest {
     /** Measures web fonts with the advances of the registered font files; everything else 8 px per character. */
     class SfntMeasurer : TextMeasurer {
+        val widthCalls = java.util.concurrent.atomic.AtomicInteger()
         val fonts = ConcurrentHashMap<Long, Sfnt>(); val unregistered = java.util.Collections.synchronizedList(ArrayList<Long>())
         override fun width(text: String, font: FontSpec): Double {
+            widthCalls.incrementAndGet()
             val k = font.families.firstOrNull()?.let { WebFontKey.parse(it) } ?: return text.length * 8.0
             val f = fonts[k.id] ?: return -1.0
             var w = 0.0; var i = 0
@@ -134,6 +137,30 @@ class WebFontPageTest {
         val p = page("""<style>@font-face { font-family: D; src: url(data:font/woff2;base64,$b64) format("woff2"); }</style><span id=a style="font-family:D;display:inline-block">abc</span>""", server())
         width(p, "a"); waitFor("load") { p.fontSet.stats.loaded.get() == 1 }; Thread.sleep(100)
         assertNotEquals(24.0, width(p, "a"))
+    }
+
+    /** Text that one font draws is measured and drawn in one piece, without splitting it or measuring it again for the next piece's position. */
+    @Test fun textInOneFontCostsOnePlatformCallToMeasureAndNoneToDraw() {
+        val base = server()
+        val p = page("""<style>@font-face { font-family: L; src: url(/f/dejavu-sub.g.woff2); }</style><span id=a style="font-family:L;display:inline-block">Hamburgefonts</span>""", base)
+        width(p, "a"); waitFor("load") { p.fontSet.stats.loaded.get() == 1 && !p.fontSet.loading }; Thread.sleep(100)
+        val font = FontSpec(listOf("L", "sans-serif"), 16.0, 400, false)
+        val before = measurer.widthCalls.get()
+        repeat(100) { p.measurer.width("Hamburgefonts", font) }
+        assertEquals(100, measurer.widthCalls.get() - before, "one platform call per measure call")
+        val drawn = ArrayList<Pair<String, FontSpec>>()
+        val rec = object : Gfx by HitGfx(-1.0, -1.0) { override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) { drawn.add(text to font) } }
+        val g = FontRunGfx(rec, p.fontSet, p.measurer)
+        val b2 = measurer.widthCalls.get()
+        g.drawText("Hamburgefonts", 0.0, 0.0, font, 0, 0.0)
+        assertEquals(b2, measurer.widthCalls.get(), "drawing one piece measures nothing")
+        assertEquals(1, drawn.size); assertEquals("Hamburgefonts", drawn[0].first); assertNotEquals(font, drawn[0].second)
+        // two fonts in one run (the Han character is not in the face): two pieces drawn, the first one measured for the second one's position, the last one not
+        drawn.clear(); val b3 = measurer.widthCalls.get()
+        g.drawText("ab中", 0.0, 0.0, font, 0, 0.0)
+        assertEquals(listOf("ab", "中"), drawn.map { it.first })
+        assertEquals(1, measurer.widthCalls.get() - b3, "only the first piece is measured")
+        assertEquals(12.0, p.measurer.ascent(font))
     }
 
     @Test fun closingThePageUnregistersItsFontsAndFreesIt() {

@@ -309,17 +309,48 @@ class WebFontSet(private val host: Host) {
 class Resolved internal constructor(private val set: WebFontSet, val spec: FontSpec, private val steps: List<List<WebFontSet.Face>?>, val involved: Boolean, val version: Int) {
     private val specs = ConcurrentHashMap<WebFontSet.Face, FontSpec>(4)
     private val ascii = arrayOfNulls<Any>(128)   // UNSET until filled: Face or SYSTEM
+    /** The same for the rest of the BMP below [LOW_LIMIT] (curly quotes, dashes, accents: common in text), in blocks of 128 made when first needed. */
+    private val low = arrayOfNulls<Array<Any?>>(LOW_LIMIT shr 7)
+    /** The spec for the platform's line metrics (the first loaded web face, else [spec]); made once, a [Resolved] lives only until the set changes. */
+    private var primary: FontSpec? = null
 
     /** The face drawing [cp], or null for the platform's own font; starts a download for a face the text needs. */
     fun pick(cp: Int): WebFontSet.Face? {
         if (cp < 128) {
             val c = ascii[cp]
             if (c != null) return if (c === SYSTEM) null else c as WebFontSet.Face
+            val f = compute(cp)
+            ascii[cp] = f ?: SYSTEM
+            return f
         }
-        val f = compute(cp)
-        if (cp < 128) ascii[cp] = f ?: SYSTEM
-        return f
+        if (cp < LOW_LIMIT) {
+            val block = low[cp shr 7] ?: arrayOfNulls<Any>(128).also { low[cp shr 7] = it }
+            val c = block[cp and 127]
+            if (c != null) return if (c === SYSTEM) null else c as WebFontSet.Face
+            val f = compute(cp)
+            block[cp and 127] = f ?: SYSTEM
+            return f
+        }
+        return compute(cp)
     }
+
+    /**
+     * The spec to draw all of [text] with when one font draws every character (nearly always), else null (use [split]). Allocates nothing:
+     * this runs for every measure and draw call of a page that has web fonts.
+     */
+    fun uniform(text: String): FontSpec? {
+        var cur: WebFontSet.Face? = null; var first = true; var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val f = pick(cp)
+            if (first) { cur = f; first = false } else if (f !== cur) return null
+            i += Character.charCount(cp)
+        }
+        return if (cur == null) spec else specFor(cur)
+    }
+
+    /** The spec line metrics (ascent, descent, x-height) are taken from. */
+    fun primarySpec(): FontSpec = primary ?: (primary().let { if (it == null) spec else specFor(it) }).also { primary = it }
 
     private fun compute(cp: Int): WebFontSet.Face? {
         for (step in steps) {
@@ -409,5 +440,5 @@ class Resolved internal constructor(private val set: WebFontSet, val spec: FontS
         out.add(Seg(text.substring(start), if (cur == null) spec else specFor(cur)))
         return out
     }
-    private companion object { val SYSTEM = Any() }
+    private companion object { val SYSTEM = Any(); const val LOW_LIMIT = 0x3000 }
 }
