@@ -11,6 +11,7 @@ import android.content.Intent
 import android.os.Build
 import android.widget.ScrollView
 import android.widget.TextView
+import app.palladium.engine.page.Memory
 import java.io.File
 
 /**
@@ -26,9 +27,9 @@ object CrashReporter {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             // out of memory on a worker thread (not the UI thread) is not a crash: the engine stops the pages' scripts and the app goes on
-            if (t !== android.os.Looper.getMainLooper().thread && app.palladium.engine.page.Memory.isOom(e)) {
+            if (t !== android.os.Looper.getMainLooper().thread && Memory.isOom(e)) {
                 android.util.Log.w("Palladium", "out of memory on thread '${t.name}', contained", e)
-                app.palladium.engine.page.Memory.containOutOfMemory("thread ${t.name}")
+                Memory.containOutOfMemory("thread ${t.name}")
                 return@setDefaultUncaughtExceptionHandler
             }
             try {
