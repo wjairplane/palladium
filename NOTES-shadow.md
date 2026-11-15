@@ -40,3 +40,14 @@ Hand-over file: kept current at every commit (done, next, design, known gaps).
 ## MDN known gaps after this (1385 px, replay)
 - The sidebar ad (`mdn-placement-sidebar`) is wider than its column and runs off the right edge; not diagnosed (layout of the ad's shadow content, a live third-party ad: `snap4` has the one drawn when it was recorded).
 - The search modal opens and shows its input; results need `search-index.json` (recorded in the replay); typing is not simulated.
+
+## Measurements (replays, this container, noisy; base 8550d96, "new" = 36a33bf; interleaved base/new x2)
+| page | base | new |
+|---|---|---|
+| MDN 1385 (snap4 vs snap3) | 6 scripts, 1 error (`CSSStyleSheet`), 13 components fail; style 1 pass/1327 elements; scripts 1.0-1.3 s | 6 scripts, 0 errors, components render; style 13-14 passes/12.6-14 k elements, 0.36-0.39 s; scripts 1.7-1.9 s (more code runs) |
+| NYT | 56 found, 3 script errors, 360 module files, style 41-43 passes/21 k elements 2.3-3.6 s | 58 found (2 more scripts), 3 errors, same; style 41 passes/21 k elements 2.5-4.6 s (noise), pending timers 128 vs 1650 (not investigated) |
+| BBC News (1385) | 0 script errors, style 32 passes/6.8 k 0.33 s | same errors; 0.34-0.41 s |
+| Wikipedia Cat (412) | 0 errors; one run in each build draws a CentralNotice banner (random) | 0 errors |
+`jsbench.sh` interleaved x2: geometric mean new/base 0.92, 0.92. LayoutBench BBC/Wikipedia: style, boxes and layout within noise. Full engine suite: 493 tests, all green (PageReleaseTest and CompiledCodeMemoryTest included).
+PNG renders: BBC/Wikipedia differ from before only where a box-shadow sat under a transparent box (intended, `Painter.outerShadow`). MDN before/after PNGs: /tmp/claude-0/sd/final/mdn-{1385,411}-{before,after}.png (not in the repo).
+MDN taps (PROFILE_TAPS, 1385 px): search button opens the search modal (dialog shows its input), theme button opens its Light/Dark/OS menu, header dropdown tap runs its handlers (DOM changed in each). MDN at 411 px: 0 errors, but the page lays out wider than the viewport (text cut on the right; the sidebar toggle, theme and language buttons are new there): not diagnosed.
