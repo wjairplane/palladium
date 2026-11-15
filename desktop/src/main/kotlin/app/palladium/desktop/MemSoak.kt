@@ -189,7 +189,7 @@ object MemSoak {
                 val out = ProcessBuilder("jcmd", ProcessHandle.current().pid().toString(), "GC.class_histogram").redirectErrorStream(true).start().inputStream.bufferedReader().readLines()
                 out.filter { !it.startsWith("Picked up") }.take(26).forEach { println("    $it") }
             }
-            if (System.getenv("SOAK_JSLOG") == "1") synchronized(logs) { logs.filter { it.startsWith("js:") || it.startsWith("console:") || it.startsWith("scripts:") || it.startsWith("memory:") }.take(60).forEach { println("    " + it.take(400)) } }
+            if (System.getenv("SOAK_JSLOG") == "1") synchronized(logs) { logs.filter { it.startsWith("js:") || it.startsWith("console:") || it.startsWith("scripts:") || it.startsWith("memory:") }.take(System.getenv("SOAK_JSLOG_N")?.toInt() ?: 60).forEach { println("    " + it.take(400)) } }
             if (System.getenv("SOAK_LOG") == "1") logs.filter { it.startsWith("load:") || it.contains("profile:") || it.contains("scripts:") }.forEach { println("    " + it.take(300)) }
         }
         if (System.getenv("SOAK_SIZES") != null) RetainSizes.report(tab.page, System.getenv("SOAK_SIZES")!!.toIntOrNull() ?: 4)
