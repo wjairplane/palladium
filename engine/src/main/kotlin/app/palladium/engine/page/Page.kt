@@ -644,7 +644,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     internal fun <T> fetchingNow(f: () -> T): T { fetching.incrementAndGet(); try { return f() } finally { if (fetching.decrementAndGet() == 0) flushCancelled() } }
     internal fun flushCancelled() {
         if (!pool.isShutdown || fetching.get() != 0) return
-        for (k in cancelledBy.keys.toList()) { val n = cancelledBy.remove(k)?.get() ?: 0; if (n > 0) platform.log("$k: $n cancelled (page closed)") }
+        for (k in cancelledBy.keys) { val n = cancelledBy.remove(k)?.get() ?: 0; if (n > 0) platform.log("$k: $n cancelled (page closed)") }
     }
 
     companion object {
