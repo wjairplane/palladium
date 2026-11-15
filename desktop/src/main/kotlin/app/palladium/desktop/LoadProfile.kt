@@ -230,6 +230,10 @@ object LoadProfile {
             javax.imageio.ImageIO.write(im, "png", java.io.File(f))
         }
         // PROFILE_DOM=<file>: the document as serialized after the load (and the live seconds), with its SHA-1, to compare two engine builds on a replayed page
+        // PROFILE_SHADOWS=1: every shadow host with the start of its shadow tree's markup
+        if (System.getenv("PROFILE_SHADOWS") == "1") for (h in tab.page.doc.documentElement!!.deepDescendants()) h.shadow?.let { sr ->
+            System.err.println("shadow <${h.localName}> ${sr.mode}: " + sr.children.joinToString("") { app.palladium.engine.js.dom.DomBindings.serialize(it) }.take(500).replace('\n', ' '))
+        }
         System.getenv("PROFILE_DOM")?.let { f ->
             val html = app.palladium.engine.js.dom.DomBindings.serialize(tab.page.doc.documentElement!!)
             java.io.File(f).writeText(html)

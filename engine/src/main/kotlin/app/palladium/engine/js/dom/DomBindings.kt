@@ -353,6 +353,18 @@ object DomBindings {
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
         method(elementProto, "hasAttribute", 1) { t, a, _ -> el(t).hasAttribute(str(a.arg(0))) }
+        method(elementProto, "hasAttributes", 0) { t, _, _ -> el(t).attrs.isNotEmpty() }
+        method(elementProto, "toggleAttribute", 1) { t, a, _ ->
+            val e = el(t); val n = str(a.arg(0)); val has = e.hasAttribute(n)
+            val want = if (a.arg(1) === Undefined) !has else JS.toBoolean(a.arg(1))
+            if (want && !has) e.setAttribute(n, "") else if (!want && has) e.removeAttribute(n)
+            want
+        }
+        // the namespaced forms treat the local name as the attribute's name (no attribute here lives in a namespace)
+        method(elementProto, "getAttributeNS", 2) { t, a, _ -> el(t).getAttribute(str(a.arg(1)).substringAfter(':')) ?: JSNull }
+        method(elementProto, "setAttributeNS", 3) { t, a, _ -> el(t).setAttribute(str(a.arg(1)), str(a.arg(2))); Undefined }
+        method(elementProto, "removeAttributeNS", 2) { t, a, _ -> el(t).removeAttribute(str(a.arg(1)).substringAfter(':')); Undefined }
+        method(elementProto, "hasAttributeNS", 2) { t, a, _ -> el(t).hasAttribute(str(a.arg(1)).substringAfter(':')) }
         method(elementProto, "getAttributeNames", 0) { t, _, _ -> newArray(el(t).attrs.keys.toList()) }
         accessor(elementProto, "innerHTML", { t, _, _ -> serializeChildren(el(t)) }) { t, a, _ ->
             val e = el(t)
