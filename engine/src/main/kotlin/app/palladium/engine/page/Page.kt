@@ -103,6 +103,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     @Volatile private var scripts: ScriptRunner? = null
     /** Tests: called on the script thread with the page's realm once its APIs are installed, before the first script runs. */
     internal var onRealmCreated: ((app.palladium.engine.js.Realm) -> Unit)? = null
+    /** Harness only (`PROFILE_EVAL`): run [code] in the page's realm. */
+    fun evalHarness(code: String) { scripts?.evalHarness(code) }
     fun startTimers() { if (liveScripts) scripts?.startLive() }
     /** Timers and animation frames wait while the page isn't visible. */
     fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
@@ -136,6 +138,24 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     })
     /** What layout, paint and hit tests measure text with: the platform's measurer plus this page's web fonts. */
     val measurer: TextMeasurer = WebFontMeasurer(platform.measurer, fontSet)
+    init { fontSet.enabled = webFontsDefault }
+    /**
+     * Tells the font set about the `@font-face` rules of the page's style sheets now (a layout does it too, from the style pass), for scripts that ask
+     * `document.fonts` before any layout has run. Media and `@supports` conditions are evaluated as the cascade does.
+     */
+    internal fun syncFontRules() {
+        val out = ArrayList<FontFaceRule>(); val e = env()
+        fun walk(rules: List<Rule>) { for (r in rules) when (r) {
+            is FontFaceRule -> out.add(r)
+            is MediaRule -> if (MediaEval.matches(r.query, e)) walk(r.rules)
+            is SupportsRule -> if (StyleEngine.supportsCondition(r.cond)) walk(r.rules)
+            is LayerRule -> walk(r.rules)
+            else -> {}
+        } }
+        val snapshot = synchronized(this) { ArrayList(sheets) }
+        for ((sh, media) in snapshot) if (media.isBlank() || MediaEval.matches(media, e)) walk(sh.rules)
+        fontSet.update(out)
+    }
     private var fontTimerPool: java.util.concurrent.ScheduledThreadPoolExecutor? = null
     @Synchronized private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-fonts").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it }
     private fun originOf(u: String): String = try { java.net.URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else "null" } } catch (e: Exception) { "null" }
@@ -687,6 +707,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
 
     companion object {
+        /** Harness only: false makes new pages keep the fallback fonts (`PROFILE_FONTS=0`), to compare with and without web fonts. */
+        @JvmField @Volatile var webFontsDefault = true
         /** Decoded pixels one page may hold (estimated from the images' sizes). */
         const val MAX_IMAGE_BYTES = 160L shl 20
         /** A size that differs by float noise (a view measured twice) is not a change: scripts would get a `resize` and the page a second layout. */

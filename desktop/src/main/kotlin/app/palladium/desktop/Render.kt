@@ -32,6 +32,13 @@ object AwtPlatform : Platform {
     override fun log(msg: String) { System.err.println(msg) }
 }
 
+/** The first layout asked for the fonts its text uses; wait for them (bounded) so the layouts that follow have them, as a browser's relayout does. */
+fun waitForFonts(page: Page, maxMs: Long = 20000) {
+    val end = System.currentTimeMillis() + maxMs
+    while (page.fontSet.loading && System.currentTimeMillis() < end) Thread.sleep(20)
+    if (page.fontSet.stats.requests.get() > 0) System.err.println("fonts: ${page.fontSet.stats.requests.get()} requested, ${page.fontSet.stats.loaded.get()} loaded, ${page.fontSet.stats.failed.get()} failed, ${page.fontSet.stats.bytes.get()} bytes downloaded, ${page.fontSet.stats.decodeMs.get()} ms fetch+decode")
+}
+
 /** Usage: render <url|file> <out.png> [deviceWidth] [maxHeight] */
 fun main(args: Array<String>) {
     val src = args.getOrNull(0) ?: error("usage: render <url|file> <out.png> [width] [height]")
@@ -46,7 +53,9 @@ fun main(args: Array<String>) {
     val t0 = System.currentTimeMillis()
     if (File(src).exists()) page.loadHtml(File(src).readText(), File(src).toURI().toString()) else page.load(src)
     val t1 = System.currentTimeMillis()
+    if (System.getenv("PALLADIUM_FONTS") == "0") page.fontSet.enabled = false
     page.layout()
+    waitForFonts(page)
     page.prefetchCssImages(); Snapshot.finish()
     val tree = page.layout()
     val t2 = System.currentTimeMillis()

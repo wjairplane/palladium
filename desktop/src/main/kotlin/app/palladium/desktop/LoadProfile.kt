@@ -91,6 +91,7 @@ object LoadProfile {
             if (saveDir != null) synchronized(saveDir) { val n = saveDir.listFiles()!!.size; java.io.File(saveDir, "%03d-%s".format(n, r.url.substringBefore('?').substringAfterLast('/').ifEmpty { "index" }.take(60))).writeBytes(r.body); java.io.File(saveDir, "index.txt").appendText("%03d %d %s\n".format(n, r.status, r.url)) }
             out
         }
+        if (System.getenv("PROFILE_FONTS") == "0") app.palladium.engine.page.Page.webFontsDefault = false
         tab = Tab(platform, http, listener)
         tab.javascriptEnabled = System.getenv("PALLADIUM_JS") != "0"
         tab.deviceWidth = dw; tab.deviceHeight = 800.0
@@ -237,8 +238,23 @@ object LoadProfile {
             javax.imageio.ImageIO.write(im, "png", java.io.File(f))
         }
         // PROFILE_DOM=<file>: the document as serialized after the load (and the live seconds), with its SHA-1, to compare two engine builds on a replayed page
+        // web fonts: wait (bounded) for the ones the last layout asked for and for the relayout they cause, then report what they cost
+        run {
+            val pg = tab.page; val end = System.currentTimeMillis() + 20000
+            // a layout with the fonts that arrived may need others (other characters, other weights): until none are asked for any more
+            for (round in 0 until 6) {
+                while (pg.fontSet.loading && System.currentTimeMillis() < end) Thread.sleep(20)
+                if (pg.fontSet.stats.requests.get() == 0) break
+                Thread.sleep(250)
+                val v = pg.fontSet.loadVersion.get(); val req = pg.fontSet.stats.requests.get()
+                pg.ensureLayout()
+                if (pg.fontSet.stats.requests.get() == req && !pg.fontSet.loading && pg.fontSet.loadVersion.get() == v) break
+            }
+            val st = pg.fontSet.stats
+            System.err.println("FONTS requested=${st.requests.get()} loaded=${st.loaded.get()} failed=${st.failed.get()} bytes=${st.bytes.get()} fetchDecodeMs=${st.decodeMs.get()} relayoutNotifies=${st.notifies.get()}")
+        }
         // PROFILE_EVAL=<file>: its JavaScript runs in the page after the load (a script element inserted by this thread; console.log shows with PROFILE_LOG=1)
-        System.getenv("PROFILE_EVAL")?.let { f -> val d = tab.page.doc; synchronized(tab.page) { val e = d.createElement("script"); e.appendChild(d.createTextNode(java.io.File(f).readText())); d.body?.appendChild(e) }; Thread.sleep(1500) }
+        System.getenv("PROFILE_EVAL")?.let { f -> tab.page.evalHarness(java.io.File(f).readText()); Thread.sleep(1500) }
         // PROFILE_BOX=<class substring | tag=name>: that element and its flat-tree ancestors with display, position and border box (to find what moved)
         System.getenv("PROFILE_BOX")?.let { sel -> val pg = tab.page; val tr = pg.ensureLayout()
             val el = pg.doc.documentElement!!.deepDescendants().filter { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }.toList().getOrNull(System.getenv("PROFILE_BOX_INDEX")?.toIntOrNull() ?: 0)   // PROFILE_BOX_INDEX=n: the n-th match

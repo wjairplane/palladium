@@ -36,6 +36,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     /** Scripts' style passes: their sheet list follows the DOM, the page's own is a snapshot, so each keeps its own (see [StyleCache]). */
     private val styleCache = StyleCache()
     private var cacheVersion = -1
+    private var cacheFonts = -1
     private var cacheKey = ""
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
     private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean(); private val boxesPending = AtomicBoolean()
@@ -53,7 +54,8 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val key = key(env)
         // the page's own tree when it is current: same DOM, same environment (a rotation may not have marked it dirty yet)
         page.tree?.let { if ((!page.dirty || page.treeStillCurrent()) && page.layoutDocVersion == doc.renderVersion && it.doc === doc && key(it.engine.env) == key) return it }
-        cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && it.doc === doc) return it }
+        val fv = page.fontSet.loadVersion.get()
+        cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && cacheFonts == fv && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
         val v = doc.renderVersion
         val t0 = System.nanoTime()
@@ -63,7 +65,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats, scoped) } }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
-        cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
+        cache = t; cacheVersion = v; cacheKey = key; cacheFonts = fv; layouts++; layoutNanos += System.nanoTime() - t0
         t
     }
 

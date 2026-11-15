@@ -37,6 +37,7 @@ object MemSoak {
     private fun used(): Long { if (System.getenv("SOAK_DROP") == "1") app.palladium.engine.page.Memory.dropShared(); System.gc(); Thread.sleep(150); System.gc(); val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
 
     @JvmStatic fun main(args: Array<String>) {
+        if (System.getenv("SOAK_FONTS") == "0") app.palladium.engine.page.Page.webFontsDefault = false   // the control: no web fonts
         val url = args[0]; val dw = args.getOrNull(1)?.toDouble() ?: 1385.0; val dh = args.getOrNull(2)?.toDouble() ?: 830.0
         val loads = args.getOrNull(3)?.toInt() ?: 5; val settle = args.getOrNull(4)?.toLong() ?: 6L
         val taps = args.getOrNull(5)?.split(';')?.filter { it.isNotBlank() } ?: emptyList(); val alt = args.getOrNull(6)

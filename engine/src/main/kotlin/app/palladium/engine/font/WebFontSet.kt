@@ -54,7 +54,7 @@ class WebFontSet(private val host: Host) {
         @Volatile var bytes = 0
     }
 
-    class Face(val def: FontFaceDef) {
+    class Face(@Volatile var def: FontFaceDef) {
         val status = AtomicInteger(UNLOADED)
         @Volatile var file: FontFile? = null
         @Volatile var error: String? = null
@@ -77,6 +77,8 @@ class WebFontSet(private val host: Host) {
     private val memo = ConcurrentHashMap<FontSpec, Resolved>()
     private val localMemo = ConcurrentHashMap<String, Boolean>()
     @Volatile private var closed = false
+    /** False: faces are declared but never loaded (text keeps the fallback fonts); for comparing with and without web fonts. */
+    @Volatile var enabled = true
     /** Bumped whenever what a face can draw changes: resolutions made earlier are recomputed. */
     val version = AtomicInteger()
     /** Bumped when a face finished loading or failed: a layout made before it may differ from one made after. */
@@ -93,6 +95,10 @@ class WebFontSet(private val host: Host) {
     private val downloaded = AtomicLong(); private val registered = AtomicLong()
     private val started = AtomicInteger()
     private val inFlight = AtomicInteger()
+    /** Faces whose download was asked for and has not settled. */
+    val loadingFaces = AtomicInteger()
+    /** A face started loading or a batch settled (any thread): `document.fonts` looks at its status again. */
+    @Volatile var onActivity: (() -> Unit)? = null
     val stats = Stats()
     class Stats { val requests = AtomicInteger(); val loaded = AtomicInteger(); val failed = AtomicInteger(); val bytes = AtomicLong(); val decodeMs = AtomicLong(); val notifies = AtomicInteger() }
 
@@ -117,9 +123,10 @@ class WebFontSet(private val host: Host) {
     /** A face made by a script (the `FontFace` constructor, once added to `document.fonts`). */
     fun addScriptFace(f: Face) {
         synchronized(this) { f.fromScript = true; if (f !in scriptFaces) scriptFaces.add(f); if (f !in allFaces) allFaces.add(f); rebuild() }
+        if (f.status.get() == LOADED) changedSoon()   // text that names the family can use it now
     }
-    fun removeScriptFace(f: Face) { synchronized(this) { scriptFaces.remove(f); rebuild() } }
-    fun clearScriptFaces() { synchronized(this) { scriptFaces.clear(); rebuild() } }
+    fun removeScriptFace(f: Face) { synchronized(this) { scriptFaces.remove(f); rebuild() }; if (f.status.get() == LOADED) changedSoon() }
+    fun clearScriptFaces() { val had = synchronized(this) { scriptFaces.any { it.status.get() == LOADED }.also { scriptFaces.clear(); rebuild() } }; if (had) changedSoon() }
     fun faces(): List<Face> = synchronized(this) { ArrayList(allFaces) }
     /** Faces now in effect (declared by the current rules, plus script ones), in declaration order. */
     fun effectiveFaces(): List<Face> = synchronized(this) { (activeRules.mapNotNull { ruleFaces[it] } + scriptFaces).distinct() }
@@ -167,9 +174,9 @@ class WebFontSet(private val host: Host) {
 
     /** Starts the face's download if nothing has (called from layout when text needs it). */
     internal fun request(face: Face) {
-        if (closed || !face.status.compareAndSet(UNLOADED, LOADING)) return
-        stats.requests.incrementAndGet()
-        if (!host.submit { runLoad(face) }) { face.status.set(UNLOADED) }
+        if (closed || !enabled || !face.status.compareAndSet(UNLOADED, LOADING)) return
+        stats.requests.incrementAndGet(); loadingFaces.incrementAndGet()
+        if (!host.submit { runLoad(face) }) { face.status.set(UNLOADED); loadingFaces.decrementAndGet() } else onActivity?.invoke()
     }
 
     /** `FontFace.load()`/`document.fonts.load()`: start loading now whatever the text. */
@@ -184,7 +191,7 @@ class WebFontSet(private val host: Host) {
             var lastError = "no usable source"
             for (src in face.def.sources) {
                 if (!src.supported) continue
-                if (closed) { face.status.set(UNLOADED); return }
+                if (closed) { face.status.set(UNLOADED); loadingFaces.decrementAndGet(); return }
                 if (src.local != null) {
                     if (!(localMemo.getOrPut(src.local.lowercase()) { host.hasLocal(src.local) })) continue
                     val f = files.computeIfAbsent("local:" + src.local.lowercase()) { FontFile(it).also { f -> f.local = src.local; f.done.complete(true) } }
@@ -200,7 +207,7 @@ class WebFontSet(private val host: Host) {
                 } else mine = false
                 if (mine) {
                     val ok = try { fetchAndRegister(file, url) } catch (e: Throwable) {
-                        if (host.isCancel(e) || closed) { files.remove(url, file); file.done.complete(false); face.status.set(UNLOADED); return }
+                        if (host.isCancel(e) || closed) { files.remove(url, file); file.done.complete(false); face.status.set(UNLOADED); loadingFaces.decrementAndGet(); return }
                         lastError = "$url: ${e.message ?: e.javaClass.simpleName}"; false
                     }
                     if (!ok && file.coverage == null && lastError == "no usable source") lastError = "$url: failed"
@@ -215,7 +222,7 @@ class WebFontSet(private val host: Host) {
             }
             settle(face, false, lastError)
         } catch (e: Throwable) {
-            if (host.isCancel(e) || closed) { face.status.set(UNLOADED); return }
+            if (host.isCancel(e) || closed) { face.status.set(UNLOADED); loadingFaces.decrementAndGet(); return }
             settle(face, false, "${e.javaClass.simpleName}: ${e.message}")
         } finally { inFlight.decrementAndGet() }
     }
@@ -227,7 +234,9 @@ class WebFontSet(private val host: Host) {
         downloaded.addAndGet(bytes.size.toLong()); stats.bytes.addAndGet(bytes.size.toLong())
         file.bytes = bytes.size
         val ok = registerBytes(file, bytes)
-        stats.decodeMs.addAndGet((System.nanoTime() - t0) / 1_000_000)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        stats.decodeMs.addAndGet(ms)
+        if (ok) host.log("web font: ${url.take(120)} ${bytes.size} bytes, ${file.axes.size} axes, fetch+decode $ms ms")
         return ok
     }
 
@@ -251,11 +260,13 @@ class WebFontSet(private val host: Host) {
 
     private fun settle(face: Face, ok: Boolean, err: String?) {
         face.error = err
-        face.status.set(if (ok) LOADED else FAILED)
-        if (ok) stats.loaded.incrementAndGet() else { stats.failed.incrementAndGet(); host.log("web font ${face.def.family}: $err") }
+        face.status.set(if (ok) LOADED else FAILED); loadingFaces.decrementAndGet()
+        if (ok) stats.loaded.incrementAndGet() else { stats.failed.incrementAndGet(); host.log("web font ${face.def.family} ${fmtW(face.def)}: $err") }
         face.settled.complete(face)
         changedSoon()
     }
+
+    private fun fmtW(d: FontFaceDef) = if (d.weightMin == d.weightMax) d.weightMin.toInt().toString() else "${d.weightMin.toInt()}-${d.weightMax.toInt()}"
 
     // ------------------------------------------------------------------ change notification (batched)
     private val pending = AtomicBoolean()
@@ -272,7 +283,7 @@ class WebFontSet(private val host: Host) {
         if (closed) return
         stats.notifies.incrementAndGet()
         host.changed()
-        onSettled?.invoke()
+        onSettled?.invoke(); onActivity?.invoke()
     }
 
     /** True while any face is downloading. */
@@ -280,7 +291,7 @@ class WebFontSet(private val host: Host) {
 
     /** The page is closed: downloads stop, fonts are unregistered, nothing is notified. */
     fun release() {
-        closed = true; onSettled = null
+        closed = true; onSettled = null; onActivity = null
         val ids = files.values.map { it.id }
         files.clear(); memo.clear()
         synchronized(this) { ruleFaces.clear(); scriptFaces.clear(); allFaces.clear(); activeRules = emptyList(); state = State(emptyMap()) }
@@ -322,6 +333,15 @@ class Resolved internal constructor(private val set: WebFontSet, val spec: FontS
                 }
                 break   // the first face whose range has the character decides; if it cannot draw it yet, the next family does
             }
+        }
+        return null
+    }
+
+    /** The face that would draw [cp] if it were loaded (its state is whatever it is; nothing is requested): null for a platform font. For `document.fonts.check/load`. */
+    fun matchFor(cp: Int): WebFontSet.Face? {
+        for (step in steps) {
+            if (step == null) return null
+            for (i in step.indices.reversed()) { val f = step[i]; if (f.def.covers(cp)) return f }
         }
         return null
     }

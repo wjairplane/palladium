@@ -7,6 +7,7 @@ import app.palladium.engine.dom.Text
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
 import app.palladium.engine.js.dom.EventObj
+import app.palladium.engine.js.dom.FontApis
 import app.palladium.engine.js.dom.NetApis
 import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
@@ -212,6 +213,8 @@ class ScriptRunner(private val page: Page) {
      * Run [task] on the script thread and wait; a cancelled load stops the page's scripts, and so does a script still running after
      * [timeoutMs] if [stopOnTimeout] (else the wait ends and the task goes on: [loadOutlasted]).
      */
+    /** Harness only: runs [code] as a classic script appended to the body, on the script thread (a script element inserted from another thread is ignored). */
+    fun evalHarness(code: String) { submit(30_000) { val d = page.doc; val e = d.createElement("script"); e.appendChild(d.createTextNode(code)); d.body?.appendChild(e) } }
     private fun <T> submit(timeoutMs: Long, stopOnTimeout: Boolean = true, task: () -> T): T? {
         val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (!stopped) page.platform.log("js: $e"); throw e } } }
             catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
@@ -466,6 +469,7 @@ class ScriptRunner(private val page: Page) {
         r.modules.host = moduleHost
         h.log = { page.platform.log("js: $it") }
         WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
+        FontApis.install(r, page.doc, h, page.fontSet) { page.syncFontRules() }
         if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
         else NetApis.install(r, page.doc, h, page.http, page.referrer)
         installWindow(r)

@@ -42,9 +42,14 @@ class FontFaceDef(
         fun parse(rule: FontFaceRule): FontFaceDef? {
             val d = HashMap<String, String>()
             for (decl in rule.decls) d[decl.prop.lowercase()] = decl.value.trim()
+            return fromDescriptors(d, requireSrc = true)
+        }
+
+        /** The descriptors by name (`font-family`, `src`, `font-weight`...). Without [requireSrc] (a face whose data a script provides) `src` may be missing. */
+        fun fromDescriptors(d: Map<String, String>, requireSrc: Boolean): FontFaceDef? {
             val family = d["font-family"]?.let { parseFamily(it) } ?: return null
-            val sources = parseSrc(d["src"] ?: return null)
-            if (sources.isEmpty()) return null
+            val sources = d["src"]?.let { parseSrc(it) } ?: if (requireSrc) return null else emptyList()
+            if (sources.isEmpty() && requireSrc) return null
             var wMin = 400.0; var wMax = 400.0
             d["font-weight"]?.let { v -> parseWeight(v)?.let { wMin = it.first; wMax = it.second } }
             var style = Style.NORMAL; var oMin = 14.0; var oMax = 14.0
