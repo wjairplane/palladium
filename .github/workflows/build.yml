@@ -20,12 +20,11 @@ jobs:
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then mkdir -p ~/.android && echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore; fi
       - name: Test engine and build APKs
         run: ./gradlew --no-daemon :engine:test :app:assembleDebug :app:assemblePreview
-      - uses: actions/upload-artifact@v4
-        with:
-          name: palladium-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
       # not debuggable: the build to judge speed with (same app id and key as the debug APK of this run)
       - uses: actions/upload-artifact@v4
+        # a full artifact quota must not turn a good build red
+        continue-on-error: true
         with:
           name: palladium-preview-apk
           path: app/build/outputs/apk/preview/app-preview.apk
+          retention-days: 2
