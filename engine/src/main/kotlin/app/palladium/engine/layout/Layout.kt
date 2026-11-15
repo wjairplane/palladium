@@ -717,6 +717,9 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     fun outerMin(b: Box): Double { resolveBox(b, 0.0); return minContentOuter(b, true) }
     fun outerMax(b: Box): Double { resolveBox(b, 0.0); return minContentOuter(b, false) }
     private fun minContentOuter(b: Box, min: Boolean): Double {
+        // padding, borders and margins must be resolved before they are read: a child measured through its parent's intrinsic size
+        // (computeIntrinsic) had not been resolved yet, so its padding was missing from the parent's width until some earlier pass had resolved it
+        resolveBox(b, 0.0)
         val s = b.style
         val extra = b.pl + b.pr + b.bl + b.br + (if (s.marginLeft.isAuto) 0.0 else s.marginLeft.resolve(0.0)) + (if (s.marginRight.isAuto) 0.0 else s.marginRight.resolve(0.0))
         val wSpec = s.width

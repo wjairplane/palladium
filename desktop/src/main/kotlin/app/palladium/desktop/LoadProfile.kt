@@ -138,13 +138,18 @@ object LoadProfile {
         }
         // PROFILE_TAPS="sel@ms;sel@ms": taps in turn (sel: a class substring, or `tag=name` / `part=name`; also inside shadow trees); after each one the page is
         // given PROFILE_TAP_WAIT ms (2500), laid out and, with PROFILE_TAP_PNG=<prefix>, written to <prefix>-<n>.png. The `tap:` lines of the log say what the handlers and the default action did.
+        var tapThread: Thread? = null
         System.getenv("PROFILE_TAPS")?.let { specs ->
-            Thread {
+            tapThread = Thread {
                 for ((n, spec) in specs.split(';').withIndex()) try {
                     val sel = spec.substringBefore('@'); val at = spec.substringAfter('@').toLongOrNull() ?: 3000L
                     Thread.sleep(at)
-                    val el = tab.page.doc.documentElement?.deepDescendants()?.firstOrNull { e ->
-                        when { sel.startsWith("tag=") -> e.localName == sel.substring(4); sel.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel.substring(5)); else -> (e.getAttribute("class") ?: "").contains(sel) } }
+                    // `sel#n` takes the n-th match (from 0); `text=Learn` matches an element whose text is exactly that and which is a button or link
+                    val nth = sel.substringAfterLast('#', "").toIntOrNull(); val sel2 = if (nth != null) sel.substringBeforeLast('#') else sel
+                    val el = tab.page.doc.documentElement?.deepDescendants()?.filter { e ->
+                        when { sel2.startsWith("tag=") -> e.localName == sel2.substring(4); sel2.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel2.substring(5))
+                            sel2.startsWith("text=") -> (e.localName == "button" || e.localName == "a") && e.textContent.trim() == sel2.substring(5)
+                            else -> (e.getAttribute("class") ?: "").contains(sel2) } }?.toList()?.getOrNull(nth ?: 0)
                     if (el == null) { platform.log("profile taps #$n: no element for '$sel'"); continue }
                     val v0 = tab.page.doc.renderVersion
                     platform.log("profile taps #$n: tapping <${el.localName}> class='${el.getAttribute("class")}' in ${if (el.treeRoot() is app.palladium.engine.dom.ShadowRoot) "a shadow tree" else "the document"}")
@@ -166,6 +171,8 @@ object LoadProfile {
         val loadMs = System.currentTimeMillis() - t0
         Snapshot.finish()
         Thread.sleep(after * 1000)
+        // the taps run on their own thread at their own times: wait for the last one (and its PNG) instead of exiting under it (the earlier tool exited first, so no PNG was ever written)
+        tapThread?.join(180_000)
         sampling.set(false)
         System.err.println("---- log")
         logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(if (it.contains("profile:")) it else it.take(400)) }
@@ -234,13 +241,19 @@ object LoadProfile {
         System.getenv("PROFILE_EVAL")?.let { f -> val d = tab.page.doc; synchronized(tab.page) { val e = d.createElement("script"); e.appendChild(d.createTextNode(java.io.File(f).readText())); d.body?.appendChild(e) }; Thread.sleep(1500) }
         // PROFILE_BOX=<class substring | tag=name>: that element and its flat-tree ancestors with display, position and border box (to find what moved)
         System.getenv("PROFILE_BOX")?.let { sel -> val pg = tab.page; val tr = pg.ensureLayout()
-            val el = pg.doc.documentElement!!.deepDescendants().firstOrNull { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }
+            val el = pg.doc.documentElement!!.deepDescendants().filter { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }.toList().getOrNull(System.getenv("PROFILE_BOX_INDEX")?.toIntOrNull() ?: 0)   // PROFILE_BOX_INDEX=n: the n-th match
             if (System.getenv("PROFILE_KIDS") == "1" && el != null) for (c in el.flatChildren()) if (c is app.palladium.engine.dom.Element) { val b = tr.boxes[c]; val st = tr.styles[c]; System.err.println("kid <${c.localName}${c.getAttribute("class")?.let { ".$it".take(40) } ?: ""}> display=${st?.display} pos=${st?.position} ${b?.let { "x=%.0f y=%.0f w=%.0f h=%.0f".format(it.x, it.y, it.w, it.h) }}") }
             var n: app.palladium.engine.dom.Node? = el
             while (n != null) { if (n is app.palladium.engine.dom.Element) { val b = tr.boxes[n]; val st = tr.styles[n]; System.err.println("box <${n.localName}${n.getAttribute("class")?.let { ".$it".take(40) } ?: ""}> display=${st?.display} pos=${st?.position} ${b?.let { "x=%.0f y=%.0f w=%.0f h=%.0f".format(it.x, it.y, it.w, it.h) }}") }; n = n.composedParent() } }
+        // PROFILE_WIDE=1: elements whose border box ends right of the layout width, outermost first (flat tree, depth shown); to find what forces a page wider than its viewport
+        if (System.getenv("PROFILE_WIDE") == "1") { val pg = tab.page; val tr = pg.ensureLayout(); val lw = pg.layoutWidth; var shown = 0
+            fun walk(n: app.palladium.engine.dom.Node, d: Int) {
+                for (c in n.flatChildren()) if (c is app.palladium.engine.dom.Element) { val b = tr.boxes[c]; val st = tr.styles[c]
+                    if (b != null && b.x + b.w > lw + 1 && shown < 60) { shown++; System.err.println("wide ${"  ".repeat(minOf(d, 30))}<${c.localName}${c.getAttribute("class")?.let { ".$it".take(50) } ?: ""}> display=${st?.display} pos=${st?.position} x=%.0f w=%.0f right=%.0f (layout width %.0f)".format(b.x, b.w, b.x + b.w, lw)) }; if (d < 40) walk(c, d + 1) } }
+            System.err.println("wide: layout width $lw, scale ${pg.initialScale}, content ${pg.contentHeight}"); walk(pg.doc.documentElement!!, 0) }
         // PROFILE_SHADOWS=1: every shadow host with the start of its shadow tree's markup
         if (System.getenv("PROFILE_SHADOWS") == "1") for (h in tab.page.doc.documentElement!!.deepDescendants()) h.shadow?.let { sr ->
-            System.err.println("shadow <${h.localName}> ${sr.mode}: " + sr.children.joinToString("") { app.palladium.engine.js.dom.DomBindings.serialize(it) }.take(500).replace('\n', ' '))
+            System.err.println("shadow <${h.localName}> ${sr.mode}: " + sr.children.joinToString("") { app.palladium.engine.js.dom.DomBindings.serialize(it) }.take(System.getenv("PROFILE_SHADOWS_LEN")?.toIntOrNull() ?: 500).replace('\n', ' '))
         }
         System.getenv("PROFILE_DOM")?.let { f ->
             val html = app.palladium.engine.js.dom.DomBindings.serialize(tab.page.doc.documentElement!!)
