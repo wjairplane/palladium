@@ -136,5 +136,6 @@ object NetApis {
 
         val src = NetApis::class.java.getResourceAsStream("/app/palladium/net-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }
         if (src != null) isolate { evalScript(src, "net-prelude.js") }
+        NetApis::class.java.getResourceAsStream("/app/palladium/canvas-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }?.let { c -> isolate { evalScript(c, "canvas-prelude.js") } }
     }
 }

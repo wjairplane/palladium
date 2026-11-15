@@ -397,7 +397,7 @@ class ScriptRunner(private val page: Page) {
         realm?.interrupted = true
         timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
         dynQueue.clear(); while (true) (inflight.poll() ?: break).cancel(true)
-        realm = null; host = null; page.onImageSettled = null
+        realm = null; host = null; page.onImageSettled = null; page.onSheetSettled = null
         pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
         page.platform.log("js: $what: out of memory, page scripts stopped")
         page.platform.log("scripts: stopped (out of memory)")
@@ -474,6 +474,7 @@ class ScriptRunner(private val page: Page) {
         page.doc.insertionHook = hook
         h.images = pageImages
         page.onImageSettled = { u -> imageWatcher.settled(u) }
+        page.onSheetSettled = { u -> sheetWatcher.settled(u) }
         imageWatcher.watchDocument()
         val queue = ArrayList(scripts); parserQueue = queue
         h.onWrite = { written -> val ok = written.filter { runnable(it) }; queue.addAll(parserIndex + 1, ok.filter { !isModule(it) }); queue.addAll(ok.filter { isModule(it) }); nFound += written.size }   // written modules are deferred: after the rest
@@ -833,6 +834,7 @@ class ScriptRunner(private val page: Page) {
 
     // ------------------------------------------------------------------ images
     private val imageWatcher = ImageWatcher(page, { runEvent(it) }, { e, type -> elementEvent(e, type) })
+    private val sheetWatcher = SheetWatcher(page, { runEvent(it) }, { e, type -> elementEvent(e, type) })
     /** What `<img>` properties read from the page: `complete`, `naturalWidth`, `currentSrc`. */
     private val pageImages = object : DomBindings.ImageApi {
         override fun currentSrc(e: Element) = page.imageChoice(e)?.url ?: ""
@@ -864,10 +866,12 @@ class ScriptRunner(private val page: Page) {
             }
             for (e in found) prepare(e)
             for (n in nodes) if (n is Element) { if (n.isHtml("img", "picture", "source")) imageChanged(n, false); for (d in n.descendants()) if (d.isHtml("img")) imageChanged(d, false) }
+            for (n in nodes) if (n is Element) { if (n.isHtml("link")) sheetWatcher.update(n); for (d in n.descendants()) if (d.isHtml("link")) sheetWatcher.update(d) }
         }
         override fun attributeSet(e: Element, name: String) {
             if (Thread.currentThread() !== scriptThread || stopped) return
             if (name == "src" && e.isHtml("script")) prepare(e)
+            else if ((name == "href" || name == "rel") && e.isHtml("link")) sheetWatcher.update(e)
             else if (name == "src" || name == "srcset" || name == "sizes" || name == "media" || name == "type") { if (e.isHtml("img", "source")) imageChanged(e, e.isHtml("img") && (name == "src" || name == "srcset")) }
         }
     }
@@ -1331,7 +1335,7 @@ class ScriptRunner(private val page: Page) {
         }
         /** Error lines logged per page; later ones are only counted. */
         const val MAX_ERROR_LINES = 20
-        const val MAX_CONSOLE_LINES = 50
+        val MAX_CONSOLE_LINES = System.getenv("PALLADIUM_CONSOLE_LINES")?.toIntOrNull() ?: 50   // the env var is for diagnosing a page with LoadProfile
         /** A live page's `load` waits at most this long for scripts inserted during the load; later ones run when they arrive. */
         const val LIVE_LOAD_WAIT_MS = 3000L
         /** In a live page, timers due within this much virtual time after `load` run before the first paint. */

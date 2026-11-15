@@ -146,7 +146,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun loadHtml(html: String, baseUrl: String) {
         url = baseUrl
-        cssCache.clear(); cssFetches.clear()
+        cssCache.clear(); cssFetches.clear(); cssFailed.clear()
         preloadStylesheets(html, baseUrl)
         val t0 = System.nanoTime()
         doc = timing.allocating(timing.parseBytes) { Html.parse(html, baseUrl, scripting = javascriptEnabled) }
@@ -214,7 +214,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val href = e.getAttribute("href") ?: continue
                 val abs = UrlUtil.resolve(doc.url, href.trim())
                 // a failed fetch is remembered as an empty sheet, not retried
-                val f = try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } }
+                val f = try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { fetchCssOrEmpty(abs).also { cssCache[abs] = it } } } }
                     catch (e: RejectedExecutionException) { continue }   // page shut down
                 entries.add(f to (e.getAttribute("media") ?: ""))
             }
@@ -230,6 +230,25 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         for ((f, media) in entries) try { out.add(f.get(maxOf(1L, (deadline - System.nanoTime()) / 1_000_000), TimeUnit.MILLISECONDS) to media) }
             catch (e: InterruptedException) { Thread.currentThread().interrupt(); break }
             catch (e: Exception) { if (!isCancel(e)) platform.log("css: $e") }
+    }
+
+    /** The sheet at [abs], or an empty one if it can't be had (the failure is remembered for [sheetState]); tells [onSheetSettled] either way. */
+    private fun fetchCssOrEmpty(abs: String): Stylesheet {
+        val s = fetchCss(abs, 0)
+        if (s == null) cssFailed.add(abs)
+        val out = s ?: Stylesheet(emptyList())
+        cssCache[abs] = out
+        onSheetSettled?.invoke(abs)
+        return out
+    }
+    private val cssFailed = ConcurrentHashMap.newKeySet<String>()
+    /** 1 loaded, 2 failed, 0 not asked for yet or still on its way. */
+    fun sheetState(abs: String): Int = if (abs in cssFailed) 2 else if (cssCache.containsKey(abs)) 1 else 0
+    /** A linked stylesheet settled (loaded or failed): the script runner fires `load`/`error` on the `<link>`s that scripts added and waited for it. */
+    @Volatile var onSheetSettled: ((String) -> Unit)? = null
+    /** Start fetching the stylesheet at [abs] unless it is on its way or done (a `<link>` a script added: its `load` event waits for this). */
+    fun requestSheet(abs: String) {
+        try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { fetchCssOrEmpty(abs).also { sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
     }
 
     private fun fetchCss(abs: String, depth: Int): Stylesheet? = fetchingNow { fetchCssNow(abs, depth) }
@@ -265,7 +284,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             if ("stylesheet" !in rel || "alternate" in rel || DISABLED_ATTR.containsMatchIn(tag)) continue
             val href = ATTR_HREF.find(tag)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] }.ifEmpty { it.groupValues[3] } }?.replace("&amp;", "&")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             val abs = UrlUtil.resolve(baseUrl, href)
-            try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it } } } } catch (e: RejectedExecutionException) { return }
+            try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { fetchCssOrEmpty(abs).also { cssCache[abs] = it } } } } catch (e: RejectedExecutionException) { return }
         }
     }
 
@@ -491,7 +510,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                             val abs = UrlUtil.resolve(doc.url, href.trim())
                             val have = cssCache[abs]
                             if (have != null) out.add(ScopedSheet(sr, have, e.getAttribute("media") ?: ""))
-                            else try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; dirty = true; onInvalidate?.invoke() } } } } catch (x: RejectedExecutionException) {}
+                            else try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { fetchCssOrEmpty(abs).also { cssCache[abs] = it; dirty = true; onInvalidate?.invoke() } } } } catch (x: RejectedExecutionException) {}
                         }
                     }
                     go(e)
@@ -525,7 +544,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
                 val abs = UrlUtil.resolve(doc.url, (e.getAttribute("href") ?: continue).trim())
                 val have = cssCache[abs]
                 if (have != null) { out.add(have to (e.getAttribute("media") ?: "")); continue }
-                try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { (fetchCss(abs, 0) ?: Stylesheet(emptyList())).also { cssCache[abs] = it; sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
+                try { cssFetches.computeIfAbsent(abs) { pool.submit<Stylesheet> { fetchCssOrEmpty(abs).also { cssCache[abs] = it; sheetsSeenVersion = -1; dirty = true; onInvalidate?.invoke() } } } } catch (e: RejectedExecutionException) {}
             }
         }
         out.addAll(adoptedDocSheets())
