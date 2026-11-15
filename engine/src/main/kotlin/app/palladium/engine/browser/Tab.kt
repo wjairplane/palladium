@@ -216,6 +216,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     return@submit
                 }
                 progress = 25
+                // the new page is going to be parsed and to fetch its scripts and styles: the page being left stops and frees its heap first
+                // (still shown until the new one is). Not earlier: a failed request or a download leaves it as it was.
+                page.retire()
                 p.loadResponse(resp)
                 if (gen != generation) return@submit
                 // the final URL (after redirects), unless the page's scripts already changed it (their pushState/replaceState edit the entries)
@@ -225,8 +228,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
                 else p.layout()
                 p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
-                if (page !== p) page.shutdown()
+                val old = page
                 page = p; loadingPage = null; p.setScriptsVisible(visible)
+                if (old !== p) old.release()
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 val c0 = System.nanoTime()
@@ -256,7 +260,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 try {
                     val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
                     p.loadHtml(errorPage(url, msg), url)
-                    p.layout(); page = p
+                    p.layout()
+                    val old = page; page = p
+                    if (old !== p) old.release()
                 } catch (e2: Throwable) { platform.log("load: the error page failed too: ${e2.javaClass.simpleName}") }
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
@@ -280,7 +286,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
         val old = page
         page = p; p.setScriptsVisible(visible)
-        if (old !== p) old.shutdown()
+        if (old !== p) old.release()
         listener?.onInvalidate(this)
         return true
     }

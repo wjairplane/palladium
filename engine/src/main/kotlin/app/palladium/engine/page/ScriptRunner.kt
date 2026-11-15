@@ -244,6 +244,15 @@ class ScriptRunner(private val page: Page) {
         if (!was && realm != null) page.platform.log("scripts: stopped ($reason)" + if (nNotShown > 0) ", $nNotShown more errors not shown" else "")
     }
 
+    /**
+     * [shutdown], and the runner lets go of its realm: the task running now (if any) finishes with its own reference and the heap
+     * of a page that is being left is free as soon as that returns. Safe from any thread.
+     */
+    fun release(reason: String = "page closed") {
+        shutdown(reason)
+        realm = null; host = null
+    }
+
     /** Switch to real-time timers (see class comment). Called by the tab once the page is on screen. */
     fun startLive() {
         if (realm == null) return

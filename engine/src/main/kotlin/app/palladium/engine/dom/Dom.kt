@@ -232,6 +232,8 @@ class Element(val localName: String, val namespace: String = HTML_NS) : Node() {
     }
 
     private var content: DocumentFragment? = null
+    /** The `<template>` contents if something made them (unlike [templateContent], never creates them). */
+    internal val templateContentIfMade: DocumentFragment? get() = content
     /**
      * A `<template>`'s contents: the parser puts what is inside the tag here, not under the element, so the page never lays it out, queries it
      * or runs its scripts. `null` for every other element. There is no separate inert document: the nodes' [document] is the page's.
@@ -443,6 +445,30 @@ class Document : Node() {
     internal fun ceInserted(parent: Node, c: Node) { val h = customElements ?: return; if (!parent.isConnected) return; h.inserted(c); if (ceDepth == 0) h.flush() }
     internal fun ceRemoved(parent: Node, c: Node) { val h = customElements ?: return; if (!parent.isConnected) return; h.removed(c); if (ceDepth == 0) h.flush() }
     internal fun ceAttribute(e: Element, name: String, old: String?, value: String?) { val h = customElements ?: return; h.attribute(e, name, old, value); if (ceDepth == 0) h.flush() }
+
+    /** A stylesheet's text, media and state copied out of a script-made sheet, which is a script object that reaches the whole script heap. */
+    private class FrozenSheet(override val text: String, override val media: String, override val disabled: Boolean) : SheetSource
+    private fun freeze(l: List<Any>): List<Any> = if (l.isEmpty()) l else l.mapNotNull { (it as? SheetSource)?.let { s -> FrozenSheet(s.text, s.media, s.disabled) } }
+
+    /**
+     * The page's scripts are gone for good (the tab is leaving the page): cuts every link from this tree into their heap, so the
+     * document can go on being shown (and laid out again) without keeping the realm, its modules and timers alive: the hooks scripts
+     * installed, every node's JS wrapper ([Node.userData]), and script-made stylesheets (copied as plain text). Walks the light tree,
+     * shadow trees and template contents. Not for a thread racing with a script that still changes the DOM: hold the page's monitor.
+     */
+    fun detachScripts() {
+        insertionHook = null; customElements = null; mutationListener = null; removalListener = null; attributeListener = null; shadowListener = null
+        insertedNodes.clear()
+        adopted = freeze(adopted)
+        val stack = ArrayList<Node>(); stack.add(this)
+        while (stack.isNotEmpty()) {
+            val n = stack.removeAt(stack.size - 1)
+            n.userData = null
+            stack.addAll(n.children)
+            if (n is Element) { n.customDef = null; n.shadow?.let { stack.add(it) }; n.templateContentIfMade?.let { stack.add(it) } }
+            if (n is ShadowRoot) { n.adopted = freeze(n.adopted); n.lastSlotted = null }
+        }
+    }
 
     /** Told about nodes inserted anywhere under this document (connected or not) and attribute changes: the script runner prepares `<script>`s here. */
     var insertionHook: InsertionHook? = null

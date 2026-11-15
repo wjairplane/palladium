@@ -19,7 +19,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Multi-site mode: SOAK_SITES="url1 url2 ..." (space-separated; `data:big` is a 16000 px tall data: page, `about:home` as the tab loads it)
  * visits the sites in turn in ONE tab (a different site each load, `loads` counts the whole cycles) and prints the heap after GC for every
  * step. SOAK_FRESH=1 closes the tab and opens a new one for every page (the control: what each page costs when nothing carries over),
- * SOAK_BACK=1 also goes Back/Forward once between sites. The first argument is then ignored (pass anything).
+ * SOAK_BACK=1 also goes Back/Forward once between sites.
+ * Dwell and navigation switches: SOAK_DWELL=<sec> keeps every site whose URL contains SOAK_DWELL_MATCH (default "nytimes") open that long after
+ * its settle time, scrolling (a paint) every 2 s; each minute prints the live set after GC (and RetainSizes at depth SOAK_SIZES_AT_DWELL, a
+ * class histogram with SOAK_HISTO=1). SOAK_BUSY=<ms> runs a busy-loop script of that many ms on the page being left, 0.8 s before
+ * navigating away (a long task at navigation time). SOAK_DURING=1 prints the live set before each navigation starts and, after a forced
+ * GC, 0.3 s, 1.5 s and 4 s into the next load. The first argument is then ignored (pass anything).
  */
 object MemSoak {
     private fun matches(e: Element, s: String): Boolean {
@@ -35,6 +40,13 @@ object MemSoak {
     private fun bigDataPage(): String = "data:text/html," + java.net.URLEncoder.encode("<!doctype html><title>source</title><pre style='font:12px monospace'>" + (1..700).joinToString("\n") { "line $it: <div class=\"row\"><a href=\"/x$it\">link number $it with some text to wrap</a></div>".replace("<", "&lt;") } + "</pre>", "UTF-8").replace("+", "%20")
     /** SOAK_DROP=1: the shared caches (compiled scripts, text pieces, SVG) are emptied before each measurement: what is left is the page and anything leaked. */
     private fun used(): Long { if (System.getenv("SOAK_DROP") == "1") app.palladium.engine.page.Memory.dropShared(); System.gc(); Thread.sleep(150); System.gc(); val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
+
+    /** Sizes of the script runner's queues (reflection; the page's heap is mostly script state, so what piles up shows here). */
+    private fun runnerCounts(p: app.palladium.engine.page.Page): String = try {
+        val sr = p.javaClass.getDeclaredField("scripts").also { it.isAccessible = true }.get(p) ?: return "no scripts"
+        fun f(n: String) = sr.javaClass.getDeclaredField(n).also { it.isAccessible = true }.get(sr)
+        "timers ${(f("timers") as Collection<*>).size}, pending ids ${(f("pending") as Collection<*>).size}, frames ${(f("frames") as Collection<*>).size}, held ${(f("held") as Collection<*>).size}, soon ${(f("soon") as Collection<*>).size}, dynQueue ${(f("dynQueue") as Collection<*>).size}"
+    } catch (e: Throwable) { "counts: $e" }
 
     @JvmStatic fun main(args: Array<String>) {
         if (System.getenv("SOAK_FONTS") == "0") app.palladium.engine.page.Page.webFontsDefault = false   // the control: no web fonts
@@ -74,13 +86,41 @@ object MemSoak {
             // "url!ms": navigate away (to the next site in the list) ms after the load started, without waiting for it: a cancelled load
             val cancelMs = if (u.contains("!") && !u.startsWith("data:")) u.substringAfterLast('!').toLongOrNull() else null
             if (cancelMs != null) u = u.substringBeforeLast('!')
-            loaded = CountDownLatch(1); logs.clear()
+            loaded = CountDownLatch(1)
+            if (i > 1 && System.getenv("SOAK_BUSY") != null) {
+                val busy = System.getenv("SOAK_BUSY")!!.toLong()
+                val old = tab.page
+                Thread { try { old.evalHarness("var __t0 = Date.now(); while (Date.now() - __t0 < $busy) {}") } catch (e: Throwable) {} }.also { it.isDaemon = true }.start()
+                Thread.sleep(800)
+            }
+            val duringLogs = if (System.getenv("SOAK_DURING") == "1" && i > 1) { val l = ArrayList<String>(); println("  before the load of ${u.take(40)} starts: live ${used()} MB"); l } else null
+            logs.clear()
             if (fresh && i > 1) { tab.close(); tab = newTab() }
             val t0 = System.currentTimeMillis()
             ui.submit { tab.load(u) }.get()
+            if (duringLogs != null) Thread {
+                val t = System.currentTimeMillis()
+                for (at in longArrayOf(300, 1500, 4000)) { val w = at - (System.currentTimeMillis() - t); if (w > 0) Thread.sleep(w); println("  during the load of ${u.take(40)} at +$at ms: live ${used()} MB") }
+            }.also { it.isDaemon = true }.start()
             if (cancelMs != null) { Thread.sleep(cancelMs); println("load $i of ${u.take(60)}: cancelled after $cancelMs ms"); continue }
             val ok = loaded.await(120, TimeUnit.SECONDS); val ms = System.currentTimeMillis() - t0
             Thread.sleep(settle * 1000)
+            val dwell = System.getenv("SOAK_DWELL")?.toLongOrNull() ?: 0L
+            if (dwell > 0) println("  settled ${settle} s after the load of ${u.take(30)}: live ${used()} MB")
+            if (dwell > 0 && u.contains(System.getenv("SOAK_DWELL_MATCH") ?: "nytimes")) {
+                val d0 = System.currentTimeMillis(); val every = (System.getenv("SOAK_DWELL_EVERY")?.toLongOrNull() ?: 60L) * 1000; var nextReport = every; var k = 0
+                while (System.currentTimeMillis() - d0 < dwell * 1000) {
+                    scrollY = (if (k % 20 < 10) k % 10 else 10 - k % 10) * 700.0; paint(); k++
+                    Thread.sleep(2000)
+                    val el = System.currentTimeMillis() - d0
+                    if (el >= nextReport) {
+                        nextReport += every
+                        println("  dwell ${el / 1000} s on ${u.take(30)}: live ${used()} MB; timers pending: ${tab.scriptsBusy}; ${runnerCounts(tab.page)}")
+                        if (System.getenv("SOAK_HISTO") == "1") ProcessBuilder("jcmd", ProcessHandle.current().pid().toString(), "GC.class_histogram").redirectErrorStream(true).start().inputStream.bufferedReader().readLines().filter { !it.startsWith("Picked up") }.take(16).forEach { println("      $it") }
+                        System.getenv("SOAK_SIZES_AT_DWELL")?.toIntOrNull()?.let { RetainSizes.report(tab.page, it, 14) }
+                    }
+                }
+            }
             val peakBefore = (rt.totalMemory() - rt.freeMemory()) shr 20
             // scroll through the first screens
             for (k in 0..6) { scrollY = k * 600.0; paint(); Thread.sleep(150) }

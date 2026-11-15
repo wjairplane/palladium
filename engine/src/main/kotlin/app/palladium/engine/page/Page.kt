@@ -690,6 +690,28 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
+    /**
+     * The tab starts another page and this one is on its way out (it is still shown until the new one is). Everything that costs memory
+     * and is not needed to keep showing it goes now, before the new page starts fetching and parsing: the scripts stop (the task running
+     * now is interrupted, not waited for) and the runner lets go of its realm, downloads are cut, and the DOM's links into the script heap
+     * are cut ([Document.detachScripts], on its own thread: it waits for the page's monitor, which a task that is still unwinding holds,
+     * and nothing else waits for it). What is left is the document, its render tree and its decoded images: a still picture.
+     */
+    fun retire() {
+        val sr = scripts; scripts = null
+        sr?.release("navigating away")
+        onImageSettled = null; onSheetSettled = null; onRealmCreated = null
+        pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled()
+        styleTexts.clear(); styleCache.clear()
+        val d = doc
+        Memory.guard(Thread({ try { synchronized(this) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown() }, "palladium-release")).also { it.isDaemon = true }.start()
+    }
+    /** Counts down once [retire]'s detaching walk is over (tests and measurements wait for it). */
+    val detached = java.util.concurrent.CountDownLatch(1)
+
+    /** The page is replaced for good: [retire], and its decoded images and render tree go as well (nothing shows it any more). */
+    fun release() { retire(); images.clear(); tree = null }
+
     /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
     fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
 
