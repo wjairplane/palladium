@@ -32,6 +32,17 @@ object Snapshot {
             }
         }
     }
+    /** SOAK_SNAPS=dir1:dir2:...: replays the recorded responses of several sites in one HttpClient (responses are keyed by URL, so sites don't collide). */
+    fun installMulti(http: HttpClient, dirs: List<File>) {
+        val ok = dirs.filter { File(it, "COMPLETE").exists() }
+        http.replay = { req ->
+            val k = key(req.url)
+            val d = ok.firstOrNull { File(it, "$k.meta").exists() } ?: run { if (System.getenv("SNAP_MISS_LOG") == "1") System.err.println("snapshot miss: ${req.method} ${req.url}"); throw java.io.IOException("not in the snapshot: ${req.url}") }
+            val lines = File(d, "$k.meta").readLines()
+            val headers = lines.drop(2).filter { it.contains('\t') }.groupBy({ it.substringBefore('\t') }, { it.substringAfter('\t') })
+            Response(lines[0], lines[1].toInt(), headers, File(d, "$k.body").readBytes())
+        }
+    }
     /** Marks the snapshot complete (call after the page has loaded): the next run replays it. */
     fun finish() { System.getenv("SNAP")?.let { d -> if (!File(d, "COMPLETE").exists()) File(d, "COMPLETE").writeText("1") } }
 }

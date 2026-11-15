@@ -221,6 +221,8 @@ class MatchContext(val hover: Element? = null, val active: Element? = null, val 
     /** This context for rules of [root]'s sheets (a copy sharing the pass's memo and filter; the shared [NONE] is never changed). */
     @Synchronized fun scoped(root: ShadowRoot?): MatchContext {
         if (root === scope) return this
+        // NONE is a process-wide static: caching a context per shadow root in it would keep every shadow root (its document, its page) alive forever
+        if (this === NONE) return if (root == null) this else MatchContext(hover, active, focus, has, ancestors).also { it.scope = root }
         val m = scoped ?: java.util.IdentityHashMap<ShadowRoot, MatchContext>().also { scoped = it }
         return m.getOrPut(root ?: return base()) { MatchContext(hover, active, focus, has, ancestors).also { it.scope = root } }
     }

@@ -52,7 +52,9 @@ object MemSoak {
             val p = tab.page; val tr = p.tree ?: return@execute
             try { p.paintTree(tr, app.palladium.engine.paint.ContentCountingGfx(app.palladium.engine.paint.HitGfx(-1.0, -1.0)), PaintOptions(0.0, scrollY, p.layoutWidth, dh / p.initialScale)) } catch (e: Throwable) { logs.add("paint failed: $e") }
         }
-        fun newTab(): Tab = Tab(platform, HttpClient(), object : TabListener {
+        val http = HttpClient()
+        System.getenv("SOAK_SNAPS")?.let { Snapshot.installMulti(http, it.split(':').filter { d -> d.isNotBlank() }.map { d -> java.io.File(d) }) }
+        fun newTab(): Tab = Tab(platform, http, object : TabListener {
             override fun onInvalidate(tab: Tab) {
                 if (!pending.compareAndSet(false, true)) return
                 layoutExec.execute { try { val p = tab.page; if (p.dirty || p.tree == null) p.ensureLayout() } catch (e: Throwable) { logs.add("layout failed: $e") }; pending.set(false); paint() }
