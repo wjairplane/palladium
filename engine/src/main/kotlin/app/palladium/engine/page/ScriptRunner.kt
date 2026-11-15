@@ -155,7 +155,7 @@ class ScriptRunner(private val page: Page) {
         if (dirtyPending) { dirtyPending = false; page.scriptsChanged(relayoutPending); relayoutPending = false }
     }
 
-    private val executor = ScheduledThreadPoolExecutor(1) { r -> Thread(null, r, "palladium-js", 64L * 1024 * 1024).also { it.isDaemon = true; Profiler.watch(it) } }.also {
+    private val executor = ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(null, r, "palladium-js", 64L * 1024 * 1024)).also { it.isDaemon = true; Profiler.watch(it) } }.also {
         it.removeOnCancelPolicy = true; it.setKeepAliveTime(30, TimeUnit.SECONDS); it.allowCoreThreadTimeOut(true)
     }
 
@@ -216,7 +216,7 @@ class ScriptRunner(private val page: Page) {
     /** Harness only: runs [code] as a classic script appended to the body, on the script thread (a script element inserted from another thread is ignored). */
     fun evalHarness(code: String) { submit(30_000) { val d = page.doc; val e = d.createElement("script"); e.appendChild(d.createTextNode(code)); d.body?.appendChild(e) } }
     private fun <T> submit(timeoutMs: Long, stopOnTimeout: Boolean = true, task: () -> T): T? {
-        val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (!stopped) page.platform.log("js: $e"); throw e } } }
+        val f = try { executor.submit<T> { try { task() } catch (e: Throwable) { if (e is OutOfMemoryError) outOfMemory("a script task") else if (!stopped) page.platform.log("js: $e"); throw e } } }
             catch (e: Throwable) { if (!stopped) page.platform.log("js: could not start script thread: $e"); return null }
         return try { f.get(timeoutMs, TimeUnit.MILLISECONDS) }
         catch (e: TimeoutException) {
@@ -1359,6 +1359,6 @@ class ScriptRunner(private val page: Page) {
         /** A timer, event or frame callback this long gets a `js: slow timer` style line. */
         const val SLOW_CALLBACK_MS = 800L
         /** Fires the click timeouts: one daemon thread for all pages, so nothing waits for an answer from the script thread. */
-        private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-timeout").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
+        private val timeouts = ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(r, "palladium-timeout")).also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
     }
 }

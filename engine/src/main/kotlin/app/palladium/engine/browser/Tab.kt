@@ -39,9 +39,11 @@ interface TabListener {
     fun onScriptAction(tab: Tab, action: () -> Unit) = action()
     /** [Tab.progress] changed during a load (from the loader or the script thread). */
     fun onProgress(tab: Tab) {}
+    /** The engine ran out of memory (see [Tab.outOfMemory]): the tab's pages had their scripts stopped. Show a message; the app is still running. Any thread. */
+    fun onOutOfMemory(tab: Tab, where: String) {}
 }
 
-class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
+class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) : Memory.Victim {
     /** The tab's `sessionStorage`: kept while the tab lives (across navigation and reloads), gone with it; never written to disk. */
     private val sessionStorage = WebStorage()
     @Volatile var page: Page = newPage()
@@ -60,8 +62,19 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     @Volatile private var generation = 0
     /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
     @Volatile private var loadingPage: Page? = null
-    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
+    private val loader = Executors.newSingleThreadExecutor { r -> Memory.guard(Thread(r, "palladium-loader")).also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
+    init { Memory.register(this) }
+
+    /**
+     * Memory ran out somewhere in the engine (an engine thread died of an OutOfMemoryError: [Memory.threadFault]): the scripts of the
+     * shown page and of the page being loaded stop and the caches are dropped, so the heap comes back; the page stays as it is and the
+     * listener tells the user. Any thread.
+     */
+    override fun outOfMemory(where: String) {
+        for (p in listOfNotNull(page, loadingPage).distinct()) try { Memory.outOfMemory(p, where) } catch (_: Throwable) {}
+        listener?.onOutOfMemory(this, where)
+    }
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
     val title: String get() = page.title.ifEmpty { url }
@@ -233,14 +246,18 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 else history.getOrNull(index)?.let { if (it.scrollY > 0 && !addHistory) listener?.onScrollTo(this, it.scrollY) }
             } catch (e: InterruptedException) {
             } catch (e: Throwable) {
-                if (e !is Exception && e !is OutOfMemoryError) throw e
                 if (gen != generation) return@submit
                 loading = false; progress = 100
-                if (e is OutOfMemoryError) { loaded?.let { app.palladium.engine.page.Memory.outOfMemory(it, "the load") }; app.palladium.engine.page.Memory.dropShared() }
-                val msg = if (e is OutOfMemoryError) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
-                val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
-                p.loadHtml(errorPage(url, msg), url)
-                p.layout(); page = p
+                // any error ends this load as a failed one (a StackOverflowError or a linkage error too: the tab must not stay "loading" for good)
+                val oom = Memory.isOom(e)
+                if (oom) { loaded?.let { Memory.outOfMemory(it, "the load") }; Memory.dropShared() }
+                val msg = if (oom) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
+                // the error page is tiny, but with the heap full even it can fail: then the old page stays and the listener still hears of it
+                try {
+                    val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
+                    p.loadHtml(errorPage(url, msg), url)
+                    p.layout(); page = p
+                } catch (e2: Throwable) { platform.log("load: the error page failed too: ${e2.javaClass.simpleName}") }
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
             } finally {
@@ -447,7 +464,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun invalidate() { listener?.onInvalidate(this) }
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
-    fun close() { generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
     private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
 }
 

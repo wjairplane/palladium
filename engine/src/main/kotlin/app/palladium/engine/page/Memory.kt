@@ -52,6 +52,34 @@ object Memory {
         } else page.platform.log("memory: $before, caches dropped, now ${heap()}")
     }
 
+    // ---- an OutOfMemoryError that ends an engine thread must not end the app
+    /** Something that can stop its running pages when memory runs out (a [app.palladium.engine.browser.Tab]). */
+    interface Victim { fun outOfMemory(where: String) }
+    private val victims = java.util.concurrent.CopyOnWriteArrayList<java.lang.ref.WeakReference<Victim>>()
+    fun register(v: Victim) { victims.removeAll { it.get() == null }; victims.add(java.lang.ref.WeakReference(v)) }
+    fun unregister(v: Victim) { victims.removeAll { it.get().let { x -> x == null || x === v } } }
+    /** OutOfMemoryError (or one as the cause) in [e]. */
+    fun isOom(e: Throwable): Boolean = generateSequence(e) { it.cause }.take(8).any { it is OutOfMemoryError }
+
+    /**
+     * An engine thread died of [e]. An OutOfMemoryError is contained: the shared caches are dropped and every registered tab stops its
+     * pages' scripts (the page that grew too big is among them); the thread is gone, the app is not. Anything else goes on to the
+     * process's default handler (the app's crash report), as it would without a guard.
+     */
+    fun threadFault(t: Thread, e: Throwable) {
+        if (!isOom(e)) { Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(t, e); return }
+        containOutOfMemory("thread ${t.name}")
+    }
+
+    /** Free what can be freed and stop the scripts of every live page; the tabs tell their listeners. */
+    fun containOutOfMemory(where: String) {
+        try { dropShared() } catch (_: Throwable) {}
+        for (r in victims) try { r.get()?.outOfMemory(where) } catch (_: Throwable) {}
+    }
+
+    /** Make [t]'s uncaught OutOfMemoryError a contained event ([threadFault]); returns [t]. */
+    fun <T : Thread> guard(t: T): T { t.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { th, e -> threadFault(th, e) }; return t }
+
     /** An OutOfMemoryError was caught in [where] on [page]: free what can be freed and stop its scripts. */
     fun outOfMemory(page: Page, where: String) {
         page.platform.log("memory: out of memory in $where (${heap()}): caches dropped, this page's scripts are stopped")

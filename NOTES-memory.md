@@ -49,3 +49,20 @@ Not fixed (not cheap): releasing a module's top-level code after it has run need
 
 ## What to look for on the tablet (ART, not verified here)
 After this build: visit NYT, then BBC, Wikipedia, timeanddate: "low N MB since the last load" at BBC should be near BBC's own size (about 150-250 MB with a 512 MB heap), not 259+ and not growing from site to site; a second round of the same sites should show about the same low values. A cancelled NYT load (NYT, then NYT again) should leave the second load's "low" at the first page's level only if the first page's scripts were still running when the log line printed. If "low" still climbs after NYT, take `jcmd GC.heap_dump` equivalent is not available on ART; use the log's "after dropping caches" figure: it should now be close to the page's own size.
+
+---
+
+# 2026-11-15: the OutOfMemoryError crash on the tablet (NYT, then BBC; build c3abad3)
+
+Branch `nyt-memory`, published to `claude/vibrant-pascal-rjo805` after each step. Steps: (1) OOM must never kill the app, (2) release the old page before the new one loads, (3) why an open NYT page grows 260 -> 430 MB, (4) hold less, (5) the grey boxes.
+
+## The crash, read from the log
+Heap 502/512 MB; the exception was thrown on `palladium-profiler` (`Thread.getStackTrace` allocating 24 bytes) and nothing caught it: the sampler thread had no handler, so the default handler (`CrashReporter`, then Android's) ended the process. The profiler was only the thread that happened to allocate first once the heap was full: the BBC load ran with the old NYT page still alive (see step 2) and 511/512 MB in use, so any thread could have been the victim. The sampler is also the worst citizen for this: it allocates every 15 ms (a `StackTraceElement[]` per watched thread, maps, strings) and it runs exactly when the app is slowest.
+
+## Step 1: containment (done)
+- `Profiler`: the sampler never starts a session and stops sampling while the heap is over `Memory.PRESSURE` (`memoryTight()`; its samples are thrown away, the session's report is skipped); the whole loop is inside `catch (Throwable)`: on any error it clears its buffers, marks the open sessions `lost`, forgets its thread list and ends itself. A later `begin()` starts a fresh sampler; the second failure switches sampling off for the process. The next `end()` hands out a line `profiler: stopped after OutOfMemoryError`. Building a report is guarded too (an OOM there gives no profile line, not a failed load).
+- `Memory.guard(thread)`: every engine and app thread now has an uncaught-exception handler (`palladium-js`, `-timeout`, `-fetch`, `-fonts`, `-cache`, `-loader`, `-layout`; `-show` and the watchdog catch inside). An uncaught OutOfMemoryError (or one as the cause) is contained by `Memory.threadFault`: shared caches dropped, every registered `Tab` (`Memory.Victim`) stops the scripts of its shown page and its loading page, and `TabListener.onOutOfMemory` tells the UI; anything else still goes to the default handler (the crash report), unchanged.
+- `ScriptRunner.submit` (the load's `run()` and friends, whose Throwable lands in a Future nobody looked at) now calls `outOfMemory()` for an OOM.
+- `Tab.load`: every Throwable ends the load as a failed one (before, a `StackOverflowError` or any other `Error` was rethrown into the executor's Future: the tab stayed "loading" for good); the error page itself is built inside a try, so with the heap full the old page stays and the listener still hears of it.
+- App (`app/`): see the list in the final report.
+- Tests (`OomContainmentTest`): OOM injected into the sampler (no default-handler call, one notice, new sampler works, second strike turns it off), sampler under forced pressure, OOM in a timer (page scripts stop, page still lays out), an engine thread dying of OOM with a live NYT-like page (scripts stop, listener told, tab loads the next page, a plain exception still reaches the default handler).

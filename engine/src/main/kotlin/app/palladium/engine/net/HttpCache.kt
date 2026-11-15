@@ -25,7 +25,7 @@ class HttpCache(var memBytes: Long = 24L shl 20) {
 
     private val mem = LinkedHashMap<String, Entry>(64, 0.75f, true)
     private var memSize = 0L
-    private val writer by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-cache").also { it.isDaemon = true; it.priority = Thread.MIN_PRIORITY } } }
+    private val writer by lazy { Executors.newSingleThreadExecutor { r -> app.palladium.engine.page.Memory.guard(Thread(r, "palladium-cache")).also { it.isDaemon = true; it.priority = Thread.MIN_PRIORITY } } }
     @Volatile private var diskSize = -1L   // unknown until the first write lists the directory
 
     fun get(url: String): Entry? {

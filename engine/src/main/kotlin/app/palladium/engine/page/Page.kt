@@ -119,7 +119,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
     fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, note, done) ?: run { note?.invoke("none (no scripts)"); done(false) } }
     private val poolThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()
-    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true; poolThreads.add(it) } }
+    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Memory.guard(Thread(r, "palladium-fetch")).also { it.isDaemon = true; poolThreads.add(it) } }
     private object MISSING
 
     // ------------------------------------------------------------------ web fonts
@@ -157,7 +157,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         fontSet.update(out)
     }
     private var fontTimerPool: java.util.concurrent.ScheduledThreadPoolExecutor? = null
-    @Synchronized private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-fonts").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it }
+    @Synchronized private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(r, "palladium-fonts")).also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it }
     private fun originOf(u: String): String = try { java.net.URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else "null" } } catch (e: Exception) { "null" }
     /**
      * A font file: fetched through the page's HTTP client (and its cache) like a stylesheet, but with a browser's CORS mode for fonts: a
@@ -225,7 +225,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             if (hasScripts) {
                 sr.prefetch(); collectStylesheets(); startImages(); title = titleText()
                 sr.onRenderBlockingDone = { showNow() }
-                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
+                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} catch (e: OutOfMemoryError) { Memory.outOfMemory(this, "the first showing") } }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
             }
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }

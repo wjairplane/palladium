@@ -557,6 +557,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         if (tab === current) { updateChrome(); pageView.requestLayoutAsync(); pageView.invalidate(); if (tab.lastScrollY == 0.0) pageView.scrollToY(0.0) }
     }
     override fun onLoadFailed(tab: Tab, url: String, error: String) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
+    /** An engine thread ran out of memory: its pages' scripts were stopped and the app goes on (see Memory.threadFault). */
+    override fun onOutOfMemory(tab: Tab, where: String) = ui { if (tab === current) Toast.makeText(this, "Not enough memory: this page was stopped", Toast.LENGTH_LONG).show() }
     /** Invalidations arrive from page scripts (up to once per frame), image loads and the loader: at most one is waiting on the UI thread. */
     private val invalidatePosted = java.util.concurrent.atomic.AtomicBoolean()
     override fun onInvalidate(tab: Tab) {

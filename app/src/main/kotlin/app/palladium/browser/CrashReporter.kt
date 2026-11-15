@@ -25,6 +25,12 @@ object CrashReporter {
         val app = c.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            // out of memory on a worker thread (not the UI thread) is not a crash: the engine stops the pages' scripts and the app goes on
+            if (t !== android.os.Looper.getMainLooper().thread && app.palladium.engine.page.Memory.isOom(e)) {
+                android.util.Log.w("Palladium", "out of memory on thread '${t.name}', contained", e)
+                app.palladium.engine.page.Memory.containOutOfMemory("thread ${t.name}")
+                return@setDefaultUncaughtExceptionHandler
+            }
             try {
                 val rt = Runtime.getRuntime()
                 file(app).writeText(buildString {

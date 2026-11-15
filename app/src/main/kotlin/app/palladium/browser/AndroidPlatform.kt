@@ -186,7 +186,7 @@ class MainThreadWatchdog(private val log: (String) -> Unit) {
                 if (stalled < STALL_MS) { reportedAt = 0; continue }
                 if (reportedAt != 0L && stalled < 3 * STALL_MS || reportedAt >= 3 * STALL_MS) continue
                 reportedAt = stalled; reports++
-                log(report(stalled))
+                try { log(report(stalled)) } catch (e: Throwable) { return@Thread }   // out of memory while describing a stall: stop reporting, never crash
             }
         }, "palladium-watchdog").also { it.isDaemon = true }.start()
     }

@@ -24,6 +24,17 @@ object Profiler {
     /** Reports left for this process: a long session of slow pages shouldn't fill the log with them. */
     @Volatile var reportsLeft = 40
 
+    /** Tests only: called at the start of every sampling tick on the sampler thread (to inject an OutOfMemoryError). */
+    @Volatile internal var tickHook: (() -> Unit)? = null
+    /** Times the sampler stopped itself after an error or an OutOfMemoryError; two strikes and sampling is off for the process. */
+    @Volatile internal var samplerFailures = 0
+    /** Sampling needs a few KB per tick and a stack trace per watched thread: it never runs when the heap is nearly full (see [Memory.underPressure]). */
+    @Volatile internal var forceTight: Boolean? = null
+    internal fun memoryTight() = forceTight ?: Memory.underPressure()
+
+    /** A line for the next [end] to hand out: the sampler has no log of its own. */
+    @Volatile private var notice: String? = null
+
     private val threads = CopyOnWriteArrayList<WeakReference<Thread>>()
     private val sessions = CopyOnWriteArrayList<Session>()
     private val lock = Object()
@@ -36,6 +47,8 @@ object Profiler {
         internal val startNanos = System.nanoTime()
         internal val perThread = HashMap<String, ThreadSamples>()
         internal var ticks = 0
+        /** Samples were thrown away (memory ran short): no report. */
+        @Volatile internal var lost = false
         internal val gc0 = gcStats()
         internal val alloc0 = allocatedBytes()
         @Volatile internal var open = true
@@ -45,7 +58,7 @@ object Profiler {
 
     /** Open a session (null when off); close it with [end]. */
     fun begin(what: String): Session? {
-        if (!enabled) return null
+        if (!enabled || samplerFailures >= 2 || memoryTight()) return null
         val s = Session(what)
         sessions.add(s)
         synchronized(lock) {
@@ -59,36 +72,63 @@ object Profiler {
     fun end(s: Session?, minMs: Long, counters: List<String> = emptyList()): List<String> {
         s ?: return emptyList()
         s.open = false; sessions.remove(s)
-        if (s.elapsedMs < minMs || reportsLeft <= 0) return emptyList()
+        val note = if (minMs == Long.MAX_VALUE) emptyList() else notice?.also { notice = null }?.let { listOf(it) } ?: emptyList()
+        if (s.elapsedMs < minMs || reportsLeft <= 0 || s.lost || memoryTight()) { synchronized(s) { s.perThread.clear() }; return note }
         reportsLeft--
-        return synchronized(s) { report(s, counters) }
+        // building the report allocates: with no room for it the load simply has no profile line
+        return note + try { synchronized(s) { report(s, counters) } } catch (e: OutOfMemoryError) { synchronized(s) { s.perThread.clear() }; emptyList() }
     }
 
+    /** Throw away what every open session has sampled so far (memory is short, or the sampler failed): their reports are skipped. */
+    private fun dropSamples() {
+        for (s in sessions) { s.lost = true; try { synchronized(s) { s.perThread.clear() } } catch (e: Throwable) {} }
+    }
+
+    /**
+     * The sampler's thread. It must never take the app down: under memory pressure it frees what it holds and sleeps until the heap
+     * recovers; on any error (an OutOfMemoryError while reading a stack trace, say) it frees its buffers, ends the sessions' samples
+     * and stops itself (a later [begin] starts a new sampler, unless that was the second failure).
+     */
     private fun loop() {
-        while (true) {
-            synchronized(lock) { while (sessions.isEmpty()) lock.wait() }
-            val t0 = System.nanoTime()
-            for (ref in threads) {
-                val t = ref.get() ?: continue
-                if (!t.isAlive) continue
-                val st = t.stackTrace   // one thread suspended briefly; not getAllStackTraces, which stops them all
-                val running = t.state == Thread.State.RUNNABLE && st.isNotEmpty() && !waiting(st[0])
-                for (s in sessions) synchronized(s) {
-                    val ts = s.perThread.getOrPut(t.name) { ThreadSamples() }
-                    ts.samples++
-                    if (running) {
+        try {
+            while (true) {
+                synchronized(lock) { while (sessions.isEmpty()) lock.wait() }
+                if (memoryTight()) { dropSamples(); Thread.sleep(1000); continue }
+                tick()
+            }
+        } catch (e: InterruptedException) {
+        } catch (e: Throwable) {
+            samplerFailures++
+            dropSamples()
+            threads.clear()
+            synchronized(lock) { sampler = null }
+            notice = "profiler: stopped after ${e.javaClass.simpleName}" + if (samplerFailures >= 2) ", off for this process" else ""
+        }
+    }
+
+    private fun tick() {
+        val t0 = System.nanoTime()
+        tickHook?.invoke()
+        for (ref in threads) {
+            val t = ref.get() ?: continue
+            if (!t.isAlive) continue
+            val st = t.stackTrace   // one thread suspended briefly; not getAllStackTraces, which stops them all
+            val running = t.state == Thread.State.RUNNABLE && st.isNotEmpty() && !waiting(st[0])
+            for (s in sessions) synchronized(s) {
+                val ts = s.perThread.getOrPut(t.name) { ThreadSamples() }
+                ts.samples++
+                if (running) {
                     ts.running++
                     ts.self.merge(frame(st[0], true), 1, Int::plus)
                     st.firstOrNull { it.className.startsWith(ENGINE) }?.let { ts.engineSelf.merge(frame(it, true), 1, Int::plus) }
                     val seen = HashSet<String>()
                     for (i in st.indices) { val f = st[i]; if (f.className.startsWith(ENGINE)) { val k = frame(f, false); if (seen.add(k)) { ts.incl.merge(k, 1, Int::plus); ts.inclPos.merge(k, i.toLong(), Long::plus) } } }
-                    }
                 }
             }
-            for (s in sessions) synchronized(s) { s.ticks++ }
-            val spent = (System.nanoTime() - t0) / 1_000_000
-            try { Thread.sleep(maxOf(1L, intervalMs - spent)) } catch (e: InterruptedException) { return }
         }
+        for (s in sessions) synchronized(s) { s.ticks++ }
+        val spent = (System.nanoTime() - t0) / 1_000_000
+        Thread.sleep(maxOf(1L, intervalMs - spent))
     }
 
     /** Native or parked: a RUNNABLE state that is really waiting (socket reads, Object.wait on some runtimes). */
