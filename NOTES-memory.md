@@ -150,3 +150,19 @@ Further checks, all flat: no `@font-face` in the page (`FONTS requested=0`; the 
 - Guards (counters, not clocks): `LayoutCostGuardTest` (platform measure calls per layout stay near the number of distinct words and fonts, a second layout of the same page reaches the platform measurer zero times, the wrapper passes one call per call and the same `FontSpec` instance through, a source scan allows no finalizers/Cleaner/SoftReference/PhantomReference/ReferenceQueue and no more weak references/maps than the nine files that have them now, `Intern` stays under 30,000 entries, the probe shows in the load header); `WebFontPageTest.textInOneFontCostsOnePlatformCallToMeasureAndNoneToDraw`.
 
 **Not verified (ART):** everything above is HotSpot on a 4-core container. Not measured: ART's per-collection time, the effect of the font-path changes on a phone, interpreter/JIT warm-up of a fresh install, thermal state. The probe and the device-state line exist to settle the first-load question on the next tablet run.
+
+**Final table (same method, three builds interleaved; medians of 5 runs, BBC 3; replayed snapshots, 1385 px, `PROFILE_THROTTLE=3`, `-Xmx512m`; ms unless noted).** "fix" is this commit. The machine was shared with another agent's runs: read differences under ~15% as noise.
+
+| | c3abad3 | 9eae6fc | fix |
+|---|---|---|---|
+| **Wikipedia Cat (desktop site, no web fonts)** scripts / forced layouts | 7499 / 1840 | 6964 / 1742 | 6239 / 1825 |
+| style / boxes / layout (14 layouts) | 859 / 574 / 1614 | 827 / 572 / 1530 | 726 / 519 / 1431 |
+| measure calls (ms) | 8233 (114) | 8233 (111) | 8233 (87) |
+| GCs: count, ms; MB allocated | 18, 224; 1070 | 18, 246; 1021 | 19, 239; 1002 |
+| **BBC News (deadline-bound, 16 s)** style / boxes / layout (28-30 layouts) | 331 / 218 / 940 | 365 / 183 / 1016 | 319 / 205 / 899 |
+| measure calls (ms); GCs (count, ms) | 1215 (112); 32, 243 | 1304 (91); 33, 232 | 1220 (96); 34, 245 |
+| **MDN float (3 web fonts)** scripts / forced layouts | 7745 / 1286 | 8496 / 1544 | 8387 / 1683 |
+| style / boxes / layout (18-19 layouts) | 1037 / 234 / 543 | 1255 / 233 / 733 | 1311 / 280 / 858 |
+| measure calls (ms); GCs (count, ms) | 947 (77); 31, 185 | 1044 (196); 50, 374 | 1016 (169); 60, 305 |
+
+Wikipedia and BBC: no regression and no change from the fix beyond noise. MDN, the one site here whose fonts really load, is slower than before the fonts (style +20-25%, layout +35-55%, platform measure time 2.2-2.5x, 19 layouts for 18) and the fix does not bring it back: with a web font the page gets one more full pass when the font arrives (`pass 2: full ... styled 5025 of 5025`, though a font arrival changes no style), the platform measures a variable font slower (AWT here, `Typeface` on the tablet), and 3 fonts' arrival re-measures every word. Possible next step, not done: keep the style pass when only `fontSet.loadVersion` changed. The "MB allocated" and GC count of MDN are the desktop harness painting the page into `BufferedImage`s (JFR: 4.9 GB of `int[]` from `BufferedImage.<init>` on the `ui` thread; the page is taller once its font is in, so there are more screenshots), not engine allocation: engine threads allocate the same (palladium-js 326 MB, layout 12 MB).
