@@ -429,11 +429,21 @@ class StyleEngine(var env: Env) {
             if (own.isNotEmpty()) custom = CustomProps.extend(custom, own)
         }
         val longs = LinkedHashMap<String, String>()
+        // light-dark(a, b) takes a or b by the element's own color-scheme (its declaration, else the inherited one)
+        var darkScheme: Boolean? = null
         for (m in sorted) {
             val p = m.decl.prop
             if (p.startsWith("--")) continue
             var v = m.decl.value
             if (v.contains("var(")) v = substituteVars(v, custom, 0) ?: continue
+            if (v.contains("light-dark(")) {
+                if (darkScheme == null) {
+                    var cscheme = parent?.colorScheme ?: "normal"
+                    for (x in sorted) if (x.decl.prop == "color-scheme") cscheme = x.decl.value.let { if (it.contains("var(")) substituteVars(it, custom, 0) ?: cscheme else it }.trim().lowercase()
+                    darkScheme = usesDark(cscheme, env.darkMode)
+                }
+                v = resolveLightDark(v, darkScheme == true)
+            }
             if (pseudo != null || true) Shorthands.expand(p, v, longs)
         }
         // keywords
@@ -479,6 +489,28 @@ class StyleEngine(var env: Env) {
             if (rep == null) { rep = fallback?.let { if (it.contains("var(")) substituteVars(it, custom, depth + 1) else it } ?: return null }
             s = s.substring(0, i) + rep.trim() + s.substring(j + 1)
         }
+    }
+    /** The used scheme for a `color-scheme` value: `dark` alone is dark, `light dark` follows the user's preference, anything else is light. */
+    private fun usesDark(scheme: String, preferDark: Boolean): Boolean {
+        val w = scheme.split(' ').filter { it.isNotEmpty() && it != "only" }
+        val l = "light" in w; val d = "dark" in w
+        return if (d && l) preferDark else d
+    }
+    /** Replaces every `light-dark(a, b)` in [v] by `a` or `b` (nested ones included). Left as it is when malformed. */
+    private fun resolveLightDark(v: String, dark: Boolean): String {
+        var s = v; var guard = 0
+        while (guard++ < 32) {
+            var i = s.indexOf("light-dark(")
+            while (i > 0 && (s[i - 1].isLetterOrDigit() || s[i - 1] == '-')) i = s.indexOf("light-dark(", i + 1)
+            if (i < 0) return s
+            var d = 0; var j = i + 10
+            while (j < s.length) { if (s[j] == '(') d++ else if (s[j] == ')') { d--; if (d == 0) break }; j++ }
+            if (j >= s.length) return s
+            val inner = s.substring(i + 11, j); val c = topComma(inner)
+            if (c < 0) return s
+            s = s.substring(0, i) + (if (dark) inner.substring(c + 1) else inner.substring(0, c)).trim() + s.substring(j + 1)
+        }
+        return s
     }
     private fun topComma(s: String): Int { var d = 0; for ((i, c) in s.withIndex()) { if (c == '(') d++ else if (c == ')') d-- else if (c == ',' && d == 0) return i }; return -1 }
 
