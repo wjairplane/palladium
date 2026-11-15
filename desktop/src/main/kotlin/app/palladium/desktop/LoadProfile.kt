@@ -230,6 +230,13 @@ object LoadProfile {
             javax.imageio.ImageIO.write(im, "png", java.io.File(f))
         }
         // PROFILE_DOM=<file>: the document as serialized after the load (and the live seconds), with its SHA-1, to compare two engine builds on a replayed page
+        // PROFILE_EVAL=<file>: its JavaScript runs in the page after the load (a script element inserted by this thread; console.log shows with PROFILE_LOG=1)
+        System.getenv("PROFILE_EVAL")?.let { f -> val d = tab.page.doc; synchronized(tab.page) { val e = d.createElement("script"); e.appendChild(d.createTextNode(java.io.File(f).readText())); d.body?.appendChild(e) }; Thread.sleep(1500) }
+        // PROFILE_BOX=<class substring | tag=name>: that element and its flat-tree ancestors with display, position and border box (to find what moved)
+        System.getenv("PROFILE_BOX")?.let { sel -> val pg = tab.page; val tr = pg.ensureLayout()
+            val el = pg.doc.documentElement!!.deepDescendants().firstOrNull { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }
+            var n: app.palladium.engine.dom.Node? = el
+            while (n != null) { if (n is app.palladium.engine.dom.Element) { val b = tr.boxes[n]; val st = tr.styles[n]; System.err.println("box <${n.localName}${n.getAttribute("class")?.let { ".$it".take(40) } ?: ""}> display=${st?.display} pos=${st?.position} ${b?.let { "x=%.0f y=%.0f w=%.0f h=%.0f".format(it.x, it.y, it.w, it.h) }}") }; n = n.composedParent() } }
         // PROFILE_SHADOWS=1: every shadow host with the start of its shadow tree's markup
         if (System.getenv("PROFILE_SHADOWS") == "1") for (h in tab.page.doc.documentElement!!.deepDescendants()) h.shadow?.let { sr ->
             System.err.println("shadow <${h.localName}> ${sr.mode}: " + sr.children.joinToString("") { app.palladium.engine.js.dom.DomBindings.serialize(it) }.take(500).replace('\n', ' '))

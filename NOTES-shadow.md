@@ -11,7 +11,7 @@ Hand-over file: kept current at every commit (done, next, design, known gaps).
 - [x] Step 4 style scoping: `<style>`/`<link>` in a shadow root scoped to it; `:host`, `:host()`, `:host-context()`, `::slotted()`, `::part()`; UA rules still apply everywhere.
 - [x] Step 5 `CSSStyleSheet` constructor (`replace`, `replaceSync`, `insertRule`, `deleteRule`, `cssRules`), `adoptedStyleSheets` on Document and ShadowRoot (one live array each; `push`/`pop`/`shift`/`unshift`/`splice`/`sort`/`reverse`/`fill`/`copyWithin` and assignment tell the engine; `arr[i] = x` and `arr.length = n` are not observed)
 - [x] Step 6 events: path with retargeting, `composed`, `composedPath()` (open and closed roots), `relatedTarget`, UA clicks composed, at-target phases as the modern DOM has them (capture listeners in the capture pass)
-- [ ] Step 7 whatever Lit and MDN then hit
+- [x] Step 7 (so far) `Element.hasAttributes/toggleAttribute/get|set|remove|hasAttributeNS`; a function with its own `toString` is converted through it (`JS.toStringSafe`: MDN's l10n returns such functions and Lit printed `function n`). MDN now loads with 0 script errors.
 - [ ] Step 8 "In this article" black box
 
 ## Design
@@ -21,7 +21,7 @@ Hand-over file: kept current at every commit (done, next, design, known gaps).
 - Style scoping: `StyleEngine` keeps the document's rules in `main`/`pseudos` and each shadow root's in `scoped[root]` (a pair of indexes). With `Document.shadowCount == 0` (no shadow root ever attached) `collectRules` is the old code. Otherwise an element is matched by the UA's rules, by the rules of its own tree (the document's or its root's), plus: a host by its root's `:host` rules, a node a host's slot takes by that root's `::slotted()` rules, a part by the `::part()` rules of the tree its host is in. `Selector` got `Comb.SLOT` and `Comb.PART` (the parser splits `a::slotted(b)` into `a`, SLOT, `-slotted(b)`), `MatchContext.scope` (the root whose rule is matched; `:host` is the element that has it) and the `:host` step across a shadow root in descendant/child combinators.
 - Cascade between contexts: `Indexed.level`/`Match.level` between the specificity and the order: normal declarations of the outer context (document rules on a host, `::part()`) beat inner ones (`:host`, `::slotted`), important ones the other way round, inline style on top.
 - Sheets: `Page.scopedSheets()` collects each reachable root's `<style>`, stylesheet `<link>`s (fetched on demand, relayout on arrival) and adopted sheets into `ScopedSheet`s that go to `Pipeline.layout(..., scoped)`; `StyleCache` compares them. `Pipeline.embeddedStyles` does the same for `<style>`s (tests, `layoutHtml`).
-- Restyle: `StyleEngine.restyle` returns null (a full restyle) when the document has shadow roots; the reach of a change through slots and shadow trees is not worked out. Pages without shadow DOM keep the incremental path.
+- Restyle: incremental as before. A first version fell back to a full restyle on any page with a shadow root; NYT (some shadow roots) then styled 101k elements instead of 21k (9.3 s vs 1.8 s), so `restyle` now marks the host's whole flat subtree dirty for changes that can alter the flat tree (a `slot`/`name` attribute, nodes inserted or removed under a host or in a shadow tree), and token invalidation (`below`) searches shadow-including descendants. Not worked out: `:has()` ancestors do not climb out of a shadow tree to its host.
 
 ## Known gaps
 - Slot assignment `manual` (`slot.assign()`) is stored but treated as `named`.

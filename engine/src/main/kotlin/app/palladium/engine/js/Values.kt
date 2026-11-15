@@ -193,7 +193,7 @@ object JS {
     }
 
     fun toStringSafe(v: Any?): String = try {
-        when (v) { is JSSymbol -> v.toString(); is JSObject -> if (v is JSFunctionBase) "function ${v.debugName()}" else toString(v); else -> toString(v) }
+        when (v) { is JSSymbol -> v.toString(); is JSObject -> if (v is JSFunctionBase && v.getOwnProperty("toString") == null) "function ${v.debugName()}" else toString(v); else -> toString(v) }
     } catch (e: Throwable) { "[object]" }
 
     fun toPropertyKey(v: Any?): Any = when (v) {

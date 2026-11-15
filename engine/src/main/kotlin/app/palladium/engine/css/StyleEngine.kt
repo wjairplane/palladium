@@ -503,7 +503,6 @@ class StyleEngine(var env: Env) {
      * restyled with its subtree). Null when that would walk too much: the caller restyles everything. [restyled] counts matched elements.
      */
     fun restyle(doc: Document, old: Map<Element, ComputedStyle>, changes: Document.StyleChanges, newRules: ((Element) -> Boolean)? = null): MutableMap<Element, ComputedStyle>? {
-        if (doc.shadowCount > 0) return null   // the reach of a change goes through slots and shadow trees: restyle everything (see NOTES-shadow.md)
         val subtree = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         val self = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Element, Boolean>())
         fun allChildren(p: Node) { for (c in p.children) if (c is Element) subtree.add(c) }
@@ -514,8 +513,19 @@ class StyleEngine(var env: Env) {
         /** Restyle [x]'s descendants that have one of [keys] (all of them for "*"). */
         fun below(x: Element, keys: Set<String>) {
             if ("*" in keys) { subtree.add(x); return }
-            for (d in x.descendants()) if (hasKey(d, keys)) self.add(d)
+            for (d in (if (doc.shadowCount > 0) x.deepDescendants() else x.descendants())) if (hasKey(d, keys)) self.add(d)   // `:host(.a) b` reaches into the host's shadow tree
         }
+        /**
+         * Shadow DOM: a change that can move nodes between slots or change what a slot shows (a slot attribute, a slot's name, nodes inserted or removed
+         * under a host or in a shadow tree) changes the flat tree below the host: the host's whole flat subtree is styled again.
+         */
+        fun hostOf(n: Node?): Element? {
+            if (n == null) return null
+            if (n is Element && n.shadow != null) return n
+            val root = n.treeRoot()
+            return (root as? ShadowRoot)?.host
+        }
+        fun flatChange(n: Node?) { if (doc.shadowCount > 0) hostOf(n)?.let { subtree.add(it) } }
         // neighbours whose own match may change, and below them what looks at siblings for an ancestor's sake
         fun mark(x: Element) { self.add(x); if (siblingSubjects.isNotEmpty()) below(x, siblingSubjects) }
         fun around(p: Node, before: Int, from: Int) {
@@ -525,18 +535,20 @@ class StyleEngine(var env: Env) {
             if (lastSensitive) { prevElement(p, before)?.let { mark(it) }; nextElement(p, from)?.let { mark(it) } }   // :last-child, :only-child
         }
         for ((k, e) in changes.attrs.withIndex()) {
+            if (doc.shadowCount > 0 && (changes.attrNames[k] == "slot" || changes.attrNames[k] == "name")) { flatChange(e.parent); flatChange(e) }
             val (keys, sib) = attrReach(changes, k)
             self.add(e); if (keys != null) below(e, keys)
             if (sib && siblingSensitive) following(e)
         }
         for (c in changes.inserted) {
             val p = c.parent ?: continue
+            flatChange(p)
             if (c !is Element) { allChildren(p); continue }   // a fragment or the like: everything there
             subtree.add(c)
             val i = c.indexIn(p)
             around(p, i, i + 1)
         }
-        for ((k, p) in changes.removed.withIndex()) { val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
+        for ((k, p) in changes.removed.withIndex()) { flatChange(p); val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
         for (p in changes.textChanged) if (p is Element) self.add(p)
         // sheets added since [old] (see [adopting]): the elements their rules match
         if (newRules != null) doc.documentElement?.let { r -> self.add(r); for (d in r.descendants()) if (newRules(d)) self.add(d) }
