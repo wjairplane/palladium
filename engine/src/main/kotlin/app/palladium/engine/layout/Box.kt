@@ -60,7 +60,19 @@ interface TextMeasurer {
     fun xHeight(font: FontSpec): Double = font.size * 0.5
     /** Drop what the measurer caches (the engine asks when memory runs short). */
     fun trim() {}
+    /**
+     * Web fonts: make the font file [sfnt] (plain TrueType/OpenType bytes, validated by the engine) available to specs whose first family is
+     * a [app.palladium.engine.font.WebFontKey] with this [id]. False: the platform cannot use it (the text then uses the next family).
+     */
+    fun registerFont(id: Long, sfnt: ByteArray): Boolean = false
+    /** The page closed: forget font [id] (and what was cached for it). */
+    fun unregisterFont(id: Long) {}
+    /** True if a font family called [name] is installed (for `@font-face` `local()` and for skipping unknown names in a family list). */
+    fun hasLocalFont(name: String): Boolean = false
 }
+
+/** A measurer that wants the `@font-face` rules of the style pass layout is about to measure with. */
+interface StyleAware { fun styled(fontFaces: List<app.palladium.engine.css.FontFaceRule>) }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
 /** The source an `<img>` shows: its absolute [url] and the [density] (image pixels per CSS pixel) it was picked for (`2x`, or `480w` over its slot). */

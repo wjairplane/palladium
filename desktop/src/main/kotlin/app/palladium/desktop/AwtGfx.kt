@@ -9,16 +9,30 @@ import java.awt.image.BufferedImage
 import java.awt.image.ConvolveOp
 import java.awt.image.Kernel
 import java.util.concurrent.ConcurrentHashMap
+import app.palladium.engine.font.WebFontKey
 import kotlin.math.*
 
 object AwtFonts {
     private val cache = ConcurrentHashMap<FontSpec, Font>()
     private val available: Set<String> by lazy { GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.map { it.lowercase() }.toSet() }
+    /** Web fonts by the id the engine registered them under ([WebFontKey]); the JDK keeps its own copy of the bytes. */
+    private val web = ConcurrentHashMap<Long, Font>()
+    fun registerWeb(id: Long, sfnt: ByteArray): Boolean = try { web[id] = Font.createFont(Font.TRUETYPE_FONT, java.io.ByteArrayInputStream(sfnt)); true } catch (e: Exception) { false }
+    fun unregisterWeb(id: Long) { web.remove(id); cache.keys.removeIf { f -> f.families.firstOrNull()?.let { WebFontKey.parse(it)?.id == id } == true } }
+    private fun mapFamily(l: String, n: String): String? = when (l) { "serif", "times", "times new roman", "georgia" -> "Serif"; "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "roboto", "segoe ui", "ui-sans-serif" -> "SansSerif"; "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco" -> "Monospaced"; else -> if (l in available) n else null }
+    fun hasLocal(name: String) = mapFamily(name.lowercase(), name) != null
+    /** Variable fonts draw at their default instance here (java.awt has no variation axes); synthetic bold and italic come from the style flags. */
+    private fun webFont(k: WebFontKey, size: Double): Font? {
+        val base = web[k.id] ?: return null
+        val style = (if (k.fakeBold) Font.BOLD else 0) or (if (k.fakeItalic) Font.ITALIC else 0)
+        return base.deriveFont(style, size.toFloat())
+    }
     fun font(f: FontSpec): Font = cache.getOrPut(f) {
+        f.families.firstOrNull()?.let { WebFontKey.parse(it) }?.let { k -> webFont(k, f.size)?.let { return@getOrPut it } }
         var family = "SansSerif"
         for (n in f.families) {
             val l = n.lowercase()
-            val mapped = when (l) { "serif", "times", "times new roman", "georgia" -> "Serif"; "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "roboto", "segoe ui", "ui-sans-serif" -> "SansSerif"; "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco" -> "Monospaced"; else -> if (l in available) n else null }
+            val mapped = mapFamily(l, n)
             if (mapped != null) { family = mapped; break }
         }
         val style = (if (f.weight >= 600) Font.BOLD else 0) or (if (f.italic) Font.ITALIC else 0)
@@ -38,6 +52,9 @@ object AwtMeasurer : TextMeasurer {
     override fun width(text: String, font: FontSpec): Double = cache.width(text, font)
     override fun ascent(font: FontSpec) = cache.metrics(font)[0]
     override fun descent(font: FontSpec) = cache.metrics(font)[1]
+    override fun registerFont(id: Long, sfnt: ByteArray) = AwtFonts.registerWeb(id, sfnt)
+    override fun unregisterFont(id: Long) = AwtFonts.unregisterWeb(id)
+    override fun hasLocalFont(name: String) = AwtFonts.hasLocal(name)
 }
 
 class AwtGfx(private var g: Graphics2D, private val w: Int, private val h: Int) : Gfx {

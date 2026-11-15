@@ -73,6 +73,14 @@ class Sfnt private constructor(val data: ByteArray, private val offsets: Map<Int
         return false
     }
 
+    /** The advance width, in font units, of the glyph the cmap gives [cp] (0 if unmapped). For measurers that have no platform font engine (tests). */
+    fun advanceUnits(cp: Int): Int {
+        val g = try { CmapReader.glyph(this, cp) } catch (e: Exception) { 0 }
+        if (g <= 0 || g >= numGlyphs) return 0
+        val nh = data.u16At(tableOffset(HHEA) + 34)
+        return data.u16At(tableOffset(HMTX) + (if (g < nh) g else nh - 1) * 4)
+    }
+
     /** A name table string (name id), preferring Windows Unicode, then Mac Roman; null if absent. */
     fun name(id: Int): String? = try { NameReader.find(this, id) } catch (e: Exception) { null }
 
@@ -143,6 +151,49 @@ class Sfnt private constructor(val data: ByteArray, private val offsets: Map<Int
 }
 
 internal object CmapReader {
+    /** The glyph id for [cp] from the best Unicode subtable (formats 4 and 12), 0 if none. */
+    fun glyph(f: Sfnt, cp: Int): Int {
+        val d = f.data; val o = f.tableOffset(Sfnt.CMAP); val len = f.tableLength(Sfnt.CMAP)
+        val n = d.u16At(o + 2)
+        if (n > 64 || 4 + n * 8 > len) return 0
+        var best = -1; var bestScore = -1
+        for (i in 0 until n) {
+            val pid = d.u16At(o + 4 + i * 8); val eid = d.u16At(o + 6 + i * 8); val off = d.u32At(o + 8 + i * 8)
+            val score = when { pid == 3 && eid == 10 -> 5; pid == 0 && (eid == 4 || eid == 6) -> 5; pid == 3 && eid == 1 -> 3; pid == 0 -> 2; else -> -1 }
+            if (score > bestScore && off < len) { best = off.toInt(); bestScore = score }
+        }
+        if (best < 0) return 0
+        val s = o + best; val avail = len - best
+        when (d.u16At(s)) {
+            4 -> {
+                if (cp > 0xFFFF) return 0
+                val segX2 = d.u16At(s + 6); val seg = segX2 / 2
+                if (16 + segX2 * 4 > avail) return 0
+                val endO = s + 14; val startO = endO + segX2 + 2; val deltaO = startO + segX2; val rangeO = deltaO + segX2
+                for (i in 0 until seg) {
+                    if (cp > d.u16At(endO + i * 2)) continue
+                    val st = d.u16At(startO + i * 2)
+                    if (cp < st) return 0
+                    val ro = d.u16At(rangeO + i * 2); val delta = d.u16At(deltaO + i * 2)
+                    if (ro == 0) return (cp + delta) and 0xFFFF
+                    val p = rangeO + i * 2 + ro + (cp - st) * 2
+                    if (p + 1 >= s + avail) return 0
+                    val g = d.u16At(p)
+                    return if (g == 0) 0 else (g + delta) and 0xFFFF
+                }
+            }
+            12 -> {
+                val groups = d.u32At(s + 12)
+                if (groups > 100000 || 16 + groups * 12 > avail) return 0
+                for (i in 0 until groups.toInt()) {
+                    val g = s + 16 + i * 12
+                    val lo = d.u32At(g); val hi = d.u32At(g + 4)
+                    if (cp >= lo && cp <= hi) return (d.u32At(g + 8) + (cp - lo)).toInt()
+                }
+            }
+        }
+        return 0
+    }
     /** Code point ranges covered by the best Unicode subtable (UCS-4 preferred), merged and sorted. */
     fun coverage(f: Sfnt): IntArray {
         val d = f.data; val o = f.tableOffset(Sfnt.CMAP); val len = f.tableLength(Sfnt.CMAP)

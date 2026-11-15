@@ -2,6 +2,7 @@ package app.palladium.engine.page
 
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
+import app.palladium.engine.font.*
 import app.palladium.engine.html.Html
 import app.palladium.engine.layout.*
 import app.palladium.engine.net.*
@@ -118,6 +119,41 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     private val poolThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()
     private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Thread(r, "palladium-fetch").also { it.isDaemon = true; poolThreads.add(it) } }
     private object MISSING
+
+    // ------------------------------------------------------------------ web fonts
+    /** The page's `@font-face` faces and their loading (NOTES-fonts.md). */
+    val fontSet = WebFontSet(object : WebFontSet.Host {
+        override fun fetch(url: String): ByteArray = fetchFont(url)
+        override fun resolveUrl(url: String): String = if (url.startsWith("data:")) url else UrlUtil.resolve(doc.url, url)
+        override fun submit(task: Runnable): Boolean = try { pool.submit { fetchingNow { task.run() } }; true } catch (e: RejectedExecutionException) { false }
+        override fun later(ms: Long, task: Runnable): Boolean = try { fontTimer().schedule(task, ms, TimeUnit.MILLISECONDS); true } catch (e: RejectedExecutionException) { false }
+        override fun register(id: Long, sfnt: ByteArray): Boolean = platform.measurer.registerFont(id, sfnt)
+        override fun unregister(id: Long) = platform.measurer.unregisterFont(id)
+        override fun hasLocal(name: String): Boolean = platform.measurer.hasLocalFont(name)
+        override fun changed() { dirty = true; onInvalidate?.invoke() }
+        override fun isCancel(e: Throwable): Boolean = this@Page.isCancel(e)
+        override fun log(msg: String) = platform.log(msg)
+    })
+    /** What layout, paint and hit tests measure text with: the platform's measurer plus this page's web fonts. */
+    val measurer: TextMeasurer = WebFontMeasurer(platform.measurer, fontSet)
+    private var fontTimerPool: java.util.concurrent.ScheduledThreadPoolExecutor? = null
+    @Synchronized private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-fonts").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it }
+    private fun originOf(u: String): String = try { java.net.URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else "null" } } catch (e: Exception) { "null" }
+    /**
+     * A font file: fetched through the page's HTTP client (and its cache) like a stylesheet, but with a browser's CORS mode for fonts: a
+     * cross-origin request carries `Origin` and no cookies, and the response needs a matching `Access-Control-Allow-Origin`
+     * (stylesheets, which browsers fetch no-cors, are not checked). Not simulated: preflights (fonts never need one).
+     */
+    private fun fetchFont(abs: String): ByteArray {
+        val docOrigin = originOf(doc.url)
+        val cross = !abs.startsWith("data:", true) && originOf(abs) != docOrigin
+        val r = http.fetch(Request(abs, headers = if (cross) mapOf("Accept" to "*/*", "Origin" to docOrigin) else mapOf("Accept" to "*/*"), referrer = url, credentials = !cross))
+        if (!r.ok) throw java.io.IOException("HTTP ${r.status}")
+        if (cross) { val acao = r.header("access-control-allow-origin"); if (acao != "*" && acao != docOrigin) throw java.io.IOException("blocked by CORS policy: no matching Access-Control-Allow-Origin (page origin $docOrigin)") }
+        if (r.body.size > FontFormats.MAX_FILE_BYTES) throw java.io.IOException("font file too large (${r.body.size} bytes)")
+        return r.body
+    }
+
     /** Run [task] on the page's fetch pool (script fetches); refused once the page is shut down. */
     internal fun <T> submitFetch(task: () -> T): Future<T> = pool.submit<T> { task() }
 
@@ -558,9 +594,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val env = env()
         val sv = sheetsVersion
         layoutMisses.clear(); layoutThread = Thread.currentThread()
+        val fv = fontSet.loadVersion.get()
         val scoped = scopedSheets()
-        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, platform.measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
-        tree = t; treeSheetsVersion = sv
+        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
+        tree = t; treeSheetsVersion = sv; treeFontsVersion = fv
         layoutDocVersion = v
         dirty = false
         return t
@@ -593,6 +630,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     @Volatile private var layoutThread: Thread? = null
     @Volatile private var sheetsVersion = 0
     @Volatile private var treeSheetsVersion = -1
+    @Volatile private var treeFontsVersion = -1
     override fun imageSizeGuessed(url: String, w: Double, h: Double) { if (Thread.currentThread() === layoutThread) layoutMisses[url] = doubleArrayOf(w, h) }
 
     /**
@@ -602,7 +640,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      */
     @Synchronized fun treeStillCurrent(): Boolean {
         val t = tree ?: return false
-        if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion) return false
+        if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion || treeFontsVersion != fontSet.loadVersion.get()) return false
         val a = t.engine.env; val b = env()
         if (a.vw != b.vw || a.vh != b.vh || a.darkMode != b.darkMode || a.resolution != b.resolution || a.deviceW != b.deviceW || a.deviceH != b.deviceH || a.scripting != b.scripting) return false
         for ((u, g) in layoutMisses) {
@@ -615,24 +653,25 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         return true
     }
 
-    fun painter(opts: PaintOptions): Painter = Painter(ensureLayout(), platform.measurer, paintHost, opts)
+    fun painter(opts: PaintOptions): Painter = Painter(ensureLayout(), measurer, paintHost, opts)
 
-    fun paint(g: Gfx, opts: PaintOptions) { painter(opts).paint(g) }
+    fun paint(g: Gfx, opts: PaintOptions) { painter(opts).paint(fontGfx(g)) }
+    private fun fontGfx(g: Gfx): Gfx = if (fontSet.active) FontRunGfx(g, fontSet, measurer) else g
 
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
-    fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, platform.measurer, paintHost, opts).paint(g) }
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false): Node? = HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full)
+    fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, measurer, paintHost, opts).paint(fontGfx(g)) }
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false): Node? = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full)
 
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()
-        return HitTest.at(t, { Painter(t, platform.measurer, paintHost, opts) }, x, y)
+        return HitTest.at(t, { Painter(t, measurer, paintHost, opts) }, x, y)
     }
 
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
 
     /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
-    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); for (t in poolThreads) http.abort(t); flushCancelled() }
+    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
 
     // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
     private val fetching = java.util.concurrent.atomic.AtomicInteger()

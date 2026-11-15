@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Build
 import android.util.Log
+import app.palladium.engine.font.WebFontKey
 import app.palladium.engine.layout.FontSpec
 import app.palladium.engine.layout.ImageInfo
 import app.palladium.engine.layout.MeasureCache
@@ -20,25 +21,64 @@ class AndroidMeasurer : TextMeasurer {
     private val cache = MeasureCache({ text, font -> paintFor(font).measureText(text).toDouble() },
         { font -> val m = paintFor(font).fontMetrics; doubleArrayOf(-m.ascent.toDouble(), m.descent.toDouble()) })
 
+    /** The platform font a family name stands for (generic keywords and the common named families), or null for any other name. */
+    private fun systemFamily(l: String): Typeface? = when (l) {
+        "serif", "times", "times new roman", "georgia", "cambria" -> Typeface.SERIF
+        "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "helvetica neue", "roboto", "segoe ui", "ui-sans-serif", "verdana", "tahoma", "noto sans" -> Typeface.SANS_SERIF
+        "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco", "sfmono-regular", "roboto mono" -> Typeface.MONOSPACE
+        "cursive" -> Typeface.create("cursive", Typeface.NORMAL)
+        else -> null
+    }
+
     fun typeface(f: FontSpec): Typeface {
+        f.families.firstOrNull()?.let { fam -> WebFontKey.parse(fam)?.let { k -> webTypeface(fam, k)?.let { return it } } }
         var base = Typeface.SANS_SERIF
         for (n in f.families) {
-            val l = n.lowercase()
-            val t: Typeface? = when (l) {
-                "serif", "times", "times new roman", "georgia", "cambria" -> Typeface.SERIF
-                "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "helvetica neue", "roboto", "segoe ui", "ui-sans-serif", "verdana", "tahoma", "noto sans" -> Typeface.SANS_SERIF
-                "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco", "sfmono-regular", "roboto mono" -> Typeface.MONOSPACE
-                "cursive" -> Typeface.create("cursive", Typeface.NORMAL)
-                else -> null
-            }
+            val t = systemFamily(n.lowercase())
             if (t != null) { base = t; break }
         }
         return if (Build.VERSION.SDK_INT >= 28) Typeface.create(base, f.weight.coerceIn(1, 1000), f.italic)
         else Typeface.create(base, (if (f.weight >= 600) Typeface.BOLD else 0) or (if (f.italic) Typeface.ITALIC else 0))
     }
 
+    /**
+     * Web fonts: the engine hands over a validated TrueType/OpenType file (it decodes WOFF and WOFF2 itself) under an id; specs whose first
+     * family is a [WebFontKey] naming that id use it. The bytes go to a private temp file (`java.io.tmpdir` is the app's cache directory on
+     * Android) that `Typeface.Builder` (API 26) maps; the file is deleted when the page closes.
+     */
+    private val webFiles = ConcurrentHashMap<Long, java.io.File>()
+    private val webFaces = ConcurrentHashMap<String, Typeface>()
+    init {   // files left by an earlier process that was killed with pages open
+        try { java.io.File(System.getProperty("java.io.tmpdir") ?: "").listFiles { _, n -> n.startsWith("webfont") && n.endsWith(".ttf") }?.forEach { it.delete() } } catch (e: Throwable) {}
+    }
+
+    override fun registerFont(id: Long, sfnt: ByteArray): Boolean = try {
+        val file = java.io.File.createTempFile("webfont", ".ttf")
+        file.writeBytes(sfnt)
+        if (Typeface.Builder(file).build() == null) { file.delete(); false } else { webFiles[id] = file; true }
+    } catch (e: Throwable) { false }
+
+    override fun unregisterFont(id: Long) {
+        webFiles.remove(id)?.delete()
+        webFaces.keys.removeAll { WebFontKey.parse(it)?.id == id }
+        paints.keys.removeAll { f -> f.families.firstOrNull()?.let { WebFontKey.parse(it)?.id } == id }
+    }
+
+    override fun hasLocalFont(name: String): Boolean = systemFamily(name.lowercase()) != null
+
+    private fun webTypeface(family: String, k: WebFontKey): Typeface? = webFaces.getOrPut(family) {
+        val file = webFiles[k.id] ?: return null
+        val b = Typeface.Builder(file)
+        if (k.axes.isNotEmpty()) b.setFontVariationSettings(k.variationSettings())
+        b.build() ?: return null
+    }
+
     fun paintFor(f: FontSpec): Paint = paints.getOrPut(f) {
-        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { typeface = typeface(f); textSize = f.size.toFloat() }
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = typeface(f); textSize = f.size.toFloat()
+            // a web font without a bold or italic face of its own: the platform's synthetic styles
+            f.families.firstOrNull()?.let { fam -> WebFontKey.parse(fam)?.let { k -> isFakeBoldText = k.fakeBold; if (k.fakeItalic) textSkewX = -0.25f } }
+        }
     }
 
     override val stats: MeasureStats get() = cache.stats

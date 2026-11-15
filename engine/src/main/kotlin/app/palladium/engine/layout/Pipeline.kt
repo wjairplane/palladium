@@ -56,6 +56,7 @@ object Pipeline {
             if (styledElements >= 0) { propagateOverflow(doc, styles!!); cache?.put(doc, v, env, extraSheets, se!!, styles, scoped) }
         } catch (e: Throwable) { cache?.clear(); throw e }
         se!!; styles!!
+        (measurer as? StyleAware)?.styled(se!!.fontFaces)
         val t1 = System.nanoTime(); val a1 = app.palladium.engine.page.Profiler.threadAllocatedBytes()
         val builder = BoxBuilder(doc, styles, se, res)
         val root = builder.build()

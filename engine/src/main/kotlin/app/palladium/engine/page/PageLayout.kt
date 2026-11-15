@@ -60,7 +60,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
         val sh = sheets()
         val scoped = page.scopedSheets()
         noteFeatures(doc, if (scoped.isEmpty()) sh else sh + scoped.map { it.sheet to it.media })
-        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats, scoped) } }
+        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats, scoped) } }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
         cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
