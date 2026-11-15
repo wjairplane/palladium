@@ -3,7 +3,8 @@
 Branch `claude/vibrant-pascal-rjo805`. Hand-over file, committed at every step.
 
 ## Status
-- Nothing built yet (read the code; design below). Next: step 1 (CSS @font-face parsing + matching in `engine/.../font/`).
+- Step 1 done: `FontFaceDef` (all descriptors, src hints, unicode-range), `FontMatcher` (CSS Fonts 4 matching), `FontSpec` now carries `stretch` and `variations` (`font-variation-settings` is an inherited property). Tests `FontFaceCssTest`. Engine suite 557 green.
+- Next: Brotli (pure Kotlin, dictionary resource generated from google/brotli MIT sources), WOFF, WOFF2, Sfnt reader; then loading + platform + relayout; then script API.
 
 ## Design
 - Pure-JVM `engine/.../font/`: `FontFaceDef` (parsed descriptors), `FontMatcher` (CSS Fonts matching: family list, weight/style/stretch, unicode-range per code point),

@@ -3,12 +3,13 @@ package app.palladium.engine.layout
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
 
-data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false) {
+/** [stretch] is `font-stretch` in percent and [variations] the `font-variation-settings` text ("" for normal): both matter only to web fonts. */
+data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false, val stretch: Double = 100.0, val variations: String = "") {
     // fonts key the measurers' caches, looked up for every word and line: hash once, compare the family list last
-    private val hash = (((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()
+    private val hash = (((((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()) * 31 + stretch.hashCode()) * 31 + variations.hashCode()
     override fun hashCode() = hash
     override fun equals(other: Any?) = this === other || other is FontSpec && hash == other.hash && size == other.size && weight == other.weight &&
-        italic == other.italic && smallCaps == other.smallCaps && families == other.families
+        italic == other.italic && smallCaps == other.smallCaps && stretch == other.stretch && variations == other.variations && families == other.families
 }
 
 /**

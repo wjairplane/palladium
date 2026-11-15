@@ -7,7 +7,7 @@ class Env(val vw: Double, val vh: Double, val darkMode: Boolean = false, val res
 
 object StyleBuilder {
     val INHERITED = setOf(
-        "color", "font-family", "font-size", "font-style", "font-variant", "font-weight", "font-stretch", "line-height", "letter-spacing", "word-spacing", "text-align", "text-indent", "text-transform",
+        "color", "font-family", "font-size", "font-style", "font-variant", "font-weight", "font-stretch", "font-variation-settings", "line-height", "letter-spacing", "word-spacing", "text-align", "text-indent", "text-transform",
         "white-space", "visibility", "cursor", "direction", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse", "border-spacing-h", "border-spacing-v",
         "caption-side", "empty-cells", "tab-size", "text-shadow", "overflow-wrap", "word-break", "hyphens", "pointer-events", "color-scheme", "accent-color", "caret-color", "-webkit-text-fill-color",
         "writing-mode", "text-wrap", "text-size-adjust", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray",
@@ -87,6 +87,7 @@ object StyleBuilder {
         cs.fontStyle = m["font-style"]?.lowercase()?.let { if (it.startsWith("oblique")) "italic" else it } ?: parent?.fontStyle ?: "normal"
         cs.fontVariant = str("font-variant", parent?.fontVariant ?: "normal")
         cs.fontStretch = str("font-stretch", parent?.fontStretch ?: "normal")
+        cs.fontVariation = m["font-variation-settings"]?.trim()?.ifEmpty { null } ?: parent?.fontVariation ?: "normal"
         val lh = m["line-height"]
         if (lh == null) { cs.lineHeight = parent?.lineHeight; cs.lineHeightNum = parent?.lineHeightNum }
         else when {

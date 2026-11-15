@@ -91,7 +91,7 @@ class ComputedStyle {
     var mixBlendMode = "normal"; var isolation = "auto"; var willChange = "auto"; var clipPath = "none"; var clip = "auto"; var contain = "none"
     var lineClamp: Int? = null
     var webkitTextFillColor: Int? = null; var appearance = "auto"; var resize = "none"; var scrollBehavior = "auto"; var textSizeAdjust = "auto"; var colorScheme = "normal"; var accentColor: Int? = null
-    var caretColor: Int? = null; var fontStretch = "normal"; var hyphens = "manual"; var writingMode = "horizontal-tb"; var textWrap = "wrap"
+    var caretColor: Int? = null; var fontStretch = "normal"; var fontVariation = "normal"; var hyphens = "manual"; var writingMode = "horizontal-tb"; var textWrap = "wrap"
     var customProps: Map<String, String> = emptyMap()
     /** All resolved longhand values (also used for getComputedStyle and SVG presentation attributes). */
     var raw: Map<String, String> = emptyMap()
@@ -176,7 +176,7 @@ object Easing {
 fun ComputedStyle.Companion.inheriting(p: ComputedStyle, display: String): ComputedStyle {
     val s = ComputedStyle()
     s.display = display
-    s.color = p.color; s.fontFamily = p.fontFamily; s.fontSize = p.fontSize; s.fontWeight = p.fontWeight; s.fontStyle = p.fontStyle; s.fontVariant = p.fontVariant
+    s.color = p.color; s.fontFamily = p.fontFamily; s.fontSize = p.fontSize; s.fontWeight = p.fontWeight; s.fontStyle = p.fontStyle; s.fontVariant = p.fontVariant; s.fontStretch = p.fontStretch; s.fontVariation = p.fontVariation
     s.lineHeight = p.lineHeight; s.lineHeightNum = p.lineHeightNum; s.letterSpacing = p.letterSpacing; s.wordSpacing = p.wordSpacing
     s.textAlign = p.textAlign; s.textIndent = p.textIndent; s.textTransform = p.textTransform; s.whiteSpace = p.whiteSpace; s.visibility = p.visibility
     s.cursor = p.cursor; s.direction = p.direction; s.listStyleType = p.listStyleType; s.listStylePosition = p.listStylePosition; s.listStyleImage = p.listStyleImage
