@@ -1,0 +1,14 @@
+caps-q11-w16
+caps-q9-w16
+empty-q11-w16
+hello-q0-w16
+hello-q11-w16
+hello-q5-w22
+one-q11-w16
+rand5k-q0-w16
+rand5k-q11-w16
+text1k-q1-w16
+text1k-q11-w16
+text1k-q5-w10
+utf8-q11-w22
+zeros-q11-w16
