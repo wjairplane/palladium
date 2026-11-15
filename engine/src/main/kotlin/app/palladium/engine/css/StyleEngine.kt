@@ -151,7 +151,10 @@ object MediaEval {
  * normal declaration from the outer context (the document's rules on a host, `::part()` rules) beats an inner one (`:host`, `::slotted()`),
  * an important one loses to it; rules of one context all have the same level, so it only matters where both apply to one element.
  */
-private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int, val scope: ShadowRoot? = null, val level: Int = 1)
+private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int, val scope: ShadowRoot? = null, val level: Int = 1) {
+    /** Filed under several keys (a subject `:is(.a, #b, p)`): an element with two of them finds it twice, so [StyleEngine.collectFrom] checks before adding. */
+    @JvmField var multi = false
+}
 
 /** A stylesheet that belongs to a shadow tree (a `<style>`, a stylesheet `<link>` or an adopted sheet in it): its rules apply there only. */
 class ScopedSheet(val root: ShadowRoot, val sheet: Stylesheet, val media: String)
@@ -298,6 +301,24 @@ class StyleEngine(var env: Env) {
         if (cls != null) { byClass.getOrPut(cls.cls) { ArrayList() }.add(ix); return }
         val tag = last.filterIsInstance<Simple.Type>().firstOrNull()
         if (tag != null) { byTag.getOrPut(tag.name.lowercase()) { ArrayList() }.add(ix); return }
+        // a subject that is only `:is(...)`/`:where(...)` (NYT: 70% of all selector tests were these, tried against every element): file it under the
+        // keys of the alternatives, if each of them has one
+        val any = last.firstOrNull { it is Simple.Pseudo && (it.name == "is" || it.name == "where" || it.name == "matches") && !it.inner.isNullOrEmpty() } as Simple.Pseudo?
+        if (any != null) {
+            val keys = LinkedHashSet<String>()
+            for (alt in any.inner!!) {
+                val ps = alt.compounds.last().parts
+                val k = ps.firstNotNullOfOrNull { it as? Simple.Id }?.let { "i:" + it.id } ?: ps.firstNotNullOfOrNull { it as? Simple.Class }?.let { "c:" + it.cls }
+                    ?: ps.firstNotNullOfOrNull { it as? Simple.Type }?.let { "t:" + it.name.lowercase() }
+                if (k == null) { keys.clear(); break }
+                keys.add(k)
+            }
+            if (keys.isNotEmpty()) {
+                ix.multi = keys.size > 1
+                for (k in keys) when (k[0]) { 'i' -> byId.getOrPut(k.substring(2)) { ArrayList() }.add(ix); 'c' -> byClass.getOrPut(k.substring(2)) { ArrayList() }.add(ix); else -> byTag.getOrPut(k.substring(2)) { ArrayList() }.add(ix) }
+                return
+            }
+        }
         universal.add(ix)
     }
 
@@ -318,7 +339,7 @@ class StyleEngine(var env: Env) {
         if (t.size == 0) return
         fun consider(list: List<Indexed>?) {
             if (list == null) return
-            for (ix in list) if ((!uaOnly || ix.origin == 0) && ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c)) out.add(ix)
+            for (ix in list) if ((!uaOnly || ix.origin == 0) && ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c) && !(ix.multi && out.any { it === ix })) out.add(ix)
         }
         if (e.id.isNotEmpty()) consider(t.byId[e.id])
         for (cl in e.classList) consider(t.byClass[cl])
