@@ -409,7 +409,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         val params = formalParams()
         val (body, st) = functionBody()
         val fn = FuncNode(name, params, body, null, isArrow, isAsync, isGen, st || strict, kind)
-        fn.source = src.substring(t.start, prev!!.end)
+        fn.srcStart = t.start; fn.srcEnd = prev!!.end
         inGenerator = savedGen; inAsync = savedAsync; inFunction = savedFn; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); inClassField = savedField; atTop = savedTop
         return at(fn, t)
     }
@@ -504,7 +504,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val vt = cur
             val e = assignment()
             val fn = FuncNode(null, emptyList(), listOf(at(Return(e), vt)), null, false, false, false, true, "classField")
-            fn.source = src.substring(vt.start, prev!!.end)
+            fn.srcStart = vt.start; fn.srcEnd = prev!!.end
             value = at(FuncExpr(at(fn, vt)), vt)
             inClassField = savedField; inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop
         }
@@ -634,7 +634,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val e = assignment(!noIn)
             fn = FuncNode(null, params, listOf(at(Return(e), t)), e, true, isAsync, false, strict, "normal")
         }
-        fn.source = src.substring(t.start, prev!!.end)
+        fn.srcStart = t.start; fn.srcEnd = prev!!.end
         inGenerator = savedGen; inAsync = savedAsync; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); atTop = savedTop
         return at(FuncExpr(at(fn, t)), t)
     }

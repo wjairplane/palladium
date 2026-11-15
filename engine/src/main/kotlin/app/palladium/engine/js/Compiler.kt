@@ -140,10 +140,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         return fc
     }
 
-    private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
+    private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String, srcStart: Int = -1, srcEnd: Int = -1): FunctionCode {
         val fc = FunctionCode(name, length, c.code.copyOf(c.n), c.consts.toTypedArray(), c.nRegs, strict, arrow, async, gen, kind, c.lines.toIntArray(), src)
         fc.fileName = fileName
         fc.script = scriptSrc
+        fc.srcStart = srcStart; fc.srcEnd = srcEnd
         if (c.callSites.isNotEmpty()) fc.callSites = c.callSites.toIntArray()
         if (c.icCount > 0) fc.ics = arrayOfNulls(c.icCount)
         return fc
@@ -298,7 +299,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         for (s in fn.body) statement(s, -1)
         if (fn.kind == "derivedConstructor") { c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN) } else { c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN) }
         val length = fn.params.indexOfFirst { it is AssignPattern || it is Spread }.let { if (it < 0) fn.params.size else it }
-        val code = finish(fn.name ?: "", length, fn.strict, fn.isArrow, fn.isAsync, fn.isGenerator, fn.kind, fn.source)
+        val code = finish(fn.name ?: "", length, fn.strict, fn.isArrow, fn.isAsync, fn.isGenerator, fn.kind, fn.source, fn.srcStart, fn.srcEnd)
         code.isClassConstructor = fn.kind == "constructor" || fn.kind == "derivedConstructor"
         code.derived = fn.kind == "derivedConstructor"
         code.hasSimpleParams = fn.hasSimpleParams

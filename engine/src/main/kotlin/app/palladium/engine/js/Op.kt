@@ -46,8 +46,13 @@ object Op {
 class FunctionCode(
     val name: String, val length: Int, val code: IntArray, val consts: Array<Any?>, val nRegs: Int,
     val strict: Boolean, val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean,
-    val kind: String, val lines: IntArray, val source: String,
+    val kind: String, val lines: IntArray, private val sourceText: String,
 ) {
+    /** Range of this function's text in [script] (-1: [sourceText] is the text). */
+    @JvmField var srcStart = -1
+    @JvmField var srcEnd = -1
+    /** The function's source text (`Function.prototype.toString`), cut from the script's shared text when asked. */
+    val source: String get() = if (srcStart >= 0 && script != null) script!!.substring(srcStart, srcEnd) else sourceText
     /** Inline caches of this code's property sites. Entries are immutable and hold only shapes (per-realm, no pages' objects), so compiled code shared between pages stays safe; see [PropIC]. */
     @JvmField var ics: Array<PropIC?> = NO_ICS
     var isClassConstructor = false

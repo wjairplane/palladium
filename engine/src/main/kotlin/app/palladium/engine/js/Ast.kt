@@ -22,6 +22,8 @@ class FuncNode(
     val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean, var strict: Boolean,
     var kind: String = "normal", // normal | method | getter | setter | constructor | derivedConstructor | classField
     var source: String = "",
+    /** Where the function's text is in the program's source (-1: [source] holds it): the compiled code keeps the range, not a copy (copies of nested functions were a large share of a big bundle's heap). */
+    var srcStart: Int = -1, var srcEnd: Int = -1,
 ) : Node() {
     var hasSimpleParams = params.all { it is Ident }
     var usesArguments = false; var usesThis = false; var hasDirectEval = false; var usesSuper = false
