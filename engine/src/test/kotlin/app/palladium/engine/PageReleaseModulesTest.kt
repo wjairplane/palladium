@@ -97,6 +97,38 @@ class PageReleaseModulesTest {
             assertTrue(gcUntil(old), "a page left by navigation stayed reachable: ${old.indices.filter { old[it].get() != null }} of ${old.size}")
         } finally { tab.close() }
     }
+
+    /** A load cancelled while its module graph is half fetched (a static dependency never answers) must not keep the page either. */
+    @Test fun loadsCancelledWhileModulesAreInFlightAreCollected() {
+        for (i in 0 until 2) site(i)
+        files["https://slow.test/"] = "<!doctype html><title>slow</title><body><div id=h></div><my-x></my-x><script type=module src=/main.js></script>"
+        files["https://slow.test/main.js"] = "import './a.js'; import './never.js'; document.body.setAttribute('data-ran', '1');"
+        files["https://slow.test/a.js"] = "customElements.define('my-x', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<p>x</p>' } }); setTimeout(() => {}, 100000); export const a = 1;"
+        val http = HttpClient()
+        http.replay = { req ->
+            if (req.url.endsWith("/never.js")) { hungReached++; try { Thread.sleep(600_000) } catch (e: InterruptedException) { throw java.io.InterruptedIOException("cancelled") }; null }
+            else files[req.url]?.let { Response(req.url, 200, mapOf("content-type" to listOf(if (req.url.endsWith(".js")) "text/javascript" else "text/html")), it.toByteArray()) } ?: throw java.io.IOException("404 ${req.url}")
+        }
+        val tab = Tab(platform, http)
+        tab.javascriptEnabled = true
+        val old = ArrayList<WeakReference<*>>()
+        try {
+            repeat(3) {
+                val before = hungReached
+                tab.load("https://slow.test/")
+                val end = System.currentTimeMillis() + 30_000
+                while (hungReached == before && System.currentTimeMillis() < end) Thread.sleep(10)
+                assertTrue(hungReached > before, "the module graph never reached the hung import")
+                Thread.sleep(200)
+                tab.page.let { old += WeakReference(it); old += WeakReference(it.doc) }
+                tab.load("https://s0.test/")   // cancels the load
+                val end2 = System.currentTimeMillis() + 30_000
+                while ((tab.loading || tab.page.doc.body == null) && System.currentTimeMillis() < end2) Thread.sleep(10)
+            }
+            Thread.sleep(300)
+            assertTrue(gcUntil(old), "a cancelled load stayed reachable: ${old.indices.filter { old[it].get() != null }} of ${old.size}")
+        } finally { tab.close() }
+    }
 }
 
 /** Reads the shared [MatchContext.NONE]'s per-root cache by reflection: it must stay empty. */

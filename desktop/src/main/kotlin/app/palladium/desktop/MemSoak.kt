@@ -69,11 +69,15 @@ object MemSoak {
         val steps = if (sites != null) loads * sites.size else loads
         val fresh = System.getenv("SOAK_FRESH") == "1"; val back = System.getenv("SOAK_BACK") == "1"
         for (i in 1..steps) {
-            val u = if (sites != null) sites[(i - 1) % sites.size] else if (alt != null && i % 2 == 0) alt else url
+            var u = if (sites != null) sites[(i - 1) % sites.size] else if (alt != null && i % 2 == 0) alt else url
+            // "url!ms": navigate away (to the next site in the list) ms after the load started, without waiting for it: a cancelled load
+            val cancelMs = if (u.contains("!") && !u.startsWith("data:")) u.substringAfterLast('!').toLongOrNull() else null
+            if (cancelMs != null) u = u.substringBeforeLast('!')
             loaded = CountDownLatch(1); logs.clear()
             if (fresh && i > 1) { tab.close(); tab = newTab() }
             val t0 = System.currentTimeMillis()
             ui.submit { tab.load(u) }.get()
+            if (cancelMs != null) { Thread.sleep(cancelMs); println("load $i of ${u.take(60)}: cancelled after $cancelMs ms"); continue }
             val ok = loaded.await(120, TimeUnit.SECONDS); val ms = System.currentTimeMillis() - t0
             Thread.sleep(settle * 1000)
             val peakBefore = (rt.totalMemory() - rt.freeMemory()) shr 20
