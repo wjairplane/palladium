@@ -446,7 +446,7 @@ class StyleEngine(var env: Env) {
         if (sorted.any { it.decl.prop.startsWith("--") }) {
             // only what differs from the inherited value is kept (a design system declares its hundreds of tokens on many elements, mostly with the values they inherit anyway)
             val own = HashMap<String, String>(); for (x in sorted) if (x.decl.prop.startsWith("--")) own[x.decl.prop] = x.decl.value
-            own.entries.removeIf { custom[it.key] == it.value }
+            own.entries.removeIf { custom[it.key] == it.value || it.value.trim().lowercase().let { v -> v == "inherit" || v == "unset" } }   // `--x: inherit` and `unset` keep the inherited value
             if (own.isNotEmpty()) custom = CustomProps.extend(custom, own)
         }
         val longs = LinkedHashMap<String, String>()
@@ -505,7 +505,7 @@ class StyleEngine(var env: Env) {
             val comma = topComma(inner)
             val name = (if (comma >= 0) inner.substring(0, comma) else inner).trim()
             val fallback = if (comma >= 0) inner.substring(comma + 1).trim() else null
-            var rep = custom[name]
+            var rep = custom[name]?.takeUnless { it.trim().equals("initial", true) }   // `--x: initial` is the guaranteed-invalid value: var() takes its fallback
             if (rep != null && rep.contains("var(")) rep = substituteVars(rep, custom, depth + 1)
             if (rep == null) { rep = fallback?.let { if (it.contains("var(")) substituteVars(it, custom, depth + 1) else it } ?: return null }
             s = s.substring(0, i) + rep.trim() + s.substring(j + 1)

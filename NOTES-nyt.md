@@ -33,6 +33,20 @@ Also: an `<svg viewBox>` with no width/height has a ratio but no size; in normal
 ## Finding 6: `overflow:hidden` did not clip positioned/transformed descendants of a positioned box
 NYT's carousels are `position:relative; overflow:hidden` with transformed slides: the slides spilled out of the right rail. `Painter.collectLayers` dropped the clip of a z-index:auto positioned box (and of a stacking context's own overflow) for the layers inside it. Fixed; test `OverflowClipLayersTest` (8 cases).
 
+## Finding 7: `--x: initial` custom property value
+nytimes.com resets `--hp-grid-gap` on every grid cell with `--hp-grid-gap: initial` so nested grids use the fallback in `grid-column-gap: var(--hp-grid-gap, calc(...))`. The engine stored the text "initial" and substituted it (gap 0): every nested grid (lead story: headline column + media) had no gap, the columns overlapped. Now `initial` is the guaranteed-invalid value (var() takes its fallback) and `inherit`/`unset` keep the inherited value. Test: `CustomPropertyKeywordsTest` (includes the nested-grid shape with Chromium's numbers: 283 / 508 wide, second cell at 300).
+
+## Finding 8: `max-width` ignored on column flex items
+`flexItemCrossForMeasure` returned the item's width without applying its own `min-width`/`max-width`; NYT's welcome modal (`width:100%; max-width:335px; margin:0 auto` in a column container with `align-items:center`) was 1385 wide and its text ran 715 px across the page. Fixed (and for stretched items). Test: `FlexColumnMaxWidthTest`.
+
+## Status / open items (not fixed)
+- **Web fonts** (`@font-face`: nyt-franklin, nyt-cheltenham, nyt-karnak): the engine parses the rules but never loads a font, so all text uses the platform's fallback (a wide serif for headlines, sans for UI). NYT serves woff2: needs a Brotli decoder plus woff2 table reconstruction and a Typeface per face on Android (`Typeface.createFromFile` takes ttf/otf only). Estimate 3-5 days. Biggest remaining visual difference (line breaks and widths differ everywhere).
+- **Lead video** (`nyt-betamax`, custom element + shadow DOM): the engine has no media playback, so the player shows its "Unable to play video" overlay on a dark box where Chromium shows the poster frame/video. The poster is an image inside the shadow tree; showing it needs the player to skip the error state (it listens to the `<video>` error event) - not investigated further. Small if only the poster is wanted (unknown), large for real playback.
+- Shrink-to-fit contexts (float, inline-block, table cell) with a viewBox-only `<svg>`: Chromium gives 0x0, the engine keeps the viewBox size.
+- Hydration of the whole page takes 25-30 s of script time on this machine (360 module files, 50k styled elements); a phone will be slower. Lower stories show gray skeleton blocks until their lazy chunks have run.
+- Parser-inserted `<link rel=preload as=style onload="this.rel='stylesheet'">` (loadCSS pattern) still gets no `load` event (only script-inserted stylesheet links do).
+- MDN vs Chromium (1385 px, top 1500 px): see the report; only differences are fonts (Inter/system fallback vs Chromium's), the third-party ad slots (live ads) and the search box; nothing trivial left.
+
 ## Replay fidelity
 - `Snapshot` (desktop replay) now answers every CORS preflight (`OPTIONS`) itself: responses were keyed by URL only, so a recorded preflight and its GET shared one entry and replayed GraphQL requests failed with `CORS preflight failed`.
 - Replays and live loads need 25-30 s before the whole page has hydrated on this machine (script thread time); the PNG must be taken late (`LoadProfile <url> 1385 30`).
