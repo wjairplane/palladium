@@ -1,31 +1,100 @@
 {
-  "name": "Hidden-page pause, memory release, load repeatability, MDN taps",
-  "version": "2026-11-18a",
-  "buildNote": "Check that a page hidden for 5 s carries on afterwards (the hidden-page pause fix), that the old page is released after NYT, that repeated loads of the same page stay comparable (load # and cpu probe), and that MDN's theme and header menu buttons work (Shadow DOM, fonts).",
+  "name": "Less memory per script object, NYT heap, MDN menu taps",
+  "version": "2026-11-18b",
+  "buildNote": "Memory change: script objects now keep property values directly in their slots (no 24-byte cell per property), closures start with ready-made slots, and attributes live in the shape. Check: (1) NYT heap at the end of its 120 s wait (last phone run: about 455 MB) should be clearly lower, and the number of 'caches dropped' (memory:) lines in the NYT step should go down from 3; NYT must still show the masthead and the lead story. (2) Baseline pages and BBC/Wikipedia look and behave as before (compare 'low MB since the last load'). (3) MDN at phone width: the header menu is collapsed behind the hamburger, so the step taps it first, then 'Learn', then the theme button; the tap: lines say what each did.",
   "steps": [
-    { "group": "baseline", "label": "Wikipedia: Cat", "url": "https://en.wikipedia.org/wiki/Cat", "wait": 10,
-      "check": "Baseline: article text, infobox and photo laid out; load total and scripts ms near earlier runs." },
-    { "group": "baseline", "label": "BBC News", "url": "https://www.bbc.com/news", "wait": 15,
-      "check": "Baseline: headline grid with images, no overlapping text." },
-    { "group": "baseline", "label": "timeanddate: World Clock", "url": "https://www.timeanddate.com/worldclock/", "wait": 10,
-      "check": "Baseline: the clock table shows times." },
-
-    { "group": "this build", "label": "New York Times", "url": "https://www.nytimes.com/", "wait": 120, "shots": [0, 60, 120],
-      "actions": [ { "at": 40, "do": "hide-and-show", "seconds": 5 }, { "at": 70, "do": "stop-scripts-check" } ],
-      "check": "The page hydrates slowly. After the 5 s hide at 40 s it must carry on: compare the shots at 0, 60 and 120 s. In the log there should be no storm of 'script ran too long' or 'paused while the page is hidden' lines after the page was shown again." },
-    { "group": "this build", "label": "BBC News (after NYT)", "url": "https://www.bbc.com/news", "wait": 15,
-      "check": "The old page was released after NYT: 'low MB since the last load' and heap at the end should be about the same as in step 2, and the page identical." },
-    { "group": "this build", "label": "Wikipedia: Cat (load 1)", "url": "https://en.wikipedia.org/wiki/Cat", "wait": 10,
-      "check": "Load repeatability: compare load #, cpu probe, total ms and scripts ms of this load and the next two." },
-    { "group": "this build", "label": "Wikipedia: Cat (load 2)", "url": "https://en.wikipedia.org/wiki/Cat", "wait": 10,
-      "check": "Same as load 1; a big difference with a similar cpu probe would be a real regression." },
-    { "group": "this build", "label": "Wikipedia: Cat (load 3)", "url": "https://en.wikipedia.org/wiki/Cat", "wait": 10,
-      "check": "Same as load 1." },
-    { "group": "this build", "label": "MDN: JavaScript (theme and menu)", "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript", "wait": 25,
-      "actions": [
-        { "at": 5, "do": "tap-selector", "selectors": ["button[class*='theme']", "button[part*='theme']", "button[aria-label*='heme']", "text=Theme"], "shot": 2 },
-        { "at": 12, "do": "tap-selector", "selectors": ["text=Learn", "text=Reference", "button[class*='menu']"], "shot": 2 }
+    {
+      "group": "baseline",
+      "label": "Wikipedia: Cat",
+      "url": "https://en.wikipedia.org/wiki/Cat",
+      "wait": 10,
+      "check": "Baseline: article text, infobox and photo laid out; load total and scripts ms near earlier runs."
+    },
+    {
+      "group": "baseline",
+      "label": "BBC News",
+      "url": "https://www.bbc.com/news",
+      "wait": 15,
+      "check": "Baseline: headline grid with images, no overlapping text."
+    },
+    {
+      "group": "baseline",
+      "label": "timeanddate: World Clock",
+      "url": "https://www.timeanddate.com/worldclock/",
+      "wait": 10,
+      "check": "Baseline: the clock table shows times."
+    },
+    {
+      "group": "this build",
+      "label": "New York Times",
+      "url": "https://www.nytimes.com/",
+      "wait": 120,
+      "shots": [
+        0,
+        60,
+        120
       ],
-      "check": "Shadow DOM and fonts: the shot after the first tap (about 7 s) shows the theme menu (Light/Dark/OS), the shot after the second (about 14 s) shows the header dropdown panel with text. The tap: lines say what the handlers did. 'no element matched' means the selectors in plan.json need updating." }
+      "actions": [
+        {
+          "at": 70,
+          "do": "stop-scripts-check"
+        }
+      ],
+      "check": "Memory: heap at the end of the 120 s wait (before this build about 455 MB) and the count of 'caches dropped' / memory: lines for this step (before: 3). Page: masthead and lead story rendered in all three shots; hydration still carries on between 60 s and 120 s."
+    },
+    {
+      "group": "this build",
+      "label": "BBC News (after NYT)",
+      "url": "https://www.bbc.com/news",
+      "wait": 15,
+      "check": "The NYT page was released: 'low MB since the last load' and heap at the end about the same as in the baseline BBC step; page identical to the baseline."
+    },
+    {
+      "group": "this build",
+      "label": "Wikipedia: Cat (after BBC)",
+      "url": "https://en.wikipedia.org/wiki/Cat",
+      "wait": 10,
+      "check": "Same look as the baseline Wikipedia step; load total and scripts ms about the same (script objects are cheaper, not slower)."
+    },
+    {
+      "group": "this build",
+      "label": "MDN: JavaScript (hamburger, Learn, theme)",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript",
+      "wait": 30,
+      "actions": [
+        {
+          "at": 5,
+          "do": "tap-selector",
+          "selectors": [
+            "button.navigation__button",
+            "button[aria-label='Toggle navigation']",
+            "button[aria-controls='navigation__popup']"
+          ],
+          "shot": 2
+        },
+        {
+          "at": 12,
+          "do": "tap-selector",
+          "selectors": [
+            ".menu__tab[data-section='learn'] .menu__tab-button",
+            "text=Learn",
+            "button.menu__tab-button"
+          ],
+          "shot": 2
+        },
+        {
+          "at": 20,
+          "do": "tap-selector",
+          "selectors": [
+            "button[class*='theme']",
+            "button[part*='theme']",
+            "button[aria-label*='heme']",
+            "text=Theme"
+          ],
+          "shot": 2
+        }
+      ],
+      "check": "At 411 px the menu is collapsed. Shot after the first tap (about 7 s): the navigation panel is open (menu icon turned into an X, tabs HTML/CSS/JavaScript/Learn... visible). Shot after the second (about 14 s): the Learn dropdown with its links. Shot after the third (about 22 s): the theme menu (Light/Dark/OS), which may need the panel to be open. 'no element matched' or a tap on an element without a box means the selectors need updating again."
+    }
   ]
 }

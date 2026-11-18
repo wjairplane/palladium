@@ -369,10 +369,12 @@ class ShippedPlanTest {
         assertTrue(p.steps.any { it.group == "baseline" } && p.steps.any { it.group == "this build" })
         val nyt = p.steps.first { it.url.contains("nytimes") }
         assertEquals(120.0, nyt.waitSec)
-        assertTrue(nyt.actions.any { it.kind == "hide-and-show" && it.atSec == 40.0 && it.num("seconds") == 5.0 })
-        assertEquals(3, p.steps.count { it.url == "https://en.wikipedia.org/wiki/Cat" && it.group == "this build" })
+        assertEquals(listOf(0.0, 60.0, 120.0), nyt.shotsAtSec)
+        assertEquals(1, p.steps.count { it.url == "https://en.wikipedia.org/wiki/Cat" && it.group == "this build" })
         val mdn = p.steps.first { it.url.contains("mozilla") }
-        assertEquals(2, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
+        assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
+        // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
+        assertTrue(mdn.actions.first().selectors().first().contains("navigation__button"))
         assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check") } })
     }
 }
