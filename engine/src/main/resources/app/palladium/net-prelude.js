@@ -105,7 +105,10 @@
     const b = BODY.get(o);
     if (b.used) return Promise.reject(new TypeError('Body has already been consumed.'));
     b.used = true;
-    return Promise.resolve(b.bytes || new Uint8Array(0));
+    const bytes = b.bytes;
+    // a consumed response never needs its bytes again (clone() refuses, nothing else reads them): don't keep a large body alive for as long as the response object is
+    if (o instanceof Response) b.bytes = null;
+    return Promise.resolve(bytes || new Uint8Array(0));
   };
   const bodyMethods = {
     text() { return consume(this).then((b) => N.decode(b)); },
@@ -143,7 +146,7 @@
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     get bodyUsed() { return BODY.get(this).used; }
-    clone() { const b = BODY.get(this); if (b.used) throw new TypeError('Body has already been consumed.'); const r = new Response(b.bytes, { status: this.status, statusText: this.statusText, headers: this.headers }); r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
+    clone() { const b = BODY.get(this); if (b.used) throw new TypeError('Body has already been consumed.'); const r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers }); BODY.get(r).bytes = b.bytes; /* shared: a response's bytes are never changed or handed out (arrayBuffer() and blob() copy) */ r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
     static error() { const r = new Response(null, { status: 0 }); r.type = 'error'; return r; }
     static json(data, init = {}) { const r = new Response(JSON.stringify(data), init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
   }
@@ -178,7 +181,8 @@
       const done = (err, r) => {
         if (err !== null) { reject(new TypeError(err)); return; }
         if (req.signal && req.signal.aborted) { reject(req.signal.reason); return; }
-        const res = r.opaque ? new Response(null, { status: 0 }) : new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
+        const res = r.opaque ? new Response(null, { status: 0 }) : new Response(null, { status: r.status, statusText: r.statusText, headers: r.headers });
+        if (!r.opaque) BODY.get(res).bytes = r.body;   // the bytes are new (made by the native fetch for this response only): no copy
         res.url = r.url; res.redirected = !r.opaque && r.url !== req.url; res.type = r.opaque ? 'opaque' : r.cors ? 'cors' : 'basic';
         resolve(res);
       };

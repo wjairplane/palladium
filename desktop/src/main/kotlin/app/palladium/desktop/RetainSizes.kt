@@ -55,6 +55,7 @@ object RetainSizes {
         var nAb = 0L; var abBytes = 0L; val abBySize = java.util.TreeMap<Int, Int>(); var nStrB = 0L; var strBBytes = 0L; var otherB = 0L; var nOtherB = 0L
         var nDouble = 0L; var nIntDouble = 0L; var nSmallDouble = 0L; var nClosure = 0L; var nClosureProto = 0L
         val capField = try { java.util.ArrayList::class.java.getDeclaredField("elementData").also { it.isAccessible = true } } catch (e: Throwable) { null }
+        val parentOf = IdentityHashMap<Any, Pair<Any, String>>()
         var total = 0L
         while (q.isNotEmpty()) {
             val o = q.removeFirst(); val c = o.javaClass; val chain = chainOf[o]!!
@@ -67,7 +68,7 @@ object RetainSizes {
                     if (o is app.palladium.engine.js.Closure) { nClosure++; if (o.shape.count >= 3) nClosureProto++ }
                     if (o is app.palladium.engine.js.JSArray) { nArr++; val d = o.dense; arrSize += d.size; val cap = try { (capField?.get(d) as? Array<*>)?.size ?: 0 } catch (e: Throwable) { 0 }; arrCap += cap; if (cap == 0) arrEmpty++; arrBySize[minOf(11, d.size)]++ }
                 }
-                if (o is app.palladium.engine.js.JSArrayBuffer) { nAb++; abBytes += o.data.size; abBySize.merge(Integer.highestOneBit(maxOf(1, o.data.size)), 1, Int::plus) }
+                if (o is app.palladium.engine.js.JSArrayBuffer) { nAb++; abBytes += o.data.size; if (o.data.size >= (1 shl 20)) { val sb = StringBuilder(); var cur: Any? = o; var n = 0; while (cur != null && n++ < 30) { val pr = parentOf[cur]; sb.append((jsLabel(cur) ?: cur.javaClass.simpleName)).append(" <-").append(pr?.second ?: "").append("- "); cur = pr?.first }; println("    big ArrayBuffer ${o.data.size shr 10} KB: $sb") }; abBySize.merge(Integer.highestOneBit(maxOf(1, o.data.size)), 1, Int::plus) }
                 if (o is Double) { nDouble++; if (o == Math.rint(o) && Math.abs(o) < 1e9) { nIntDouble++; if (o >= -1 && o <= 255) nSmallDouble++ } }
             }
             if (o is String) { strN++; val len = o.length.toLong(); strBytes += len; strCount.merge(o, 1, Int::plus) }
@@ -77,7 +78,7 @@ object RetainSizes {
                 if (o is app.palladium.engine.js.FunctionCode) { srcFns++; srcBytes += o.source.length; if (srcSeen.put(o.source, true) == null) srcDistinct += o.source.length }
                 owner[o] = own
             }
-            fun push(x: Any?, via: String) { if (labels && x != null && !owner.containsKey(x)) owner[x] = owner[o] ?: "(not script)"; if (x == null || x is Class<*> || x is Thread || x is ClassLoader || seen.put(x, true) != null) return; val n = chain.count { it == '.' }; chainOf[x] = if (n + 1 >= depth) chain else "$chain.$via"; q.addLast(x) }
+            fun push(x: Any?, via: String) { if (st && x != null && !parentOf.containsKey(x)) parentOf[x] = Pair(o, via); if (labels && x != null && !owner.containsKey(x)) owner[x] = owner[o] ?: "(not script)"; if (x == null || x is Class<*> || x is Thread || x is ClassLoader || seen.put(x, true) != null) return; val n = chain.count { it == '.' }; chainOf[x] = if (n + 1 >= depth) chain else "$chain.$via"; q.addLast(x) }
             if (c.isArray) { if (!c.componentType.isPrimitive) for (x in o as Array<*>) push(x, "[]") }
             else for (f in fs) if (!f.type.isPrimitive) try { push(f.get(o), f.name) } catch (e: Throwable) {}
         }
@@ -87,6 +88,9 @@ object RetainSizes {
             var distinct = 0L; var dupBytes = 0L; var dupObjs = 0L
             for ((k, n) in strCount) { distinct += k.length; dupBytes += (n - 1).toLong() * k.length; dupObjs += n - 1 }
             println("  strings: $strN objects, ${strBytes shr 20} MB of chars, ${strCount.size} distinct values (${distinct shr 20} MB); duplicates would save about ${dupBytes shr 20} MB of chars and $dupObjs objects (~${dupObjs * 24 shr 20} MB of String headers)")
+            val dupByLen = LongArray(8)  // duplicate objects by length: 0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-255, 256+
+            for ((k, n) in strCount) if (n > 1) { val l = k.length; dupByLen[when { l < 2 -> 0; l < 4 -> 1; l < 8 -> 2; l < 16 -> 3; l < 32 -> 4; l < 64 -> 5; l < 256 -> 6; else -> 7 }] += (n - 1).toLong() }
+            println("    duplicate string objects by length (0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-255, 256+): " + dupByLen.joinToString(" "))
             strCount.entries.sortedByDescending { (it.value - 1).toLong() * it.key.length }.take(12).forEach { println("    x${it.value} len ${it.key.length}: ${it.key.take(50).replace('\n', ' ')}") }
         }
         if (labels) {
