@@ -1,7 +1,7 @@
 {
   "name": "Less memory per script object, NYT heap, MDN menu taps",
   "version": "2026-11-18b",
-  "buildNote": "Memory change: script objects now keep property values directly in their slots (no 24-byte cell per property), closures start with ready-made slots, and attributes live in the shape. Check: (1) NYT heap at the end of its 120 s wait (last phone run: about 455 MB) should be clearly lower, and the number of 'caches dropped' (memory:) lines in the NYT step should go down from 3; NYT must still show the masthead and the lead story. (2) Baseline pages and BBC/Wikipedia look and behave as before (compare 'low MB since the last load'). (3) MDN at phone width: the header menu is collapsed behind the hamburger, so the step taps it first, then 'Learn', then the theme button; the tap: lines say what each did.",
+  "buildNote": "Memory change: script objects now keep property values directly in their slots (no 24-byte cell per property), closures start with ready-made slots, attributes live in the shape, and fetch response bodies are no longer copied and kept (NYT held about 48 MB of them). Check: (1) NYT heap at the end of its 120 s wait (last phone run: about 455 MB) should be clearly lower, and the number of 'caches dropped' (memory:) lines in the NYT step should go down from 3; NYT must still show the masthead and the lead story. (2) Baseline pages and BBC/Wikipedia look and behave as before (compare 'low MB since the last load'). (3) MDN at phone width: the header menu is collapsed behind the hamburger, so the step taps it first, then 'Learn', then the theme button; the tap: lines say what each did.",
   "steps": [
     {
       "group": "baseline",
