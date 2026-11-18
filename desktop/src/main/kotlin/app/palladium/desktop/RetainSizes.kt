@@ -69,6 +69,7 @@ object RetainSizes {
                     if (o is app.palladium.engine.js.JSArray) { nArr++; val d = o.dense; arrSize += d.size; val cap = try { (capField?.get(d) as? Array<*>)?.size ?: 0 } catch (e: Throwable) { 0 }; arrCap += cap; if (cap == 0) arrEmpty++; arrBySize[minOf(11, d.size)]++ }
                 }
                 if (o is app.palladium.engine.js.JSArrayBuffer) { nAb++; abBytes += o.data.size; if (o.data.size >= (1 shl 20)) { val sb = StringBuilder(); var cur: Any? = o; var n = 0; while (cur != null && n++ < 30) { val pr = parentOf[cur]; sb.append((jsLabel(cur) ?: cur.javaClass.simpleName)).append(" <-").append(pr?.second ?: "").append("- "); cur = pr?.first }; println("    big ArrayBuffer ${o.data.size shr 10} KB: $sb") }; abBySize.merge(Integer.highestOneBit(maxOf(1, o.data.size)), 1, Int::plus) }
+                if (o is ByteArray && o.size >= (192 shl 10)) { val sb = StringBuilder(); var cur: Any? = o; var n = 0; while (cur != null && n++ < 14) { val pr = parentOf[cur]; sb.append((jsLabel(cur) ?: cur.javaClass.simpleName)).append(" <-").append(pr?.second ?: "").append("- "); cur = pr?.first }; println("    big byte[] ${o.size shr 10} KB: $sb") }
                 if (o is Double) { nDouble++; if (o == Math.rint(o) && Math.abs(o) < 1e9) { nIntDouble++; if (o >= -1 && o <= 255) nSmallDouble++ } }
             }
             if (o is String) { strN++; val len = o.length.toLong(); strBytes += len; strCount.merge(o, 1, Int::plus) }
@@ -91,6 +92,8 @@ object RetainSizes {
             val dupByLen = LongArray(8)  // duplicate objects by length: 0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-255, 256+
             for ((k, n) in strCount) if (n > 1) { val l = k.length; dupByLen[when { l < 2 -> 0; l < 4 -> 1; l < 8 -> 2; l < 16 -> 3; l < 32 -> 4; l < 64 -> 5; l < 256 -> 6; else -> 7 }] += (n - 1).toLong() }
             println("    duplicate string objects by length (0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-255, 256+): " + dupByLen.joinToString(" "))
+            println("    most repeated short strings (under 32 chars):")
+            strCount.entries.filter { it.key.length < 32 }.sortedByDescending { it.value }.take(25).forEach { println("      x${it.value} \"${it.key.replace('\n', ' ')}\"") }
             strCount.entries.sortedByDescending { (it.value - 1).toLong() * it.key.length }.take(12).forEach { println("    x${it.value} len ${it.key.length}: ${it.key.take(50).replace('\n', ' ')}") }
         }
         if (labels) {
