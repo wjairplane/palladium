@@ -38,6 +38,10 @@ import app.palladium.engine.net.Cookie
 import app.palladium.engine.net.CookieJar
 import app.palladium.engine.net.HttpClient
 import app.palladium.engine.page.Profiler
+import app.palladium.engine.selftest.SelfTestPlan
+import app.palladium.engine.selftest.SelfTestReport
+import app.palladium.engine.selftest.SelfTestStop
+import app.palladium.engine.selftest.SelfTestOutcome
 import app.palladium.engine.paint.Highlight
 import org.json.JSONArray
 import org.json.JSONObject
@@ -89,6 +93,7 @@ class MainActivity : Activity(), TabListener {
         platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
         if (watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
         store = Store(this)
+        SelfTestFiles.restoreJavascript(this, store)   // a self-test that was killed had turned JavaScript on
         setUpProfiler()
         restoreCookies()
         // every cookie a response sets calls this (on fetch threads): keep only the newest list and write it once from the UI thread
@@ -98,7 +103,53 @@ class MainActivity : Activity(), TabListener {
         val initial = intentUrl(intent)
         if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
         if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
-        CrashReporter.showIfPending(this)
+        val crash = CrashReporter.takePending(this)
+        if (!showInterruptedSelfTest(crash) && crash != null) CrashReporter.show(this, "Palladium closed unexpectedly", crash)
+    }
+
+    // ------------------------------------------------------------------ self-test
+    @Volatile private var selfTest: SelfTestController? = null
+    private var pendingSelfTest: Pair<SelfTestOutcome, java.io.File?>? = null
+
+    private fun startSelfTest() {
+        if (selfTest?.running == true) { toast("A self-test is already running"); return }
+        val t = current ?: return
+        if (t.private) { toast("The self-test can't run in a private tab"); return }
+        val plan = SelfTestPlan.parse(SelfTestFiles.readPlan(this))
+        val problem = plan.fallbackReason?.let { "\n\nPlan problem: $it. The built-in baseline will run." } ?: ""
+        AlertDialog.Builder(this).setTitle("Run the self-test?")
+            .setMessage("Plan: ${plan.name}\n${plan.buildNote}\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.$problem")
+            .setPositiveButton("Start") { _, _ ->
+                val c = SelfTestController(this, t, pageView, platform, store, { tabs.toList() }, content, plan, { tb, hidden -> selfTestHide(tb, hidden) },
+                    { outcome, zip -> selfTest = null; pendingSelfTest = Pair(outcome, zip); if (onScreen) showSelfTestResult() })
+                selfTest = c
+                c.start()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    /** Hide or show the tab the way onPause and onResume do (page timers wait while it is hidden), without leaving the app. */
+    private fun selfTestHide(t: Tab, hidden: Boolean) {
+        if (hidden) watchdog?.pause() else watchdog?.resume()
+        t.visible = !hidden && onScreen
+    }
+
+    private fun showSelfTestResult() {
+        val p = pendingSelfTest ?: return
+        pendingSelfTest = null
+        SelfTestUi.showResult(this, p.first.headline, if (p.first.finished) "" else "Stopped because " + (p.first.stopReason?.text ?: "of an error") + ".", p.first.report, p.second)
+    }
+
+    /** A self-test report whose run never ended: the app was killed or crashed during it. Offers the partial report; true if it did. */
+    private fun showInterruptedSelfTest(crash: String?): Boolean {
+        val f = SelfTestFiles.reportFile(this)
+        val text = try { if (f.exists()) f.readText() else null } catch (e: Exception) { null } ?: return false
+        val u = SelfTestReport.unfinished(text) ?: return false
+        val fixed = SelfTestReport.markInterrupted(text, crash)
+        try { f.writeText(fixed) } catch (e: Exception) {}
+        val zip = try { SelfTestFiles.makeZip(this, SelfTestFiles.zipName(f.lastModified())) } catch (e: Exception) { null }
+        SelfTestUi.showResult(this, "The last self-test stopped at step ${u.step} (${u.url})", "Crash text: " + (crash?.take(1500) ?: "none was recorded (the app may have been closed)"), fixed, zip)
+        return true
     }
 
     /** The engine's sampling profiler (slow loads and layouts into the diagnostics log), and the device facts its reports start with. */
@@ -141,10 +192,11 @@ class MainActivity : Activity(), TabListener {
         else -> null
     }
 
-    override fun onResume() { super.onResume(); watchdog?.resume(); onScreen = true; applyVisibility() }
+    override fun onResume() { super.onResume(); watchdog?.resume(); onScreen = true; applyVisibility(); showSelfTestResult() }
 
     override fun onPause() {
         super.onPause()
+        selfTest?.let { if (it.running) it.stop(SelfTestStop.BACKGROUND) }   // timers pause in the background: the run's timings would be wrong
         watchdog?.pause()   // time spent in the background is not the UI thread stalling
         onScreen = false; applyVisibility()
         store.saveTabs(tabs.filter { !it.private }.map { it.url })
@@ -335,6 +387,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         m.menu.add(0, 9, 0, "Dark pages").apply { isCheckable = true; isChecked = store.darkMode }
         m.menu.add(0, 12, 0, "JavaScript (experimental)").apply { isCheckable = true; isChecked = store.javascript }
         if (t?.scriptsBusy == true) m.menu.add(0, 13, 0, "Stop page scripts")
+        m.menu.add(0, 14, 0, "Self-test"); m.menu.add(0, 15, 0, "Last self-test report")
         m.menu.add(0, 10, 0, "View source"); m.menu.add(0, 11, 0, "Settings")
         m.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -349,6 +402,8 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
                 12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
                 13 -> { t?.stopScripts(); toast("Page scripts stopped") }
+                14 -> startSelfTest()
+                15 -> SelfTestUi.showLast(this)
                 10 -> t?.let { src -> Thread { val data = "data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(sourceOf(src), "UTF-8").replace("+", "%20"); main.post { newTab(null).load(data) } }.start() }   // a big DOM takes a while to serialize: not on the UI thread
                 11 -> showSettings()
             }
@@ -549,6 +604,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     override fun onBackPressed() {
         val t = current
         when {
+            selfTest?.running == true -> selfTest?.stop(SelfTestStop.BACK)
             findBar.visibility == View.VISIBLE -> closeFind()
             editor != null -> { commitEditor(); hideKeyboard(pageView) }
             t != null && t.canGoBack -> t.back()
@@ -559,13 +615,16 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
 
     // ------------------------------------------------------------------ TabListener (called from worker threads)
     override fun onLoadStarted(tab: Tab, url: String) = ui { if (tab === current) { commitEditor(); closeFindQuiet(); updateChrome(); if (!urlBar.hasFocus()) urlBar.setText(url) } }
-    override fun onLoadFinished(tab: Tab) = ui {
+    override fun onLoadFinished(tab: Tab) { selfTest?.loadFinished(tab); loadFinishedUi(tab) }
+    private fun loadFinishedUi(tab: Tab) = ui {
         if (!tab.private) store.addVisit(tab.url, tab.title)
         if (tab === current) { updateChrome(); pageView.requestLayoutAsync(); pageView.invalidate(); if (tab.lastScrollY == 0.0) pageView.scrollToY(0.0) }
     }
-    override fun onLoadFailed(tab: Tab, url: String, error: String) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
+    override fun onLoadFailed(tab: Tab, url: String, error: String) { selfTest?.loadFailed(tab, error); loadFailedUi(tab) }
+    private fun loadFailedUi(tab: Tab) = ui { if (tab === current) { updateChrome(); pageView.invalidate() } }
     /** An engine thread ran out of memory: its pages' scripts were stopped and the app goes on (see Memory.threadFault). */
-    override fun onOutOfMemory(tab: Tab, where: String) = ui { if (tab === current) Toast.makeText(this, "Not enough memory: this page was stopped", Toast.LENGTH_LONG).show() }
+    override fun onOutOfMemory(tab: Tab, where: String) { selfTest?.outOfMemory(tab, where); outOfMemoryUi(tab) }
+    private fun outOfMemoryUi(tab: Tab) = ui { if (tab === current) Toast.makeText(this, "Not enough memory: this page was stopped", Toast.LENGTH_LONG).show() }
     /** Invalidations arrive from page scripts (up to once per frame), image loads and the loader: at most one is waiting on the UI thread. */
     private val invalidatePosted = java.util.concurrent.atomic.AtomicBoolean()
     override fun onInvalidate(tab: Tab) {

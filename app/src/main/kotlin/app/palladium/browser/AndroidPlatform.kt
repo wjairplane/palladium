@@ -115,7 +115,10 @@ class AndroidPlatform : Platform {
         Log.d("Palladium", msg)
         val line = synchronized(lines) { (time.format(java.util.Date()) + " " + msg.take(4000)).also { if (lines.size >= 400) lines.removeFirst(); lines.addLast(it) } }
         diskLog?.add(line)
+        logSink?.invoke(line)
     }
+    /** The self-test's copy of every log line (with its time) while a run is going; any thread. */
+    @Volatile var logSink: ((String) -> Unit)? = null
     /** Recent engine log lines, newest first, for the in-app diagnostics view; then the end of the previous session's file log. */
     fun recentLog(): String = synchronized(lines) { lines.descendingIterator().asSequence().joinToString("\n") } +
         (diskLog?.previous?.takeIf { it.isNotEmpty() }?.let { "\n\n---- previous session (newest first) ----\n" + it.asReversed().joinToString("\n") } ?: "")

@@ -358,3 +358,21 @@ class SelfTestPlanTest {
         assertEquals("x\n\"y\"A", v["a"]); assertEquals(listOf(1.0, -2.5, 100.0, true, null), v["b"]); assertEquals(emptyMap<String, Any?>(), v["c"])
     }
 }
+
+class ShippedPlanTest {
+    @Test fun theShippedPlanParsesAndHasABaselineAndThisBuildsSteps() {
+        val f = java.io.File("../app/src/main/assets/selftest/plan.json")
+        assertTrue(f.exists(), "plan.json not found at ${f.absolutePath}")
+        val p = SelfTestPlan.parse(f.readText())
+        assertNull(p.fallbackReason)
+        assertTrue(p.name.isNotBlank() && p.version.isNotBlank() && p.buildNote.isNotBlank())
+        assertTrue(p.steps.any { it.group == "baseline" } && p.steps.any { it.group == "this build" })
+        val nyt = p.steps.first { it.url.contains("nytimes") }
+        assertEquals(120.0, nyt.waitSec)
+        assertTrue(nyt.actions.any { it.kind == "hide-and-show" && it.atSec == 40.0 && it.num("seconds") == 5.0 })
+        assertEquals(3, p.steps.count { it.url == "https://en.wikipedia.org/wiki/Cat" && it.group == "this build" })
+        val mdn = p.steps.first { it.url.contains("mozilla") }
+        assertEquals(2, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
+        assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check") } })
+    }
+}

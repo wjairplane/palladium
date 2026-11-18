@@ -11,7 +11,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
+        // the commit this build was made from (CI sets GITHUB_SHA): the self-test report names it
+        buildConfigField("String", "GIT_COMMIT", "\"${(System.getenv("GITHUB_SHA") ?: "local").take(7)}\"")
     }
+    buildFeatures { buildConfig = true }
     buildTypes {
         release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") }
         // For judging speed on a phone: the debug build without the debuggable flag, so ART compiles the app fully (a debuggable app

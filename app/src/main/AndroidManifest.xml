@@ -38,5 +38,11 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- the self-test's report zip, for the share sheet (see SelfTestProvider) -->
+        <provider
+            android:name=".SelfTestProvider"
+            android:authorities="${applicationId}.selftest"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
