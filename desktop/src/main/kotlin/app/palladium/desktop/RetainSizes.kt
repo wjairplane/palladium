@@ -48,12 +48,28 @@ object RetainSizes {
             while (k != null && k != Any::class.java) { for (f in k.declaredFields) if (!Modifier.isStatic(f.modifiers) && !(f.declaringClass == java.lang.ref.Reference::class.java)) { try { f.isAccessible = true; l.add(f) } catch (e: Throwable) {} }; k = k.superclass }
             l
         }
+        // SOAK_OBJSTATS=1: how the script objects use their storage (slot arrays, dictionaries, dense arrays, boxed numbers)
+        val st = System.getenv("SOAK_OBJSTATS") == "1"
+        var nShape = 0L; var slotLen = 0L; var slotUsed = 0L; var nDict = 0L; var dictEntries = 0L; var nEmpty = 0L; var nArr = 0L; var arrSize = 0L; var arrCap = 0L; var arrEmpty = 0L
+        val byUsed = LongArray(20); val byLen = LongArray(20); val arrBySize = LongArray(12)
+        var nAb = 0L; var abBytes = 0L; val abBySize = java.util.TreeMap<Int, Int>(); var nStrB = 0L; var strBBytes = 0L; var otherB = 0L; var nOtherB = 0L
+        var nDouble = 0L; var nIntDouble = 0L; var nSmallDouble = 0L; var nClosure = 0L; var nClosureProto = 0L
+        val capField = try { java.util.ArrayList::class.java.getDeclaredField("elementData").also { it.isAccessible = true } } catch (e: Throwable) { null }
         var total = 0L
         while (q.isNotEmpty()) {
             val o = q.removeFirst(); val c = o.javaClass; val chain = chainOf[o]!!
             val fs = if (c.isArray) emptyList() else fieldsOf(c)
             val sz = shallow(o, fs); total += sz
             byChain.merge(chain, sz, Long::plus); byClass.merge(c.simpleName.ifEmpty { c.name }, sz, Long::plus)
+            if (st) {
+                if (o is app.palladium.engine.js.JSObject) {
+                    if (o.dict != null) { nDict++; dictEntries += o.dict!!.size } else { nShape++; slotLen += o.slots.size; slotUsed += o.shape.count; if (o.slots.isEmpty()) nEmpty++; byUsed[minOf(19, o.shape.count)]++; byLen[minOf(19, o.slots.size)]++ }
+                    if (o is app.palladium.engine.js.Closure) { nClosure++; if (o.shape.count >= 3) nClosureProto++ }
+                    if (o is app.palladium.engine.js.JSArray) { nArr++; val d = o.dense; arrSize += d.size; val cap = try { (capField?.get(d) as? Array<*>)?.size ?: 0 } catch (e: Throwable) { 0 }; arrCap += cap; if (cap == 0) arrEmpty++; arrBySize[minOf(11, d.size)]++ }
+                }
+                if (o is app.palladium.engine.js.JSArrayBuffer) { nAb++; abBytes += o.data.size; abBySize.merge(Integer.highestOneBit(maxOf(1, o.data.size)), 1, Int::plus) }
+                if (o is Double) { nDouble++; if (o == Math.rint(o) && Math.abs(o) < 1e9) { nIntDouble++; if (o >= -1 && o <= 255) nSmallDouble++ } }
+            }
             if (o is String) { strN++; val len = o.length.toLong(); strBytes += len; strCount.merge(o, 1, Int::plus) }
             if (labels) {
                 val own = jsLabel(o) ?: owner[o] ?: "(not script)"
@@ -77,6 +93,15 @@ object RetainSizes {
             println("  by JS owner (an object, its slots and what only it reached; count of such objects):")
             byOwner.entries.sortedByDescending { it.value }.take(top).forEach { println("    ${it.value shr 20} MB  ${it.key}  x${ownerCount[it.key] ?: 0}") }
             println("  function source text: $srcFns functions hold ${srcBytes shr 20} MB of chars (distinct strings ${srcDistinct shr 20} MB)")
+        }
+        if (st) {
+            println("  objstats: shape-mode objects $nShape (slots length total $slotLen, names used $slotUsed, no slot array $nEmpty), dictionary objects $nDict ($dictEntries entries)")
+            println("    by names used (0..19+): " + byUsed.joinToString(" "))
+            println("    by slots length (0..19+): " + byLen.joinToString(" "))
+            println("    closures $nClosure (with a prototype property: $nClosureProto)")
+            println("    arrays $nArr: elements $arrSize, ArrayList capacity $arrCap, never allocated $arrEmpty; by size (0..10, 11+): " + arrBySize.joinToString(" "))
+            println("    ArrayBuffers $nAb: ${abBytes shr 20} MB; by size class (bytes: count): " + abBySize.entries.joinToString(" ") { "${it.key}:${it.value}" })
+            println("    Doubles $nDouble: integral under 1e9: $nIntDouble, of those -1..255: $nSmallDouble")
         }
         println("  by class:"); byClass.entries.sortedByDescending { it.value }.take(top).forEach { println("    ${it.value shr 20} MB  ${it.key}") }
     }

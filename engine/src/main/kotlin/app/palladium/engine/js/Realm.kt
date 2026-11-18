@@ -17,6 +17,8 @@ class Realm {
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
+        /** Shared boxed doubles for 0..15 (function lengths and the like), so they don't cost an object each. */
+        @JvmField val SMALL_NUMBERS: Array<Any> = Array(16) { it.toDouble() }
         fun enter(r: Realm): Realm? { val p = tl.get(); tl.set(r); return p }
         fun leave(p: Realm?) { tl.set(p) }
     }
@@ -24,6 +26,10 @@ class Realm {
     val vm = VM(this)
     /** Root of this realm's shape tree: shapes are per realm so that they die with it and compiled code shared between pages never reaches one. */
     @JvmField val emptyShape: Shape = Shape.newRoot()
+    /** The shapes closures start with (names and attributes as [makeClosure] defines them), so a closure gets its slots in one go. Null with shapes off. */
+    private val closureShape: Shape? = if (Shape.ENABLED) emptyShape.add("length", PC)?.add("name", PC) else null
+    private val closureShapeWithPrototype: Shape? = closureShape?.add("prototype", PW)
+    private val prototypeObjectShape: Shape? = if (Shape.ENABLED) emptyShape.add("constructor", PWC) else null
     /** Per-realm lazily made intrinsics of builtin objects (never keep these in static maps keyed by the realm: see StringBuiltins). */
     internal val slots = HashMap<String, Any>()
 
@@ -207,10 +213,24 @@ class Realm {
     fun makeClosure(code: FunctionCode, scope: Scope?): Closure {
         val proto = when { code.isAsync && code.isGenerator -> asyncGeneratorFunctionProto; code.isGenerator -> generatorFunctionProto; code.isAsync -> asyncFunctionProto; else -> functionProto }
         val c = Closure(proto, code, scope, this)
+        val plain = !code.isArrow && !code.isAsync && code.kind == "normal"
+        val shape = if (code.isGenerator || plain) closureShapeWithPrototype else closureShape
+        if (shape != null && prototypeObjectShape != null) {
+            // the same names and attributes as the defineData calls below, stored at once in an array of the right size
+            val len = if (code.length in 0..15) SMALL_NUMBERS[code.length] else code.length.toDouble()
+            if (code.isGenerator) c.slots = arrayOf(len, code.name, JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto))
+            else if (plain) {
+                val p = JSObject(objectProto, prototypeObjectShape)
+                p.slots = arrayOf(c)
+                c.slots = arrayOf(len, code.name, p)
+            } else c.slots = arrayOf(len, code.name)
+            c.shape = shape
+            return c
+        }
         c.defineData("length", code.length.toDouble(), PC)
         c.defineData("name", code.name, PC)
         if (code.isGenerator) c.defineData("prototype", JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto), PW)
-        else if (!code.isArrow && !code.isAsync && code.kind == "normal") {
+        else if (plain) {
             val p = JSObject(objectProto, emptyShape)
             p.defineData("constructor", c, PWC)
             c.defineData("prototype", p, PW)
