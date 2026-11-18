@@ -169,9 +169,9 @@ class Realm {
     // ================================================================== globals
     fun getGlobal(name: String, typeofMode: Boolean): Any? {
         globalLex[name]?.let { cell -> if (cell[0] === TDZ) throw referenceError("Cannot access '$name' before initialization"); return cell[0] }
-        val p = global.getOwnProperty(name)
-        if (p != null && !p.isAccessor) return p.value
-        if (p != null || global.hasProperty(name)) return global.get(name, global)
+        val gv = global.rawSlot(name)
+        if (gv !== Absent && gv !is Accessor) return gv
+        if (gv !== Absent || global.hasProperty(name)) return global.get(name, global)
         if (typeofMode) return Undefined
         throw referenceError("$name is not defined")
     }
@@ -181,20 +181,20 @@ class Realm {
             if (cell[1] == true) throw typeError("Assignment to constant variable.")
             cell[0] = v; return
         }
-        val p = global.getOwnProperty(name)
-        if (p != null && !p.isAccessor) { if (p.writable) p.value = v else if (strict) throw typeError("Cannot assign to read only property '$name' of object"); return }
-        if (p == null && !global.hasProperty(name)) {
+        val gf = global.rawFlags(name)
+        if (gf >= 0 && gf and 8 == 0) { if (gf and PW != 0) global.writeOwn(name, v) else if (strict) throw typeError("Cannot assign to read only property '$name' of object"); return }
+        if (gf < 0 && !global.hasProperty(name)) {
             if (strict) throw referenceError("$name is not defined")
             global.defineOwnProperty(name, Desc(v, writable = true, enumerable = true, configurable = true)); return
         }
         if (!global.set(name, v, global) && strict) throw typeError("Cannot assign to read only property '$name' of object")
     }
     fun declareGlobalVar(name: String) {
-        if (global.getOwnProperty(name) == null) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = false))
+        if (!global.hasOwn(name)) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = false))
     }
     fun declareGlobalFunction(name: String, fn: Any?) {
-        val p = global.getOwnProperty(name)
-        if (p == null || p.configurable) global.defineOwnProperty(name, Desc(fn, writable = true, enumerable = true, configurable = false))
+        val gf = global.ownFlags(name)
+        if (gf < 0 || gf and PC != 0) global.defineOwnProperty(name, Desc(fn, writable = true, enumerable = true, configurable = false))
         else global.set(name, fn, global)
     }
     fun declareGlobalLex(name: String, isConst: Boolean) {
@@ -252,7 +252,13 @@ class Realm {
     }
     fun freeze(o: JSObject) {
         o.preventExtensions()
+        if (!o.exotic) { o.reflagAll { f -> if (f and 8 != 0) f and PC.inv() else f and (PC or PW).inv() }; return }
         for (k in o.ownKeys()) { val p = o.getOwnProperty(k) ?: continue; if (p.isAccessor) o.defineOwnProperty(k, Desc(configurable = false)) else o.defineOwnProperty(k, Desc(configurable = false, writable = false)) }
+    }
+    fun seal(o: JSObject) {
+        o.preventExtensions()
+        if (!o.exotic) { o.reflagAll { f -> f and PC.inv() }; return }
+        for (k in o.ownKeys()) o.defineOwnProperty(k, Desc(configurable = false))
     }
 
     lateinit var regexpFactory: (String, String) -> JSObject

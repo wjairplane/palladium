@@ -76,9 +76,9 @@ object Builtins {
             else { val v = a.arg(0); if (JS.isNullish(v)) JSObject(objectProto) else JS.toObject(v) }
         }
         objectCtor = O
-        method(proto, "hasOwnProperty", 1) { t, a, _ -> val k = JS.toPropertyKey(a.arg(0)); toObj(t, "Object.prototype.hasOwnProperty").getOwnProperty(k) != null }
+        method(proto, "hasOwnProperty", 1) { t, a, _ -> val k = JS.toPropertyKey(a.arg(0)); toObj(t, "Object.prototype.hasOwnProperty").hasOwn(k) }
         method(proto, "isPrototypeOf", 1) { t, a, _ -> val v = a.arg(0); if (v !is JSObject) false else { val o = toObj(t, "isPrototypeOf"); var p = v.getProto(); var res = false; while (p != null) { if (p === o) { res = true; break }; p = p.getProto() }; res } }
-        method(proto, "propertyIsEnumerable", 1) { t, a, _ -> toObj(t, "propertyIsEnumerable").getOwnProperty(JS.toPropertyKey(a.arg(0)))?.enumerable ?: false }
+        method(proto, "propertyIsEnumerable", 1) { t, a, _ -> toObj(t, "propertyIsEnumerable").isEnumerableOwn(JS.toPropertyKey(a.arg(0))) }
         method(proto, "toString", 0) { t, _, _ -> objectToString(r, t) }
         method(proto, "toLocaleString", 0) { t, _, _ -> val o = toObj(t, "toLocaleString"); call(o.get("toString", t), t, NO_ARGS) }
         method(proto, "valueOf", 0) { t, _, _ -> toObj(t, "valueOf") }
@@ -96,7 +96,7 @@ object Builtins {
             for (i in 1 until a.size) {
                 val src = a[i]; if (JS.isNullish(src)) continue
                 val from = JS.toObject(src)
-                for (k in from.ownKeys()) { val p = from.getOwnProperty(k) ?: continue; if (p.enumerable) { if (!to.set(k, from.get(k, from), to)) throw typeError("Cannot assign to read only property '${JS.toStringSafe(k)}'") } }
+                for (k in from.ownKeys()) { if (from.isEnumerableOwn(k)) { if (!to.set(k, from.get(k, from), to)) throw typeError("Cannot assign to read only property '${JS.toStringSafe(k)}'") } }
             }
             to
         }
@@ -122,12 +122,12 @@ object Builtins {
         }
         method(O, "freeze", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) { if (o is TypedArrayLike && lengthOf(o) > 0) throw typeError("Cannot freeze array buffer views with elements"); freeze(o) }; o }
         method(O, "isFrozen", 1) { _, a, _ -> val o = a.arg(0); if (o !is JSObject) true else !o.isExtensible() && o.ownKeys().all { k -> val p = o.getOwnProperty(k)!!; !p.configurable && (p.isAccessor || !p.writable) } }
-        method(O, "seal", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) { o.preventExtensions(); for (k in o.ownKeys()) o.defineOwnProperty(k, Desc(configurable = false)) }; o }
+        method(O, "seal", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) seal(o); o }
         method(O, "isSealed", 1) { _, a, _ -> val o = a.arg(0); if (o !is JSObject) true else !o.isExtensible() && o.ownKeys().all { k -> !o.getOwnProperty(k)!!.configurable } }
         method(O, "preventExtensions", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject && !o.preventExtensions()) throw typeError("Cannot prevent extensions"); o }
         method(O, "isExtensible", 1) { _, a, _ -> val o = a.arg(0); o is JSObject && o.isExtensible() }
         method(O, "is", 2) { _, a, _ -> JS.sameValue(a.arg(0), a.arg(1)) }
-        method(O, "hasOwn", 2) { _, a, _ -> JS.toObject(a.arg(0)).getOwnProperty(JS.toPropertyKey(a.arg(1))) != null }
+        method(O, "hasOwn", 2) { _, a, _ -> JS.toObject(a.arg(0)).hasOwn(JS.toPropertyKey(a.arg(1))) }
         method(O, "fromEntries", 1) { _, a, _ ->
             val o = JSObject(objectProto)
             vm.iterate(a.arg(0)) { e -> if (e !is JSObject) throw typeError("Iterator value ${JS.toStringSafe(e)} is not an entry object"); o.defineOwnProperty(JS.toPropertyKey(vm.getElem(e, 0.0)), Desc(vm.getElem(e, 1.0), writable = true, enumerable = true, configurable = true)); true }
@@ -163,8 +163,7 @@ object Builtins {
         val out = ArrayList<Any?>()
         for (k in o.ownKeys()) {
             if (k !is String) continue
-            val p = o.getOwnProperty(k) ?: continue
-            if (!p.enumerable) continue
+            if (!o.isEnumerableOwn(k)) continue
             out.add(when (kind) { 0 -> k; 1 -> o.get(k, o); else -> r.newArray(listOf(k, o.get(k, o))) })
         }
         return out
@@ -173,7 +172,7 @@ object Builtins {
     fun defineProperties(r: Realm, o: JSObject, props: Any?) {
         val p = JS.toObject(props)
         val descs = ArrayList<Pair<Any, Desc>>()
-        for (k in p.ownKeys()) { val pp = p.getOwnProperty(k) ?: continue; if (pp.enumerable) descs.add(k to r.fromDescriptor(p.get(k, p))) }
+        for (k in p.ownKeys()) { if (p.isEnumerableOwn(k)) descs.add(k to r.fromDescriptor(p.get(k, p))) }
         for ((k, d) in descs) o.defineOwnProperty(k, d, true)
     }
 
@@ -203,7 +202,7 @@ object Builtins {
             }
         }
         hasInstanceDefault = method(fp, symHasInstance, "[Symbol.hasInstance]", 1) { t, a, _ -> ordinaryHasInstance(t, a.arg(0)) }
-        fp.ownProp(symHasInstance)!!.flags = 0
+        fp.setOwnFlags(symHasInstance, 0)
         // GeneratorFunction etc. constructors (not global)
         val gf = nativeCtor("GeneratorFunction", 1) { _, a, nt -> createDynamicFunction(r, a, "generator", nt) }
         gf.setProto(F); gf.defineData("prototype", generatorFunctionProto, 0); generatorFunctionProto.defineData("constructor", gf, PC)
@@ -246,7 +245,7 @@ object Builtins {
         method(proto, "valueOf", 0) { t, _, _ -> thisSym(t) }
         getter(proto, "description") { t, _, _ -> thisSym(t).description ?: Undefined }
         method(proto, symToPrimitive, "[Symbol.toPrimitive]", 1) { t, _, _ -> thisSym(t) }
-        proto.ownProp(symToPrimitive)!!.flags = PC
+        proto.setOwnFlags(symToPrimitive, PC)
         proto.defineData(symToStringTag, "Symbol", PC)
     }
 

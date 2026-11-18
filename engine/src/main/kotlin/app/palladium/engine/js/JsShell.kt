@@ -15,7 +15,7 @@ object JsShell {
         is JSArray -> if (depth > 2) "[Array]" else "[ " + (0 until v.length.toInt()).joinToString(", ") { inspect(v.getIndex(it), depth + 1) } + " ]"
         is JSFunctionBase -> "[Function: ${v.getOwnData("name")}]"
         is JSError -> JS.toStringSafe(v.get("stack"))
-        is JSObject -> if (depth > 2) "[Object]" else "{ " + v.ownKeys().filter { v.getOwnProperty(it)?.enumerable == true }.joinToString(", ") { "${it}: ${inspect(v.get(it, v), depth + 1)}" } + " }"
+        is JSObject -> if (depth > 2) "[Object]" else "{ " + v.ownKeys().filter { v.isEnumerableOwn(it) }.joinToString(", ") { "${it}: ${inspect(v.get(it, v), depth + 1)}" } + " }"
         else -> JS.toStringSafe(v)
     }
 

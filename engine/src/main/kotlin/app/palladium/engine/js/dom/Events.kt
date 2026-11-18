@@ -249,7 +249,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
                 val e = EventObj(protoFromCtor(nt, proto), nowMillis()); e.type = JS.toStringSafe(a.arg(0))
                 (a.arg(1) as? JSObject)?.let { init ->
                     e.bubbles = JS.toBoolean(init.get("bubbles", init)); e.cancelable = JS.toBoolean(init.get("cancelable", init)); e.composed = JS.toBoolean(init.get("composed", init))
-                    for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.getOwnProperty(k)?.enumerable == true) {
+                    for (k in init.ownKeys()) if (k is String && k != "bubbles" && k != "cancelable" && k != "composed" && init.isEnumerableOwn(k)) {
                         val v = init.get(k, init)
                         if (k == "relatedTarget" && (v is NodeObj || JS.isNullish(v))) { e.relatedTarget = if (v is NodeObj) v else JSNull } else e.defineData(k, v, PWEC)
                     }

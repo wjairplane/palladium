@@ -13,33 +13,35 @@ package app.palladium.engine.js
  *    say the name is absent from them, so a later add, delete or attribute-independent change anywhere on the chain changes a shape and
  *    misses; a changed prototype link fails the shape check of the new prototype or is caught because [proto] is read on each use.
  *    [idx] -1: the name is on no object of the chain, which ends [depth] objects up (the last one has no prototype): the answer is undefined.
- *  - set, [newShape] null: own writable data property at [idx] (checked on the Prop at each use: attributes live in the Prop, so freeze and
- *    defineProperty need no invalidation).
+ *  - [accessor]: the slot at [idx] holds an [Accessor] (the holder's shape says so: attributes are part of a shape, so a hit reads no flags).
+ *  - set, [newShape] null: own writable data property at [idx] (the receiver's shape says it is writable, so a hit just stores; freeze,
+ *    defineProperty and the like move the object to another shape and miss).
  *  - set/define with [newShape]: the name is new: the receiver (extensible, for sets) moves to [newShape], and for sets the chain of [depth]
  *    objects has the shapes [h1..h3] (no setter or read-only property of that name) and ends at a null prototype.
- * Attributes and accessors are checked on the Prop at every hit (a hit on an accessor falls to the slow path), so changing a property's
- * attributes needs no invalidation.
+ * Attributes are part of every shape, so changing a property's attributes (or making it an accessor) changes the shape of the object that has
+ * it and misses every entry that was filled before. Only data properties are cached for sets; an accessor on the chain keeps the slow path.
+ * Whether the object is extensible is not part of the shape: an add entry checks it on each hit.
  */
 class PropIC(
     @JvmField val shape: Shape, @JvmField val idx: Int, @JvmField val depth: Int,
     @JvmField val h1: Shape?, @JvmField val h2: Shape?, @JvmField val h3: Shape?,
-    @JvmField val newShape: Shape?, @JvmField val next: PropIC?,
+    @JvmField val newShape: Shape?, @JvmField val accessor: Boolean, @JvmField val next: PropIC?,
 ) {
     companion object {
         const val MAX_ENTRIES = 4
         /** [entry] added in front of [old], keeping at most [MAX_ENTRIES]. */
-        fun chain(old: PropIC?, shape: Shape, idx: Int, depth: Int, h1: Shape?, h2: Shape?, h3: Shape?, newShape: Shape?): PropIC {
+        fun chain(old: PropIC?, shape: Shape, idx: Int, depth: Int, h1: Shape?, h2: Shape?, h3: Shape?, newShape: Shape?, accessor: Boolean = false): PropIC {
             // receivers of one shape can sit on different prototype chains (two classes' constructors both start from an empty object),
             // so entries differ by the whole chain, not the receiver shape alone; an identical entry is not added twice
             val kept = ArrayList<PropIC>(MAX_ENTRIES)
             var e = old
             while (e != null && kept.size < MAX_ENTRIES - 1) {
-                if (!(e.shape === shape && e.idx == idx && e.depth == depth && e.h1 === h1 && e.h2 === h2 && e.h3 === h3 && e.newShape === newShape)) kept.add(e)
+                if (!(e.shape === shape && e.idx == idx && e.depth == depth && e.h1 === h1 && e.h2 === h2 && e.h3 === h3 && e.newShape === newShape && e.accessor == accessor)) kept.add(e)
                 e = e.next
             }
             var keep: PropIC? = null   // the chain is immutable: copy the entries that stay
-            for (i in kept.indices.reversed()) { val k = kept[i]; keep = PropIC(k.shape, k.idx, k.depth, k.h1, k.h2, k.h3, k.newShape, keep) }
-            return PropIC(shape, idx, depth, h1, h2, h3, newShape, keep)
+            for (i in kept.indices.reversed()) { val k = kept[i]; keep = PropIC(k.shape, k.idx, k.depth, k.h1, k.h2, k.h3, k.newShape, k.accessor, keep) }
+            return PropIC(shape, idx, depth, h1, h2, h3, newShape, accessor, keep)
         }
     }
 }

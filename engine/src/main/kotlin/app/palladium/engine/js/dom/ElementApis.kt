@@ -15,7 +15,7 @@ internal fun kebab(k: String): String = when {
 
 /** element.style: a live view over the inline `style` attribute. */
 class StyleObj(proto: JSObject?, val el: Element) : JSObject(proto) {
-    init { toDict() }   // own-property lookups are overridden: never shape-cached
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     override val className get() = "CSSStyleDeclaration"
     fun decls(): List<Declaration> = CssParser.parseDeclarations(el.getAttribute("style") ?: "")
     private fun write(l: List<Declaration>) { el.setAttribute("style", l.joinToString(" ") { "${it.prop}: ${it.value}${if (it.important) " !important" else ""};" }) }
@@ -34,7 +34,7 @@ class StyleObj(proto: JSObject?, val el: Element) : JSObject(proto) {
 }
 
 private class DatasetObj(proto: JSObject?, val el: Element) : JSObject(proto) {
-    init { toDict() }   // own-property lookups are overridden: never shape-cached
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     override val className get() = "DOMStringMap"
     private fun attr(k: String) = "data-" + kebab(k)
     override fun getOwnProperty(key: Any): Prop? = if (key is String) el.getAttribute(attr(key))?.let { Prop(it, PWEC) } else super.getOwnProperty(key)

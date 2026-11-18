@@ -43,6 +43,7 @@ class ResolvedBinding(val module: ModuleRecord, val local: String?)
 /** A module namespace exotic object: sealed, sorted names, live values. */
 class ModuleNamespace(val module: ModuleRecord, val names: List<String>, private val bindings: Map<String, ResolvedBinding>, realm: Realm) : JSObject(null) {
     init {
+        exotic = true
         toDict()
         extensible = false
         putProp(realm.symToStringTag, Prop("Module", 0))

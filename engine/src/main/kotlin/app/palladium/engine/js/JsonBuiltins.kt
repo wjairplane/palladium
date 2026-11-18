@@ -21,7 +21,7 @@ object JsonBuiltins {
                 val len = r.lengthOf(v)
                 for (i in 0 until len) { val nv = internalize(r, v, i.toString(), reviver); if (nv === Undefined) v.delete(i.toString()) else v.defineOwnProperty(i.toString(), Desc(nv, writable = true, enumerable = true, configurable = true)) }
             } else {
-                for (k in v.ownKeys().filterIsInstance<String>().filter { v.getOwnProperty(it)?.enumerable == true }) { val nv = internalize(r, v, k, reviver); if (nv === Undefined) v.delete(k) else v.defineOwnProperty(k, Desc(nv, writable = true, enumerable = true, configurable = true)) }
+                for (k in v.ownKeys().filterIsInstance<String>().filter { v.isEnumerableOwn(it) }) { val nv = internalize(r, v, k, reviver); if (nv === Undefined) v.delete(k) else v.defineOwnProperty(k, Desc(nv, writable = true, enumerable = true, configurable = true)) }
             }
         }
         return r.call(reviver, holder, arrayOf(key, v))
@@ -84,7 +84,7 @@ object JsonBuiltins {
                 ws(); if (i >= s.length || s[i] != '"') err()
                 val k = str(); ws(); if (i >= s.length || s[i] != ':') err(); i++; ws()
                 val v = value()
-                if (k == "__proto__") o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) else { val ai = JS.arrayIndex(k); o.ownProp(k)?.let { it.value = v } ?: o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
+                if (k == "__proto__") o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) else { if (o.rawFlags(k) >= 0) o.writeOwn(k, v) else o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
                 ws(); if (i >= s.length) err()
                 if (s[i] == ',') { i++; continue }
                 if (s[i] == '}') { i++; return o }
@@ -156,7 +156,7 @@ object JsonBuiltins {
                         for (i in 0 until len) { r.poll(); parts.add(ser(v, i.toString(), v.get(i.toString(), v), ind) ?: "null") }
                         if (parts.isEmpty()) "[]" else if (gap.isEmpty()) "[" + parts.joinToString(",") + "]" else "[\n$ind" + parts.joinToString(",\n$ind") + "\n$stepback]"
                     } else {
-                        val keys = propList ?: v.ownKeys().filterIsInstance<String>().filter { v.getOwnProperty(it)?.enumerable == true }
+                        val keys = propList ?: v.ownKeys().filterIsInstance<String>().filter { v.isEnumerableOwn(it) }
                         val parts = ArrayList<String>()
                         for (k in keys) { val s = ser(v, k, v.get(k, v), ind) ?: continue; parts.add(quote(k) + (if (gap.isEmpty()) ":" else ": ") + s) }
                         if (parts.isEmpty()) "{}" else if (gap.isEmpty()) "{" + parts.joinToString(",") + "}" else "{\n$ind" + parts.joinToString(",\n$ind") + "\n$stepback}"

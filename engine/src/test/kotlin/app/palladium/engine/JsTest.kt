@@ -46,6 +46,9 @@ class JsTest {
     /** Key order, attributes, accessors, prototype changes after warm-up, freeze/seal, Proxy, calls, arguments, numbers, strings and arrays against Node 22 (props.expected). */
     @Test fun propertiesCallsNumbersStringsArraysMatchNode() = matchesNode("props")
 
+    /** Every way an attribute, a property's kind or its presence can change under warm caches (attributes live in the shape) against Node 22 (attrs.expected). */
+    @Test fun attributeTransitionsMatchNode() = matchesNode("attrs")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()

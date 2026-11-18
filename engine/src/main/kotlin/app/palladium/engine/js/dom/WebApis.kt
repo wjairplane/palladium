@@ -51,7 +51,7 @@ private class UrlObj(proto: JSObject?, var url: WhatwgUrl) : JSObject(proto) {
 
 /** A Storage object: its keys are the area's keys, except that what the prototype has (getItem, length, ...) wins, as on the web. */
 private class StorageObj(proto: JSObject?, val area: StorageArea, val quota: (String) -> JSException) : JSObject(proto) {
-    init { toDict() }   // own-property lookups are overridden: never shape-cached
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     override val className get() = "Storage"
     private fun named(key: Any): Boolean = key is String && getProto()?.hasProperty(key) != true
     override fun getOwnProperty(key: Any): Prop? = if (named(key)) area.get(key as String)?.let { Prop(it, PWEC) } else super.getOwnProperty(key)
@@ -89,7 +89,7 @@ object WebApis {
                             if (items.size != 2) throw typeError("Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple")
                             p.list.add(str(items[0]) to str(items[1])); true
                         }
-                    } else for (k in init.ownKeys()) if (k is String && init.getOwnProperty(k)?.enumerable == true) p.list.add(k to str(init.get(k, init)))
+                    } else for (k in init.ownKeys()) if (k is String && init.isEnumerableOwn(k)) p.list.add(k to str(init.get(k, init)))
                 }
                 else -> p.parse(str(init))
             }

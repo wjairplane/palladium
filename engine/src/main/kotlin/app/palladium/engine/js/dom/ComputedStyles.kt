@@ -20,7 +20,7 @@ private fun rgb(c: Int): String {
  * (width, height, margins, padding, borders come from the laid-out box). Reads bring layout up to date first.
  */
 class ComputedStyleObj(proto: JSObject?, val el: Element, private val geo: GeoCache) : JSObject(proto) {
-    init { toDict() }   // own-property lookups are overridden: never shape-cached
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     override val className get() = "CSSStyleDeclaration"
 
     private fun member(key: Any) = key !is String || ownProp(key) != null || proto?.hasProperty(key) == true || key.toIntOrNull() != null

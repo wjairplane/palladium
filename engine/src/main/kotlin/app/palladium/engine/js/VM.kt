@@ -860,8 +860,8 @@ class VM(val realm: Realm) {
     private fun setFnName(fn: JSFunctionBase, key: Any, prefix: String? = null) {
         val base = when (key) { is JSSymbol -> key.description?.let { "[$it]" } ?: ""; is PrivateKey -> "#" + key.name; else -> JS.toString(key) }
         val nm = if (prefix != null) "$prefix $base" else base
-        val p = fn.getOwnProperty("name")
-        if (p == null || (!p.isAccessor && (p.value == "" || p.value == null))) fn.defineData("name", nm, PC)
+        val cur = fn.ownSlot("name")
+        if (cur === Absent || (cur !is Accessor && (cur == "" || cur == null))) fn.defineData("name", nm, PC)
     }
 
     // ---- inline-cached property access (entries and their validity rules: see PropIC)
@@ -878,9 +878,9 @@ class VM(val realm: Realm) {
         }
         val i = e.idx
         if (i < 0) return if (h.proto == null) Undefined else MISS
-        val p = h.slots[i]!!
-        if (p.flags and 8 == 0) return p.value
-        val g = p.getter   // an accessor: call it with the original receiver, as JSObject.get does
+        val v = h.slots[i]
+        if (!e.accessor) return v
+        val g = (v as Accessor).get   // an accessor: call it with the original receiver, as JSObject.get does
         return if (g is JSObject && g.isCallable) realm.call(g, recv, NO_ARGS) else Undefined
     }
 
@@ -905,7 +905,7 @@ class VM(val realm: Realm) {
             if (sh === Shape.DICT) return
             val idx = sh.indexOf(key)
             if (idx >= 0) {
-                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, null); return
+                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, null, sh.flags[idx].toInt() and 8 != 0); return
             }
             val nx = h.proto
             if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3, null); return }
@@ -922,11 +922,11 @@ class VM(val realm: Realm) {
             while (e != null) {
                 if (e.shape === s) {
                     val ns = e.newShape
-                    if (ns == null) { val p = o.slots[e.idx]!!; if (p.flags and (PW or 8) == PW) { if (OP_PROFILE) OpProfile.props[4]++; p.value = v; return } }
+                    if (ns == null) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
                     else if (o.extensible && icChainAbsent(o, e)) {
                         val n = s.count
                         if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
-                        if (OP_PROFILE) OpProfile.props[5]++; o.slots[n] = Prop(v, PWEC); o.shape = ns; return
+                        if (OP_PROFILE) OpProfile.props[5]++; o.slots[n] = v; o.shape = ns; return
                     }
                 }
                 e = e.next
@@ -957,11 +957,11 @@ class VM(val realm: Realm) {
         val sh = o.shape
         if (sh === before) {   // an overwrite: the name was an own writable data property
             val idx = sh.indexOf(key)
-            if (idx >= 0 && o.slots[idx]!!.flags and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null, null)
+            if (idx >= 0 && sh.flags[idx].toInt() and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null, null)
             return
         }
         // an addition: one new slot, and nothing on the chain has the name (so no setter, no read-only property)
-        if (sh === Shape.DICT || sh.count != before.count + 1 || sh.keys[before.count] != key) return
+        if (sh === Shape.DICT || sh.count != before.count + 1 || sh.keys[before.count] != key || sh.flags[before.count].toInt() != PWEC) return
         var h: JSObject = o; var depth = 0
         var h1: Shape? = null; var h2: Shape? = null; var h3: Shape? = null
         while (true) {
@@ -983,13 +983,13 @@ class VM(val realm: Realm) {
             if (e.shape === s) {
                 val n = s.count
                 if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
-                o.slots[n] = Prop(v, PWEC); o.shape = e.newShape!!; return
+                o.slots[n] = v; o.shape = e.newShape!!; return
             }
             e = e.next
         }
         o.defineOwnProperty(key, Desc(v, writable = true, enumerable = true, configurable = true))
         val sh = o.shape
-        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && s !== Shape.DICT && sh !== Shape.DICT && sh.count == s.count + 1 && sh.keys[s.count] == key && o.extensible && o.slots[s.count]!!.flags == PWEC)
+        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && s !== Shape.DICT && sh !== Shape.DICT && sh.count == s.count + 1 && sh.keys[s.count] == key && o.extensible && sh.flags[s.count].toInt() == PWEC)
             code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null, sh)
     }
 
@@ -1118,8 +1118,7 @@ class VM(val realm: Realm) {
         }
         for (k in from.ownKeys()) {
             if (k in excluded) continue
-            val p = from.getOwnProperty(k) ?: continue
-            if (!p.enumerable) continue
+            if (!from.isEnumerableOwn(k)) continue
             target.defineOwnProperty(k, Desc(from.get(k, from), writable = true, enumerable = true, configurable = true))
         }
     }
@@ -1178,7 +1177,7 @@ class VM(val realm: Realm) {
             }
             s = s.parent
         }
-        val p = realm.global.getOwnProperty(name) ?: return true
+        if (!realm.global.hasOwn(name)) return true
         return realm.global.delete(name)
     }
     private fun declareNameVar(scope: Scope?, name: String) {
@@ -1212,7 +1211,7 @@ class VM(val realm: Realm) {
 
     // ---- iteration
     fun getIterator(o: Any?): IterRecord {
-        if (o is JSArray && realm.arrayIterIntact() && o.proto === realm.arrayProto && o.getOwnProperty(realm.symIterator) == null) {
+        if (o is JSArray && realm.arrayIterIntact() && o.proto === realm.arrayProto && !o.hasOwn(realm.symIterator)) {
             val r = IterRecord(o, null); r.array = o; return r
         }
         val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
@@ -1291,8 +1290,7 @@ class VM(val realm: Realm) {
             for (k in x.ownKeys()) {
                 if (k !is String) continue
                 if (!seen.add(k)) continue
-                val p = x.getOwnProperty(k) ?: continue
-                if (p.enumerable) keys.add(k)
+                if (x.isEnumerableOwn(k)) keys.add(k)
             }
             x = x.getProto()
         }
