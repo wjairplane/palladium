@@ -50,7 +50,7 @@
     if (!c) { c = new CanvasRenderingContext2D(this); contexts.set(this, c); }
     return c;
   }
-  const isCanvas = (el) => el && el.localName === 'canvas';
+  const isCanvas = (el) => { try { return !!el && el.localName === 'canvas'; } catch (e) { return false; } };   // the prototype itself (a polyfill reads HTMLElement.prototype.getContext) is no element: localName throws there
   // All elements share one prototype here, so these exist only for a <canvas> (the getter answers undefined for any other element).
   const only = (name, fn) => ({ configurable: true, enumerable: false, get() { return isCanvas(this) ? fn : undefined; }, set(v) { Object.defineProperty(this, name, { value: v, writable: true, configurable: true }); } });
   const proto = g.HTMLElement && g.HTMLElement.prototype;
