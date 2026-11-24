@@ -29,6 +29,21 @@ object Memory {
     fun loadHeap(): String { note(); val l = low; low = Long.MAX_VALUE; return "${heap()}, low $l MB since the last load" }
     fun underPressure(): Boolean = usedMb() > maxMb() * PRESSURE
 
+    /** Heap in use (MB) above which leaving a page asks for a collection. */
+    @JvmField @Volatile var collectAfterRetireMb = 96L
+    @JvmField @Volatile var collections = 0
+    /**
+     * A page was just retired: its objects are garbage now, but a runtime that collects lazily (ART) keeps them until the heap fills up,
+     * so the next page's load starts on top of them and the guard reacts to garbage ("caches dropped", 445 -> 96 MB). One collection
+     * here, on the retiring thread, frees them at once without dropping any cache the new page needs.
+     */
+    fun collectAfterRetire() {
+        if (usedMb() < collectAfterRetireMb) return
+        collections++
+        System.gc()
+        note()
+    }
+
     /** Caches that belong to no page: the compiled scripts and the text-pieces cache shared by all pages. */
     fun dropShared() { Intern.clear(); CompiledScripts.clear(); app.palladium.engine.paint.SvgCache.clear(); app.palladium.engine.layout.TextUtil.clearCache() }
 

@@ -700,11 +700,12 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun retire() {
         val sr = scripts; scripts = null
         sr?.release("navigating away")
+        var ending = sr   // the release thread lets go of the runner (its timers, module table and queues) before it collects
         onImageSettled = null; onSheetSettled = null; onRealmCreated = null
         pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled()
         styleTexts.clear(); styleCache.clear()
         val d = doc
-        Memory.guard(Thread({ try { synchronized(this) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown() }, "palladium-release")).also { it.isDaemon = true }.start()
+        Memory.guard(Thread({ try { synchronized(this) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown(); ending?.awaitEnd(2000); ending = null; Memory.collectAfterRetire() }, "palladium-release")).also { it.isDaemon = true }.start()
     }
     /** Counts down once [retire]'s detaching walk is over (tests and measurements wait for it). */
     val detached = java.util.concurrent.CountDownLatch(1)

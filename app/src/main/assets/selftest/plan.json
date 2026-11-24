@@ -1,7 +1,7 @@
 {
-  "name": "Less memory per script object, NYT heap, MDN menu taps",
-  "version": "2026-11-18b",
-  "buildNote": "Memory change: script objects now keep property values directly in their slots (no 24-byte cell per property), closures start with ready-made slots, attributes live in the shape, and fetch response bodies are no longer copied and kept (NYT held about 48 MB of them). Check: (1) NYT heap at the end of its 120 s wait (last phone run: about 455 MB) should be clearly lower, and the number of 'caches dropped' (memory:) lines in the NYT step should go down from 3; NYT must still show the masthead and the lead story. (2) Baseline pages and BBC/Wikipedia look and behave as before (compare 'low MB since the last load'). (3) MDN at phone width: the header menu is collapsed behind the hamburger, so the step taps it first, then 'Learn', then the theme button; the tap: lines say what each did.",
+  "name": "Old page freed at navigation (NYT then BBC), MDN menu taps",
+  "version": "2026-11-24a",
+  "buildNote": "Memory fix: leaving a page now also asks the runtime for one garbage collection as soon as the old page's script thread is stopped (and again when the new page replaces it on screen). Last run: after NYT (heap 330 MB at the end, scripts still live) the BBC load climbed from a low of 253 MB to 445 MB until the memory guard dropped caches (-> 96 MB); the old page was garbage the collector had not taken yet, and the guard reacted to it. Check: (1) the BBC-after-NYT step: 'low MB since the last load' close to the baseline BBC step (about 75 MB, not 250) and no 'memory: ... caches dropped' line in that step. (2) NYT step as before (120 s, heap at the end about 330 MB). (3) Baselines unchanged. (4) MDN at tablet width: on the wide layout the hamburger has no box to tap (expected), but the Learn dropdown and the theme menu both opened last time; the tap: lines say what each did.",
   "steps": [
     {
       "group": "baseline",
@@ -47,7 +47,7 @@
       "label": "BBC News (after NYT)",
       "url": "https://www.bbc.com/news",
       "wait": 15,
-      "check": "The NYT page was released: 'low MB since the last load' and heap at the end about the same as in the baseline BBC step; page identical to the baseline."
+      "check": "The NYT page was released at navigation: 'low MB since the last load' close to the baseline BBC step (about 75 MB, not 250), heap at the end about the same as the baseline, and NO 'memory: ... caches dropped' line in this step; page identical to the baseline."
     },
     {
       "group": "this build",

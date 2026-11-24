@@ -113,4 +113,28 @@ class PageRetireTest {
         assertNotSame(a, t.page)
         waitFor(5000, "A collected") { collected(realm) }
     }
+
+    /**
+     * Garbage is not freed until something collects it (ART: until the heap fills; here the test never calls System.gc itself): leaving a
+     * page must ask for one, or the next page loads on top of the old page's heap and the memory guard reacts to it (NYT -> BBC: low 253 MB).
+     */
+    @Test fun leavingAPageCollectsItsGarbageWithoutHelp() {
+        siteA(false); siteB(6000)
+        val saved = Memory.collectAfterRetireMb; Memory.collectAfterRetireMb = 0
+        try {
+            val loaded = java.util.concurrent.atomic.AtomicInteger()
+            val t = Tab(platform, HttpClient().also { it.cacheEnabled = false }, object : TabListener { override fun onLoadFinished(tab: Tab) { loaded.incrementAndGet() } })
+            t.javascriptEnabled = true; tabs.add(t)
+            t.load("$base/a"); waitFor(what = "A loaded") { loaded.get() == 1 }
+            val realm = realmOf(t.page)!!
+            val before = Memory.collections
+            t.load("$base/b")
+            waitFor(what = "B served") { served["/b"] != null }
+            waitFor(5000, "A's realm freed by a collection the engine asked for (no System.gc from the test)") { realm.get() == null }
+            assertTrue(Memory.collections > before, "retire asked for a collection")
+            assertTrue(t.loading, "B's own script was still running")
+            waitFor(what = "B loaded") { loaded.get() == 2 }
+            assertFalse(logs.any { it.contains("caches dropped") }, "the guard had nothing to relieve")
+        } finally { Memory.collectAfterRetireMb = saved }
+    }
 }

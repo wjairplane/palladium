@@ -166,3 +166,22 @@ Further checks, all flat: no `@font-face` in the page (`FONTS requested=0`; the 
 | measure calls (ms); GCs (count, ms) | 947 (77); 31, 185 | 1044 (196); 50, 374 | 1016 (169); 60, 305 |
 
 Wikipedia and BBC: no regression and no change from the fix beyond noise. MDN, the one site here whose fonts really load, is slower than before the fonts (style +20-25%, layout +35-55%, platform measure time 2.2-2.5x, 19 layouts for 18) and the fix does not bring it back: with a web font the page gets one more full pass when the font arrives (`pass 2: full ... styled 5025 of 5025`, though a font arrival changes no style), the platform measures a variable font slower (AWT here, `Typeface` on the tablet), and 3 fonts' arrival re-measures every word. Possible next step, not done: keep the style pass when only `fontSet.loadVersion` changed. The "MB allocated" and GC count of MDN are the desktop harness painting the page into `BufferedImage`s (JFR: 4.9 GB of `int[]` from `BufferedImage.<init>` on the `ui` thread; the page is taller once its font is in, so there are more screenshots), not engine allocation: engine threads allocate the same (palladium-js 326 MB, layout 12 MB).
+
+---
+
+# 2026-11-24: BBC after NYT, "low 253 MB since the last load" and a guard cache drop (tablet, build cc2e3dc)
+
+Device: NYT open 120 s (heap 330 MB, no guard event, scripts live), then BBC: low 253 MB, heap climbed to 445 MB, the guard dropped caches (now 96 MB). Baseline BBC: low 74 MB.
+
+**Cause: not a leak, uncollected garbage.** Desktop replay NYT (40 s and 120 s dwell) -> BBC, 512 MB heap, forced-GC live set: 438 -> 163 MB at +300 ms of the BBC load, 124-150 later: the old page IS unreachable. What differs on the device is the runtime: ART collects lazily, so the old page's ~250 MB of script heap sat in the heap as garbage until the heap filled; "low" (the lowest unforced heap at the layouts) therefore stayed high and the 85% guard fired on garbage, then `System.gc()` inside the guard freed it. Reproduced on desktop with `JOPTS=-XX:+UseSerialGC` (old generation collected only when full): BBC `low 227 MB`, vs 159 with G1. (`/tmp/claude-0/soak/run.sh` takes `JOPTS`.) The guard's cache drop (style texts, style cache, measurer, HTTP memory cache, shared compiled scripts/Intern/SVG/text pieces) frees little: the caches were not the culprit.
+
+**Fix:** `Page.retire()`'s release thread, after `detachScripts`, waits (<= 2 s) for the old script thread to end (`ScriptRunner.awaitEnd`), drops its reference to the runner and calls `Memory.collectAfterRetire()`: one `System.gc()` when more than 96 MB is in use, then `note()`. `release()` (the swap) calls it again after dropping the render tree and images. No cache is dropped. Pitfall found on the way: the release thread's lambda captured the `ScriptRunner` (timers, module table, queues = the whole old script heap) and so kept it alive during its own GC (482 -> 374 MB freed only the Realm); the reference is a `var` cleared before collecting (482 -> 158 MB).
+
+| NYT 40 s -> BBC, SerialGC, 512 MB | before | after |
+|---|---|---|
+| heap at retire GC | n/a | 482 -> 158 MB |
+| BBC load line `low` | 227 MB | 135 MB (BBC's own live set here is ~150 MB, replay) |
+| G1: BBC `low` | 159 MB | not re-measured (collector already prompt) |
+Load times of the BBC replay: 4.6-7 s before and after (machine noise +-30%); the extra GC costs about 0.1-0.7 s on the release thread, not on the load.
+
+Test: `PageRetireTest.leavingAPageCollectsItsGarbageWithoutHelp` (never calls `System.gc()` itself; fails without the fix). Expect on the tablet: no `memory: ... caches dropped` in the BBC-after-NYT step and `low` near the baseline BBC step.

@@ -253,6 +253,9 @@ class ScriptRunner(private val page: Page) {
         realm = null; host = null
     }
 
+    /** Waits up to [ms] for the script thread to end after [release] (a running task is interrupted and finishes on its own). */
+    fun awaitEnd(ms: Long) { try { executor.awaitTermination(ms, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt() } }
+
     /** Switch to real-time timers (see class comment). Called by the tab once the page is on screen. */
     fun startLive() {
         if (realm == null) return
