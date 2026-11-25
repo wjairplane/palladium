@@ -1,5 +1,6 @@
 package app.palladium.engine.js.dom
 
+import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.dom.ShadowRoot
 import app.palladium.engine.js.*
@@ -43,6 +44,47 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
 
     fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event", composed: Boolean = false): EventObj =
         EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable; it.composed = composed }
+
+    private fun objOf(n: Node): JSObject = wrap(n) as JSObject
+
+    /** `blur`/`focusout` on [old] and `focus`/`focusin` on [new], as a browser fires them when focus moves (focus and blur don't bubble; focusin and focusout do). */
+    fun focusMoved(old: Element?, new: Element?) {
+        fun fire(type: String, bubbles: Boolean, t: Element, related: Element?) {
+            val e = create(type, bubbles, false, "FocusEvent", composed = true)
+            e.relatedTarget = if (related != null) wrap(related) else JSNull
+            dispatch(objOf(t), e)
+        }
+        if (old != null) { fire("blur", false, old, new); fire("focusout", true, old, new) }
+        if (new != null) { fire("focus", false, new, old); fire("focusin", true, new, old) }
+    }
+
+    /** `keydown`/`keypress`/`keyup` for [key] at [target]; true if a listener called preventDefault. */
+    fun key(type: String, target: Element, key: String, code: String, keyCode: Int): Boolean {
+        val e = create(type, true, true, "KeyboardEvent", composed = true)
+        e.defineData("key", key, PWEC); e.defineData("code", code, PWEC)
+        e.defineData("keyCode", keyCode.toDouble(), PWEC); e.defineData("which", keyCode.toDouble(), PWEC); e.defineData("charCode", if (type == "keypress") keyCode.toDouble() else 0.0, PWEC)
+        for (m in listOf("ctrlKey", "shiftKey", "altKey", "metaKey", "repeat", "isComposing")) e.defineData(m, false, PWEC)
+        e.defineData("location", 0.0, PWEC)
+        dispatch(objOf(target), e)
+        return e.defaultPrevented
+    }
+
+    /** An `input` event after the user changed a field's text ([inputType] "insertText", "deleteContentBackward"...). */
+    fun input(target: Element, inputType: String, data: String?) {
+        val e = create("input", true, false, "InputEvent", composed = true)
+        e.defineData("inputType", inputType, PWEC); e.defineData("data", data ?: JSNull, PWEC); e.defineData("isComposing", false, PWEC)
+        dispatch(objOf(target), e)
+    }
+
+    /** A plain event (`change`, ...) at [target]. */
+    fun simple(type: String, target: Element, bubbles: Boolean = true, cancelable: Boolean = false): Boolean = dispatch(objOf(target), create(type, bubbles, cancelable))
+
+    /** The `submit` event of [form] with the control that submitted it; true if the submission may go on (not cancelled). */
+    fun submit(form: Element, submitter: Element?): Boolean {
+        val e = create("submit", true, true, "SubmitEvent")
+        e.defineData("submitter", if (submitter != null) wrap(submitter) else JSNull, PWEC)
+        return dispatch(objOf(form), e)
+    }
 
     /**
      * One entry of an event path (DOM Standard 2.9 "event path"): where listeners are looked for, the target they see when it differs from the real one
@@ -261,6 +303,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         define("Event", base)
         for (n in listOf("CustomEvent", "UIEvent", "ErrorEvent", "PromiseRejectionEvent", "PopStateEvent", "HashChangeEvent")) define(n, base)
         for (n in listOf("MouseEvent", "KeyboardEvent", "FocusEvent", "InputEvent")) define(n, protos.getValue("UIEvent"))
+        define("SubmitEvent", base)
         define("PointerEvent", protos.getValue("MouseEvent"))
         for (n in listOf("MouseEvent", "FocusEvent")) getter(protos.getValue(n), "relatedTarget") { t, _, _ -> ev(t).relatedTarget }
         getter(protos.getValue("CustomEvent"), "detail") { t, _, _ -> (t as JSObject).getOwnProperty("detail")?.value ?: JSNull }

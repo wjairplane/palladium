@@ -39,7 +39,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
         } else { vbW = w; vbH = h }
         val st = St()
         styles?.get(svg)?.let { st.color = it.color; st.fontSize = it.fontSize; st.fontFamily = it.fontFamily }
-        applyStyle(svg, st)
+        applyStyle(svg, st, root = true)
         if (st.opacity < 1) { g.saveLayer(st.opacity); st.opacity = 1.0; children(g, svg, st); g.restore() } else children(g, svg, st)
         g.restore()
     }
@@ -48,7 +48,8 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
 
     private fun attr(e: Element, n: String): String? = e.attrs[n] ?: e.attrs[n.lowercase()]
 
-    private fun applyStyle(e: Element, st: St) {
+    /** [root]: the outermost `<svg>`, whose parent is HTML: what CSS gives it, inherited or not (`span { fill: currentColor }` around an icon), is its starting point. */
+    private fun applyStyle(e: Element, st: St, root: Boolean = false) {
         val css = styles?.get(e)?.raw
         val parentCss = (e.parent as? Element)?.let { styles?.get(it)?.raw }
         val inline = attr(e, "style")?.let { SvgCache.style(it) } ?: emptyMap()
@@ -58,6 +59,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
             val ownCss = cssV != null && cssV != parentCss?.get(name)
             if (ownCss) return cssV
             attr(e, name)?.let { return it }
+            if (root && cssV != null && name in ROOT_INHERITED) return cssV
             return null
         }
         styles?.get(e)?.let { st.color = it.color }
@@ -343,6 +345,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     }
 
     companion object {
+        private val ROOT_INHERITED = setOf("fill", "stroke", "stroke-width", "fill-opacity", "stroke-opacity", "fill-rule", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "stroke-miterlimit")
         /** Parse SVG path data. */
         fun parsePath(d: String): PathData {
             val p = PathData()

@@ -151,11 +151,22 @@ object LoadProfile {
                     val sel = spec.substringBefore('@'); val at = spec.substringAfter('@').toLongOrNull() ?: 3000L
                     Thread.sleep(at)
                     // `sel#n` takes the n-th match (from 0); `text=Learn` matches an element whose text is exactly that and which is a button or link
-                    val nth = sel.substringAfterLast('#', "").toIntOrNull(); val sel2 = if (nth != null) sel.substringBeforeLast('#') else sel
+                    // `key:Enter` presses a key in the focused field; `type:<selector>|<text>` types text into a field (focus and input events, no keyboard)
+                    if (sel.startsWith("key:")) {
+                        val f = tab.focused; if (f == null) { platform.log("profile taps #$n: no focused field for ${sel}"); continue }
+                        platform.log("profile taps #$n: pressing ${sel.substring(4)} in <${f.localName}>")
+                        ui.execute { tab.pressEnter(f) { tab.page.doc.let { d -> f.formValue = (f.formValue ?: "") + "\n" } } }
+                        Thread.sleep(System.getenv("PROFILE_TAP_WAIT")?.toLongOrNull() ?: 2500L); continue
+                    }
+                    val typed = if (sel.startsWith("type:")) sel.substring(5).substringAfter('|') else null
+                    val sel1 = if (sel.startsWith("type:")) sel.substring(5).substringBefore('|') else sel
+                    val nth = sel1.substringAfterLast('#', "").toIntOrNull(); val sel2 = if (nth != null) sel1.substringBeforeLast('#') else sel1
                     val el = tab.page.doc.documentElement?.deepDescendants()?.filter { e ->
                         when { sel2.startsWith("tag=") -> e.localName == sel2.substring(4); sel2.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel2.substring(5))
                             sel2.startsWith("text=") -> (e.localName == "button" || e.localName == "a") && e.textContent.trim() == sel2.substring(5)
+                            sel2.startsWith("name=") -> e.getAttribute("name") == sel2.substring(5)
                             else -> (e.getAttribute("class") ?: "").contains(sel2) } }?.toList()?.getOrNull(nth ?: 0)
+                    if (typed != null && el != null) { platform.log("profile taps #$n: typing '$typed' into <${el.localName} name=${el.getAttribute("name")}>"); ui.execute { tab.typeInto(el, typed) }; Thread.sleep(System.getenv("PROFILE_TAP_WAIT")?.toLongOrNull() ?: 2500L); continue }
                     if (el == null) { platform.log("profile taps #$n: no element for '$sel'"); continue }
                     val v0 = tab.page.doc.renderVersion
                     platform.log("profile taps #$n: tapping <${el.localName}> class='${el.getAttribute("class")}' in ${if (el.treeRoot() is app.palladium.engine.dom.ShadowRoot) "a shadow tree" else "the document"}")

@@ -320,6 +320,8 @@ class Document : Node() {
     /** Called after a child was removed: the old parent, the child and the index it had (NodeIterators adjust their position). */
     var removalListener: ((Node, Node, Int) -> Unit)? = null
     var attributeListener: ((Element, String) -> Unit)? = null
+    /** The element that has keyboard focus (`document.activeElement`), set by taps and by `focus()`/`blur()`; may have left the tree since. */
+    @Volatile var focusedElement: Element? = null
     /** Bumped by every change. */
     var version = 0
     /** Bumped only by changes that can change how the page looks (see [affectsRendering]): layouts are cached against this one. */

@@ -1,7 +1,7 @@
 {
-  "name": "Old page freed at navigation (NYT then BBC), MDN menu taps",
-  "version": "2026-11-24a",
-  "buildNote": "Memory fix: leaving a page now also asks the runtime for one garbage collection as soon as the old page's script thread is stopped (and again when the new page replaces it on screen). Last run: after NYT (heap 330 MB at the end, scripts still live) the BBC load climbed from a low of 253 MB to 445 MB until the memory guard dropped caches (-> 96 MB); the old page was garbage the collector had not taken yet, and the guard reacted to it. Check: (1) the BBC-after-NYT step: 'low MB since the last load' close to the baseline BBC step (about 75 MB, not 250) and no 'memory: ... caches dropped' line in that step. (2) NYT step as before (120 s, heap at the end about 330 MB). (3) Baselines unchanged. (4) MDN at tablet width: on the wide layout the hamburger has no box to tap (expected), but the Learn dropdown and the theme menu both opened last time; the tap: lines say what each did.",
+  "name": "Google: home, typing a query, results, sign-in",
+  "version": "2026-11-25a",
+  "buildNote": "Google fixes. Typing in Google's search box did nothing the page could see: the engine sent no focus, input, keydown or change events, Enter in the box (a <textarea>, not an input) could not submit, form.submit()/requestSubmit()/click() on a button did nothing, and a script error (a polyfill reading HTMLElement.prototype.getContext) stopped Google's main script bundle, so the home page never became interactive. Now: focus/input/key/change/submit events, Enter reaches the page first and submits the form unless the page handles it, textarea with enterkeyhint gets the keyboard's Search key, new Range/Selection, CSSStyleRule, MessageChannel, FormData(form). Check: (1) 'Google: home page' shows the logo, the search box and the Trending searches list below it (no script errors in the step's log). (2) 'Google: type a query and search' shows the typed word 'cat' in the box at +4 s, then a results page or Google's own 'unusual traffic'/consent page at +10 s (both prove the search was submitted: the log has 'form:'/'scripts: page navigates to .../search?q=cat'). (3) 'Google: results' lists results and tapping the first result opens the site, Back returns to the results. (4) 'Google: Sign in' shows 'Sign in / Use your Google Account' with the 'Email or phone' box. Baseline steps are unchanged: Wikipedia, BBC, timeanddate, NYT (120 s), BBC after NYT, Wikipedia, MDN.",
   "steps": [
     {
       "group": "baseline",
@@ -95,6 +95,96 @@
         }
       ],
       "check": "At 411 px the menu is collapsed. Shot after the first tap (about 7 s): the navigation panel is open (menu icon turned into an X, tabs HTML/CSS/JavaScript/Learn... visible). Shot after the second (about 14 s): the Learn dropdown with its links. Shot after the third (about 22 s): the theme menu (Light/Dark/OS), which may need the panel to be open. 'no element matched' or a tap on an element without a box means the selectors need updating again."
+    },
+    {
+      "group": "this build",
+      "label": "Google: home page",
+      "url": "https://www.google.com/",
+      "wait": 12,
+      "shots": [
+        4,
+        12
+      ],
+      "check": "Google logo, a rounded search box with a magnifier and the camera icon, 'Sign in' button top right; below the box a 'Trending searches' list (a few lines with a trending arrow). The log of this step has no 'js error' lines."
+    },
+    {
+      "group": "this build",
+      "label": "Google: type a query and search",
+      "url": "https://www.google.com/",
+      "wait": 24,
+      "shots": [
+        3,
+        6,
+        14,
+        24
+      ],
+      "actions": [
+        {
+          "at": 4,
+          "do": "type",
+          "selector": "textarea[name=q]",
+          "text": "cat"
+        },
+        {
+          "at": 6,
+          "do": "key",
+          "key": "Enter",
+          "shot": 4
+        }
+      ],
+      "check": "At +6 s the word 'cat' is in the search box (and a list of suggestions may drop down). After Enter (+10 s) the page changes to the results for 'cat', or to a Google page saying 'unusual traffic' / asking for consent; any of these means the search was sent. The log should show 'form:' or 'scripts: page navigates to https://www.google.com/search?q=cat' and a 'tap:' or 'key' line. If the box stays on the home page with 'cat' and nothing happens, typing/Enter is still broken."
+    },
+    {
+      "group": "this build",
+      "label": "Google: results for cat",
+      "url": "https://www.google.com/search?q=cat",
+      "wait": 34,
+      "shots": [
+        6,
+        20,
+        34
+      ],
+      "actions": [
+        {
+          "at": 20,
+          "do": "tap-selector",
+          "selectors": [
+            "#rso a[href]:not([href^='/'])",
+            "#search a[href^='http']",
+            "a h3",
+            "a[href^='http']:not([href*='google'])"
+          ],
+          "shot": 6
+        },
+        {
+          "at": 30,
+          "do": "back",
+          "shot": 3
+        }
+      ],
+      "check": "Search results for 'cat' (blue titles, green site names, grey snippets), or Google's 'unusual traffic' page if it blocks this network (say which). At +26 s the first result's website opened (tap: line says 'navigate'), and after Back (+33 s) the results are shown again."
+    },
+    {
+      "group": "this build",
+      "label": "Google: Sign in",
+      "url": "https://www.google.com/",
+      "wait": 18,
+      "shots": [
+        4,
+        18
+      ],
+      "actions": [
+        {
+          "at": 5,
+          "do": "tap-selector",
+          "selectors": [
+            "a[href*='ServiceLogin']",
+            "text=Sign in"
+          ],
+          "shot": 8
+        }
+      ],
+      "check": "At +13 s the sign-in page: Google logo, 'Sign in', 'Use your Google Account', an 'Email or phone' box and a blue Next button. The tap: line says 'navigate https://accounts.google.com/...'. Nothing is typed or entered."
     }
   ]
 }

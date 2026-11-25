@@ -58,6 +58,10 @@ object DomBindings {
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
         var readyState = "loading"; var currentScript: Element? = null
         var log: (String) -> Unit = {}
+        /** A script submitted a form / clicked a control whose default action the tab performs (see Page.onSubmit, onActivate). */
+        var submitForm: (Element, Element?) -> Unit = { _, _ -> }
+        var activate: (Element) -> Unit = {}
+        var docUrl: () -> String = { "about:blank" }
         /** document.write from a parser script inserted these `<script>`s (already in the tree, marked started): the runner runs them next. */
         var onWrite: (List<Element>) -> Unit = {}
         /** The CSSStyleSheet object of a `<style>` or `<link rel=stylesheet>` (see ElementApis). */
@@ -481,7 +485,9 @@ object DomBindings {
         getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
         GeometryApis.installDocument(r, docProto, host) { wrap(it) }
         Traversal.install(r, docProto, ::wrap) { (it as? NodeObj)?.node }
-        getter(docProto, "activeElement") { t, _, _ -> wrap((self(t) as Document).body) }
+        getter(docProto, "activeElement") { t, _, _ -> val d = self(t) as Document; val f = d.focusedElement
+            val root = f?.treeRoot(); wrap(if (f != null && root === d) f else if (f != null && root is ShadowRoot && root.host.treeRoot() === d) root.host else d.body) }
+        method(docProto, "hasFocus", 0) { _, _, _ -> true }
         getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
         getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }
         getter(docProto, "links") { t, _, _ -> list(collect(self(t)) { it.isHtml("a", "area") && it.hasAttribute("href") }) }

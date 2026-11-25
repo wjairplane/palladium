@@ -302,10 +302,19 @@ class ScriptRunner(private val page: Page) {
      * [note] gets a few words on what happened to the handlers (for the `tap:` log line), just before [done].
      */
     fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) {
-        val r = realm; val h = host
         var n = node; while (n != null && n !is Element) n = n.parent
         val target = n
-        if (r == null || h == null || target == null || stopped) { note?.invoke(if (target == null) "none (no element)" else "none (scripts stopped)"); done(false); return }
+        var clickEv: EventObj? = null
+        dispatchAsync("click handler", target != null, note, { done(it || clickEv?.defaultPrevented == true) }) { h -> val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent", composed = true); clickEv = e; h.hub.dispatch(h.wrap(target) as JSObject, e); e.defaultPrevented }
+    }
+
+    /**
+     * The machinery of [dispatchClickAsync] for any input the host feeds the page (a key, typing, focus changes): [body] runs on the script thread under the
+     * same budgets and returns true if the default action must be skipped (preventDefault). [hasTarget] false answers "none (no element)" at once.
+     */
+    fun dispatchAsync(label: String, hasTarget: Boolean, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit, queueMs0: Long = CLICK_QUEUE_MS, body: (DomBindings.Host) -> Boolean) {
+        val r = realm; val h = host
+        if (r == null || h == null || !hasTarget || stopped) { note?.invoke(if (!hasTarget) "none (no element)" else "none (scripts stopped)"); done(false); return }
         val claimed = AtomicBoolean(); val answered = AtomicBoolean()
         val t0 = System.nanoTime()
         var why = "none"
@@ -315,20 +324,19 @@ class ScriptRunner(private val page: Page) {
         try { executor.execute {
             var ran = false
             try {
-                var ev: EventObj? = null
-                guarded(budget, "click handler") {
+                var prevented0 = false
+                guarded(budget, label) {
                     // claimed holding the page: a click that timed out waiting for the thread or for a layout never reaches the page
                     if (!claimed.compareAndSet(false, true)) return@guarded
                     ran = true
-                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: click handler stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
-                    val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent", composed = true).also { ev = it }
-                    h.hub.dispatch(h.wrap(target) as JSObject, e)
+                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: ${if (label == "click handler") "click handler" else label} stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
+                    prevented0 = body(h)
                     r.runMicrotasks()
                 }
                 if (!ran) return@execute
                 // also when a handler threw or ran out of budget: only preventDefault cancels the default action. A live page answers
                 // before what follows the task; a deterministic one after the timers the click started, so its callers see their effects
-                val prevented = ev?.defaultPrevented == true
+                val prevented = prevented0
                 why = "ran ${(System.nanoTime() - t0) / 1_000_000} ms, " + (if (prevented) "preventDefault" else "not prevented")
                 if (live) answer(prevented)
                 else horizon = vnow + page.virtualTimerMs   // a click gives a deterministic page another stretch of virtual time
@@ -336,8 +344,8 @@ class ScriptRunner(private val page: Page) {
                 answer(prevented)
             } finally { if (ran) { if (!answered.get()) why = "ended abnormally after ${(System.nanoTime() - t0) / 1_000_000} ms"; answer(false) } }
         } } catch (e: RejectedExecutionException) { why = "skipped (scripts stopped)"; answer(false); return }
-        val queueMs = if (live) CLICK_QUEUE_MS else 5000L
-        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log("js: page scripts busy, click handled without them"); why = "skipped (script thread busy ${queueMs} ms)"; answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
+        val queueMs = if (live) queueMs0 else 5000L
+        try { timeouts.schedule({ if (claimed.compareAndSet(false, true)) { page.platform.log(if (label == "click handler") "js: page scripts busy, click handled without them" else "js: page scripts busy, $label skipped"); why = "skipped (script thread busy ${queueMs} ms)"; answer(false) } }, queueMs, TimeUnit.MILLISECONDS) }
         catch (e: RejectedExecutionException) {}
     }
 
@@ -500,6 +508,9 @@ class ScriptRunner(private val page: Page) {
         realm = r; host = h
         r.modules.host = moduleHost
         h.log = { page.platform.log("js: $it") }
+        h.submitForm = { f, s -> page.onSubmit?.invoke(f, s) }
+        h.activate = { e -> page.onActivate?.invoke(e) }
+        h.docUrl = { page.doc.url }
         WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
         FontApis.install(r, page.doc, h, page.fontSet) { page.syncFontRules() }
         if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })

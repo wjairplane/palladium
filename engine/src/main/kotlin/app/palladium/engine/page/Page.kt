@@ -30,6 +30,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var onNavigate: ((url: String, replace: Boolean) -> Unit)? = null
     /** A page script changed the URL without loading (pushState/replaceState; [fragment]: a fragment change, scroll to it). Script thread. */
     var onUrlChange: ((url: String, replace: Boolean, stateJson: String?, fragment: Boolean) -> Unit)? = null
+    /** A page script submitted a form (`form.submit()`, `requestSubmit()` after its `submit` event) or clicked a control with `click()` whose default action is a navigation or a submit. Script thread. */
+    var onSubmit: ((form: Element, submitter: Element?) -> Unit)? = null
+    var onActivate: ((Node) -> Unit)? = null
     /** history.back/forward/go(n) from a page script. Script thread. */
     var onHistoryGo: ((Int) -> Unit)? = null
     /** The URL changed within this document: the base for relative links follows unless a `<base>` set its own. */
@@ -118,6 +121,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun dispatchClick(node: Node?): Boolean = scripts?.dispatchClick(node) ?: false
     /** Let page scripts handle a click without waiting: [done] (prevented) comes later, from another thread (at once if the page has no scripts). */
     fun dispatchClickAsync(node: Node?, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit) { scripts?.dispatchClickAsync(node, note, done) ?: run { note?.invoke("none (no scripts)"); done(false) } }
+    /** Feed the page an input of the host and wait for its handlers (see [ScriptRunner.dispatchAsync]); [body] runs on the script thread and returns true for preventDefault. */
+    fun dispatchAsync(label: String, hasTarget: Boolean, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit, queueMs: Long = ScriptRunner.CLICK_QUEUE_MS, body: (app.palladium.engine.js.dom.DomBindings.Host) -> Boolean) { scripts?.dispatchAsync(label, hasTarget, note, done, queueMs, body) ?: run { note?.invoke("none (no scripts)"); done(false) } }
     private val poolThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()
     private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Memory.guard(Thread(r, "palladium-fetch")).also { it.isDaemon = true; poolThreads.add(it) } }
     private object MISSING

@@ -146,11 +146,17 @@ object ElementApis {
 
         // ---- CSSOM, minimally: style.sheet / link.sheet, document.styleSheets, insertRule (CSS-in-JS libraries write rules this way)
         val sheetProto = JSObject(objectProto)
-        val ruleProto = JSObject(objectProto)
+        // CSSRule / CSSStyleRule exist so `rule instanceof CSSStyleRule` works (Google checks the sentinel rule it inserted); rules are plain objects over the text
+        val cssRuleProto = JSObject(objectProto)
+        val ruleProto = JSObject(cssRuleProto)
+        val atRuleProto = JSObject(cssRuleProto)
+        ctor("CSSRule", 0, cssRuleProto) { _, _, _ -> throw typeError("Illegal constructor") }
+        ctor("CSSStyleRule", 0, ruleProto) { _, _, _ -> throw typeError("Illegal constructor") }
+        ctor("CSSMediaRule", 0, atRuleProto) { _, _, _ -> throw typeError("Illegal constructor") }
         val sheets = java.util.WeakHashMap<Element, SheetObj>()
         fun sheetOf(e: Element) = sheets.getOrPut(e) { SheetObj(sheetProto, e) }
         fun sh(t: Any?) = t as? SheetBase ?: throw typeError("Illegal invocation")
-        getter(sheetProto, "cssRules") { t, _, _ -> newArray(sh(t).rules().map { txt -> JSObject(ruleProto).also { it.defineData("cssText", txt, PWEC); it.defineData("selectorText", txt.substringBefore('{').trim(), PWEC) } }) }
+        getter(sheetProto, "cssRules") { t, _, _ -> newArray(sh(t).rules().map { txt -> val at = txt.trimStart().startsWith("@"); JSObject(if (at) atRuleProto else ruleProto).also { it.defineData("cssText", txt, PWEC); it.defineData("type", if (at) 4.0 else 1.0, PWEC); if (!at) it.defineData("selectorText", txt.substringBefore('{').trim(), PWEC) } }) }
         getter(sheetProto, "rules") { t, _, _ -> val s = sh(t); s.get("cssRules", s) }
         getter(sheetProto, "ownerNode") { t, _, _ -> (sh(t) as? SheetObj)?.let { wrapObj(it.el) } ?: JSNull }
         getter(sheetProto, "href") { t, _, _ -> (sh(t) as? SheetObj)?.el?.getAttribute("href") ?: JSNull }
@@ -199,8 +205,13 @@ object ElementApis {
         getter(elementProto, "dataset") { t, _, _ -> el(t).let { e -> sets.getOrPut(e) { DatasetObj(dsProto, e) } } }
 
         // ---- misc element behaviour and layout stubs (no layout information is exposed to scripts yet)
-        method(elementProto, "click", 0) { t, _, _ -> hub.dispatch(wrapObj(el(t)), hub.create("click", true, true, "MouseEvent", composed = true)); Undefined }
-        for (n in listOf("focus", "blur")) method(elementProto, n, 0) { _, _, _ -> Undefined }
+        // click(): the event, then the default action (a link navigates, a submit button submits, a checkbox toggles) unless a listener cancelled it
+        method(elementProto, "click", 0) { t, _, _ ->
+            val e = el(t)
+            if (!e.hasAttribute("disabled") && hub.dispatch(wrapObj(e), hub.create("click", true, true, "MouseEvent", composed = true))) host.activate(e)
+            Undefined
+        }
+        FormApis.install(r, elementProto, wrapObj, hub, host) { host.docUrl() }
         // text selection is not modelled: these exist so a component that selects a field's text on open (MDN's search) doesn't fail
         for (n in listOf("select", "setSelectionRange", "setRangeText")) if (elementProto.getOwnProperty(n) == null) method(elementProto, n, 0) { _, _, _ -> Undefined }
         GeometryApis.install(r, elementProto, host, wrapObj)

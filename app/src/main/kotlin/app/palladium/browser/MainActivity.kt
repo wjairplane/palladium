@@ -543,15 +543,23 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
             type == "url" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             else -> InputType.TYPE_CLASS_TEXT
         }
-        if (!isArea) { ed.setSingleLine(); ed.imeOptions = (if (type == "search") EditorInfo.IME_ACTION_SEARCH else EditorInfo.IME_ACTION_GO) or EditorInfo.IME_FLAG_NO_EXTRACT_UI }
+        // `enterkeyhint` (Google's search box sets "search" on its textarea) picks the keyboard's action key; a field with one has no line-break key
+        val hint = e.getAttribute("enterkeyhint")?.lowercase()
+        val hintAction = when (hint) { "search" -> EditorInfo.IME_ACTION_SEARCH; "go" -> EditorInfo.IME_ACTION_GO; "send" -> EditorInfo.IME_ACTION_SEND; "next" -> EditorInfo.IME_ACTION_NEXT; "done" -> EditorInfo.IME_ACTION_DONE; else -> null }
+        if (isArea && hintAction != null) { ed.inputType = InputType.TYPE_CLASS_TEXT; ed.setSingleLine(); ed.imeOptions = hintAction or EditorInfo.IME_FLAG_NO_EXTRACT_UI }
+        else if (!isArea) { ed.setSingleLine(); ed.imeOptions = (hintAction ?: if (type == "search") EditorInfo.IME_ACTION_SEARCH else EditorInfo.IME_ACTION_GO) or EditorInfo.IME_FLAG_NO_EXTRACT_UI }
         e.getAttribute("placeholder")?.let { ed.hint = it }
+        // Enter (the keyboard's action key or a hardware key): the page's key handlers see it first, then a text field submits its form and a text area gets a line break
+        val enterDone = { t.setValue(e, ed.text.toString()); t.pressEnter(e) { val at = ed.selectionStart.coerceAtLeast(0); ed.text.insert(at, "\n") } }
         ed.setOnEditorActionListener { _, action, ev ->
-            if (!isArea && (action != EditorInfo.IME_ACTION_NONE || ev?.keyCode == KeyEvent.KEYCODE_ENTER)) {
-                t.setValue(e, ed.text.toString()); val el = e; commitEditor(); hideKeyboard(pageView); t.submitFrom(el); true
+            if (action != EditorInfo.IME_ACTION_NONE || ev?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                if (ev != null && ev.action != KeyEvent.ACTION_DOWN) return@setOnEditorActionListener true
+                enterDone(); true
             } else false
         }
+        if (isArea && hintAction == null) ed.setOnKeyListener { _, keyCode, ev -> if (keyCode == KeyEvent.KEYCODE_ENTER) { if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) enterDone(); true } else false }
         ed.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) { e.formValue = s.toString() }
+            override fun afterTextChanged(s: Editable?) { t.userInput(e, s.toString()) }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })

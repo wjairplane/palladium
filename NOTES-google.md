@@ -1,0 +1,29 @@
+# Google: search box, results, sign-in
+
+Branch `claude/vibrant-pascal-rjo805`. User report: "Google does not work": the home page looks fine, but typing a query and submitting leads nowhere, and "Sign in" does nothing.
+
+## What Google serves to our UA (checked 2026-11-24 from this container)
+Default UA `Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Mobile Safari/537.36`.
+- `https://www.google.com/`: 200, 227 KB, the full modern mobile home page (one `<form class=tsf action=/search method=GET>`, a `<textarea name=q enterkeyhint=search rows=1>`, a submit button, `jsaction` event delegation, a Trending searches block loaded by `async/hpba` and `complete/search`). Same for a Chrome Android UA, a Chrome-with-Palladium-token UA and Firefox: **the UA is not the cause**, so it is unchanged.
+- `/search?q=cat`: 200, 93 KB page that needs JavaScript: a `<noscript>` with `<meta http-equiv=refresh content="0;url=/httpservice/retry/enablejs?...">`, and a script that reloads `/search?...&sei=...`. All modern UAs (Palladium, Chrome, Firefox, with `gbv=1`) get this; only Lynx gets plain HTML.
+- From this container's datacenter address the second request is answered **429 and a `/sorry/index` captcha page**, in Chromium and in Palladium alike. So real results HTML could not be recorded here; results rendering and clicking a result (`/url?q=` wrapping, `ping`) are **not verified**. Home page and sign-in were recorded and replayed (`SNAP`), the submission was verified up to the navigation to `/search?q=...` (live, query text `cat dog` arrives as `q=cat+dog`).
+- Sign in: `https://accounts.google.com/ServiceLogin` -> `/v3/signin/identifier`, loads and renders ("Sign in", "Email or phone", Next), typing works; cookies across the two hosts behave. The tap itself worked in the harness, but a tap while the page's script thread is still busy (first 3 s) runs without the page's click handlers (existing 300 ms rule) and cancels the load in progress.
+- JS off: home page works (plain form); `/search` shows the noscript text and Chromium follows the meta refresh to `/httpservice/retry/enablejs` ("JavaScript required").
+
+## Failures found and fixed
+1. **No input events at all.** The Android editor wrote the typed text into `formValue` and nothing reached the page: no `focus`, `focusin`, `input`, `change`, `keydown`/`keypress`/`keyup`, `blur`. Google's delegated handlers (`jsaction="focus:..;input:.."`) never ran (no suggestions, no Back/clear button state). Now `Tab.focus`, `Tab.userInput`, `Tab.pressKey`, `Tab.pressEnter` dispatch them in browser order; they wait up to 20 s for a busy script thread instead of the 300 ms tap rule (a dropped letter is worse than a delayed one).
+2. **Enter in a textarea could not submit.** `q` is a `<textarea>`; the app only handled Enter for single-line inputs. Now Enter goes to the page first (keydown, keypress); if it is not prevented a text input submits (as a click on the form's default submit button, so its handlers run, else directly when it has a single text field) and a textarea gets a line break. Google prevents Enter and submits itself. A field with `enterkeyhint` (Google: `search`) gets that action key on the keyboard.
+3. **Forms had no script API**: `form.submit()`, `requestSubmit()`, `reset()`, `elements`, `action`, `method`, `enctype`, `noValidate`, `control.form`, `checkValidity`; `new FormData(form)`; `el.click()` did not run its default action (submit, link, checkbox) and `focus()`/`blur()` were no-ops; `document.activeElement` was always `<body>`. A `submit` event (SubmitEvent with `submitter`) is fired and cancelable before a user submission; empty `required` fields block a submission.
+4. **Script error that aborted Google's main bundle** (`xjs.hm`): a polyfill reads `HTMLElement.prototype.getContext`; our canvas prelude's getter threw `Illegal invocation` on the prototype, so the whole try-block died and `_DumpException` was not defined yet ("`_._DumpException is not a function`"). Fixed in `canvas-prelude.js`.
+5. `CSSStyleRule`/`CSSRule`/`CSSMediaRule` missing (Google checks its inserted sentinel rule), `document.createRange()`/`Range`/`getSelection()` missing (the suggestion rows are built with `createRange().createContextualFragment`; the error was swallowed by a `catch(g){}`, which is why Trending searches never appeared), `MessageChannel`/`MessagePort`/`MessageEvent` missing (reCAPTCHA on the `/sorry` page), `<meta http-equiv=refresh>` not followed.
+6. SVG `fill: currentColor` set on an HTML ancestor of an inline `<svg>` was ignored (search magnifier drew black instead of grey).
+
+## Tests
+`FormInputTest` (script APIs, focus order, requestSubmit/cancel, required, click default action, typing + Enter + submit over a local HTTP server, textarea Enter, prevented Enter, change event, keyboard not opened by script click, meta refresh incl. noscript), `RangeSelectionTest`, SelfTest `type`/`key` actions and `ShippedPlanTest` (Google steps). Self-test plan `2026-11-25a`: Google home, type a query + Enter, results for `cat` with a tap on the first result and Back, Sign in.
+
+## Remaining gaps
+- Results page never seen from here (429 captcha for this IP); `ping` attributes are ignored (privacy; Chrome sends them); `/url?q=` redirects are ordinary navigations and should work.
+- Button content is not vertically centred in a stretched `<button>` (Chromium centres it): the search magnifier sits at the top of its 48 px button.
+- Autocomplete dropdown was not exercised end to end after the Range fix (no live typing of suggestions in the harness).
+- The Android editor path (`MainActivity.startEditing`) was changed but could not be compiled or run here (no Android SDK, no emulator); review it on a device.
+- Selection is not modelled (`getSelection()` has no range unless a script adds one); Range works within one container for delete/extract/clone.

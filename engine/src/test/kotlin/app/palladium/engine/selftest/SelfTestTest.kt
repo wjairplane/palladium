@@ -28,6 +28,8 @@ class FakeHost : SelfTestHost {
     override fun scrollBy(px: Int): String { calls.add("scrollBy $px@$now"); return "scrolled $px" }
     override fun scrollToFraction(fraction: Double): String { calls.add("scrollTo %.2f@$now".format(java.util.Locale.US, fraction)); return "scrolled to $fraction" }
     override fun tapSelector(selectors: List<String>): String { calls.add("tap $selectors@$now"); if (failTap) error("boom"); return "tapped ${selectors.first()}" }
+    override fun typeText(selectors: List<String>, text: String): String { calls.add("type $selectors=$text@$now"); return "typed $text" }
+    override fun pressKey(key: String): String { calls.add("key $key@$now"); return "pressed $key" }
     override fun scriptsLive(): String { calls.add("live@$now"); return "scripts live: yes" }
 }
 
@@ -375,6 +377,17 @@ class ShippedPlanTest {
         assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
         // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
         assertTrue(mdn.actions.first().selectors().first().contains("navigation__button"))
-        assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check") } })
+        // the earlier steps stay in this order, the Google steps follow (typing, Enter, the first result, back, sign-in)
+        val labels = p.steps.map { it.label }
+        assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
+        assertTrue(labels[6].startsWith("MDN") && labels.drop(7).all { it.startsWith("Google") } && labels.size == 11)
+        val typing = p.steps.first { it.label.startsWith("Google: type") }
+        assertEquals(listOf("type", "key"), typing.actions.map { it.kind })
+        assertEquals("textarea[name=q]", typing.actions.first().selectors().single())
+        assertEquals("cat", typing.actions.first().str("text"))
+        val results = p.steps.first { it.url == "https://www.google.com/search?q=cat" }
+        assertEquals(listOf("tap-selector", "back"), results.actions.map { it.kind })
+        assertTrue(p.steps.all { it.check?.isNotBlank() == true })
+        assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })
     }
 }

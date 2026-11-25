@@ -63,7 +63,7 @@
   // ---------------------------------------------------------------- FormData
   class FormData {
     #e = [];
-    constructor() {}
+    constructor(form) { if (form !== undefined) for (const [k, v] of N.formEntries(form)) this.#e.push([k, v]); }
     append(k, v, fn) { this.#e.push([String(k), v instanceof Blob ? v : String(v), fn]); }
     set(k, v, fn) { k = String(k); const i = this.#e.findIndex((e) => e[0] === k); if (i < 0) this.append(k, v, fn); else { this.#e[i] = [k, v instanceof Blob ? v : String(v), fn]; this.#e = this.#e.filter((e, j) => j <= i || e[0] !== k); } }
     get(k) { const e = this.#e.find((x) => x[0] === String(k)); return e ? e[1] : null; }
@@ -333,5 +333,41 @@
     Object.defineProperty(g.crypto, 'subtle', { value: subtle, configurable: true, enumerable: true });
   }
 
+  // ---------------------------------------------------------------- MessageChannel / MessagePort / MessageEvent
+  // Same-realm only (no workers or frames): a message posted on one port is delivered to the other as a macrotask, in order.
+  // Schedulers (React's, Google's reCAPTCHA) use it as a "run soon" primitive.
+  if (!g.MessageEvent) {
+    class MessageEvent extends Event {
+      constructor(type, init = {}) { super(type, init); def(this, { data: init.data === undefined ? null : init.data, origin: init.origin || '', lastEventId: init.lastEventId || '', source: init.source || null, ports: init.ports || [] }); }
+    }
+    def(g, { MessageEvent });
+  }
+  class MessagePort extends EventTarget {
+    #other = null; #queue = []; #started = false; #closed = false; #onmessage = null;
+    constructor(key) { super(); if (key !== PORT_KEY) throw new TypeError('Illegal constructor'); }
+    get onmessage() { return this.#onmessage; }
+    set onmessage(f) { this.#onmessage = typeof f === 'function' ? f : null; if (this.#onmessage) this.start(); }
+    postMessage(data) {
+      const o = this.#other; if (!o || this.#closed) return;
+      let v = data; try { if (typeof g.structuredClone === 'function') v = g.structuredClone(data); } catch (e) { throw e; }
+      o._deliver(v);
+    }
+    _deliver(v) { this.#queue.push(v); if (this.#started) this.#flush(); }
+    _link(p) { this.#other = p; }
+    // dispatchEvent also runs the onmessage handler
+    #flush() { setTimeout(() => { const q = this.#queue; this.#queue = []; for (const v of q) { if (this.#closed) break; const ev = new g.MessageEvent('message', { data: v }); this.dispatchEvent(ev); } }, 0); }
+    start() { if (this.#started) return; this.#started = true; if (this.#queue.length) this.#flush(); }
+    close() { this.#closed = true; this.#queue = []; }
+  }
+  const PORT_KEY = {};
+  class MessageChannel {
+    constructor() {
+      const a = new MessagePort(PORT_KEY), b = new MessagePort(PORT_KEY);
+      a._link(b); b._link(a);
+      def(this, { port1: a, port2: b });
+    }
+  }
+
+  def(g, { MessagePort, MessageChannel });
   def(g, { DOMException, TextEncoder, TextDecoder, Blob, File, Headers, FormData, AbortSignal, AbortController, Request, Response, ProgressEvent, XMLHttpRequest, fetch: fetchImpl });
 })(globalThis);

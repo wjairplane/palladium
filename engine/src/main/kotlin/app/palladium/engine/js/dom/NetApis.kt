@@ -136,10 +136,17 @@ object NetApis {
                 throw typeError("Failed to fetch: the page is closing")
             Undefined
         }
+        // new FormData(form): the form's entries as a browser builds them (the submit button is not among them)
+        method(net, "formEntries", 1) { _, a, _ ->
+            val f = (a.arg(0) as? NodeObj)?.node as? app.palladium.engine.dom.Element
+            if (f == null || !f.isHtml("form")) throw typeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.")
+            newArray(app.palladium.engine.browser.Forms.dataSet(f, null).map { newArray(listOf(it.first, it.second)) })
+        }
         global.defineData("__net", net, PWC)
 
         val src = NetApis::class.java.getResourceAsStream("/app/palladium/net-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }
         if (src != null) isolate { evalScript(src, "net-prelude.js") }
+        NetApis::class.java.getResourceAsStream("/app/palladium/range-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }?.let { c -> isolate { evalScript(c, "range-prelude.js") } }
         NetApis::class.java.getResourceAsStream("/app/palladium/canvas-prelude.js")?.use { String(it.readBytes(), Charsets.UTF_8) }?.let { c -> isolate { evalScript(c, "canvas-prelude.js") } }
     }
 }

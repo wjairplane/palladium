@@ -274,6 +274,25 @@ class SelfTestController(
         return "no element matched $selectors"
     }
 
+    override fun typeText(selectors: List<String>, text: String): String {
+        val root = tab.page.doc.documentElement ?: return "no document"
+        val all = root.deepDescendants().toList()
+        for (sel in selectors) {
+            val el = find(all, sel) ?: continue
+            pageView.ensureVisible(el)
+            tab.typeInto(el, text)
+            return "typed '$text' into <${el.localName}${el.getAttribute("name")?.let { " name=$it" } ?: ""}> matching '$sel'"
+        }
+        return "no element matched $selectors"
+    }
+
+    override fun pressKey(key: String): String {
+        val f = tab.focused ?: return "skipped: no field has focus"
+        if (key != "Enter") return "skipped: only Enter is supported"
+        tab.pressEnter(f)
+        return "pressed Enter in <${f.localName}${f.getAttribute("name")?.let { " name=$it" } ?: ""}> (the key: and tap: lines follow in the log)"
+    }
+
     /** `text=Learn` (a button or link with exactly that text), `tag=name`, `part=name`, or a CSS selector matched against each element (shadow trees included). */
     private fun find(all: List<Element>, sel: String): Element? {
         if (sel.startsWith("text=")) { val t = sel.substring(5); return all.firstOrNull { (it.localName == "button" || it.localName == "a") && it.textContent.trim() == t } }

@@ -101,6 +101,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.onNavigate = { u, replace -> fromScript(p) { scriptLoad(p, u, replace) } }
         p.onUrlChange = { u, replace, state, fragment -> fromScript(p) { urlChanged(p, u, replace, state, fragment) } }
         p.onHistoryGo = { n -> fromScript(p) { go(n) } }
+        p.onSubmit = { f, s -> fromScript(p) { performSubmit(f, s) } }
+        p.onActivate = { n -> fromScript(p) { scriptActivation = true; try { activate(n) } finally { scriptActivation = false } } }
     }
 
     /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
@@ -245,6 +247,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 prof = null
                 listener?.onLoadFinished(this)
                 listener?.onInvalidate(this)
+                scheduleMetaRefresh(p, gen)
                 val frag = resp.url.substringAfter('#', "")
                 if (frag.isNotEmpty()) scrollToFragment(frag)
                 else history.getOrNull(index)?.let { if (it.scrollY > 0 && !addHistory) listener?.onScrollTo(this, it.scrollY) }
@@ -272,6 +275,21 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
         }
+    }
+
+    private val refreshTimer by lazy { java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } } }
+
+    /**
+     * `<meta http-equiv=refresh content="N; url=...">`: after N seconds the tab loads that URL (as a replacement of the entry when N is 1 or less), unless the
+     * user went elsewhere meanwhile. Google answers a script-less client this way (the `<noscript>` of its results page). A refresh without a URL is ignored.
+     */
+    private fun scheduleMetaRefresh(p: Page, gen: Int) {
+        val m = p.doc.documentElement?.descendants()?.firstOrNull { it.isHtml("meta") && it.getAttribute("http-equiv")?.trim()?.lowercase() == "refresh" && it.hasAttribute("content") } ?: return
+        val r = parseMetaRefresh(m.getAttribute("content") ?: return) ?: return
+        val abs = UrlUtil.resolve(p.doc.url, r.second)
+        if (abs.startsWith("javascript:", ignoreCase = true)) return
+        platform.log("meta refresh: to $abs in ${r.first} s")
+        try { refreshTimer.schedule({ fromScript(p) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = p.url) } }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: java.util.concurrent.RejectedExecutionException) {}
     }
 
     /**
@@ -321,7 +339,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     // ------------------------------------------------------------------ interaction
-    var focused: Element? = null
+    /** The focused element (`document.activeElement`); lives on the document so that page scripts' `focus()`/`blur()` and taps agree. */
+    var focused: Element?
+        get() = page.doc.focusedElement?.takeIf { it.isConnected }
+        set(v) { page.doc.focusedElement = v }
 
     /**
      * Handle a tap on [node] without waiting for page scripts: they get the click first, and its default action (follow a link,
@@ -393,7 +414,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     }
                     n.isHtml("label") -> { label = n }
                     n.isHtml("input") -> return activateInput(n)
-                    n.isHtml("textarea") -> { defaultNote = "focus text area"; focus(n); return true }
+                    n.isHtml("textarea") -> { defaultNote = "focus text area"; if (!scriptActivation) focus(n); return true }
                     n.isHtml("select") -> { defaultNote = "select"; if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
                     n.isHtml("button") -> {
                         defaultNote = "button"
@@ -438,29 +459,103 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             "submit", "image" -> Forms.formOf(e)?.let { submit(it, e) }
             "reset" -> Forms.formOf(e)?.let { Forms.reset(it); invalidate() }
             "button", "hidden", "file", "range", "color" -> {}
-            else -> focus(e)
+            else -> if (!scriptActivation) focus(e)
         }
         return true
     }
 
+    /** True while [activate] runs for a script's `click()`: it must not open the keyboard (browsers focus only on a user's tap). */
+    private var scriptActivation = false
+
+    /** The focused text field's value when it got focus, for the `change` event when it loses focus. */
+    private var valueAtFocus: Pair<Element, String>? = null
+
     fun focus(e: Element?) {
-        focused = e
+        val old = page.doc.focusedElement
+        page.doc.focusedElement = e
         listener?.onFocusInput(this, e)
         invalidate()
+        if (old !== e) {
+            old?.let { fireChange(it) }
+            valueAtFocus = if (e != null && e.isHtml("input", "textarea")) e to Forms.value(e) else null
+            val p = page
+            p.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e); false }
+        }
+    }
+
+    /** `change` for a text field whose value differs from when it got focus (on losing focus or Enter). */
+    private fun fireChange(e: Element) {
+        val v = valueAtFocus ?: return
+        if (v.first !== e) return
+        val now = Forms.value(e)
+        valueAtFocus = e to now
+        if (now != v.second) page.dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e); false }
     }
 
     fun setValue(e: Element, v: String) { e.formValue = v; invalidate() }
 
-    /** Implicit submission (Enter in a text field). */
-    fun submitFrom(e: Element) {
-        val form = Forms.formOf(e) ?: return
-        val submitter = Forms.controls(form).firstOrNull { (it.isHtml("button") && (it.getAttribute("type") ?: "submit").lowercase() == "submit") || (it.isHtml("input") && Forms.inputType(it) in setOf("submit", "image")) }
-        submit(form, submitter)
+    /** The user changed [e]'s text to [text] (typing, deleting, pasting): the value follows and the page gets an `input` event. */
+    fun userInput(e: Element, text: String, inputType: String = "insertText", data: String? = null) {
+        if (e.formValue == text || (e.formValue == null && Forms.value(e) == text)) return
+        e.formValue = text
+        e.document?.formStateChanged(e, looks = true)
+        invalidate()
+        page.dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data); false }
     }
 
+    /**
+     * A key the user pressed in [e] ([key] "Enter", ...): `keydown` and `keypress` go to the page, and [done] (on the tab's thread) gets true if a
+     * listener prevented them; then `keyup` follows. A page without scripts answers false at once.
+     */
+    fun pressKey(e: Element, key: String, code: String, keyCode: Int, done: (prevented: Boolean) -> Unit) {
+        val p = page
+        p.dispatchAsync("key handler", true, null, { prevented ->
+            fromScript(p) { done(prevented); p.dispatchAsync("key handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.key("keyup", e, key, code, keyCode); false } }
+        }, INPUT_QUEUE_MS) { h -> val d = h.hub.key("keydown", e, key, code, keyCode); val k = if (key == "Enter") h.hub.key("keypress", e, key, code, keyCode) else false; d || k }
+    }
+
+    /**
+     * Enter in the focused field [e]: the page sees the key first; unless it prevented it, a text field submits its form (as a click on the form's
+     * submit button) and a text area gets a line break from [newline]. Also what the self-test's `key` action does.
+     */
+    fun pressEnter(e: Element, newline: (() -> Unit)? = null) {
+        pressKey(e, "Enter", "Enter", 13) { prevented ->
+            if (!prevented) {
+                if (e.isHtml("textarea")) newline?.invoke() else { fireChange(e); submitFrom(e) }
+            }
+        }
+    }
+
+    /** Typing without a keyboard (the self-test): focus [e] (events, no editor) and set its text, as if typed. */
+    fun typeInto(e: Element, text: String) {
+        val old = page.doc.focusedElement
+        if (old !== e) { old?.let { fireChange(it) }; page.doc.focusedElement = e; valueAtFocus = e to Forms.value(e); page.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e); false } }
+        userInput(e, text, "insertText", text)
+    }
+
+    /** Implicit submission (Enter in a text field): a click on the form's default button if it has one, else the form is submitted when it has a single text field. */
+    fun submitFrom(e: Element) {
+        val form = Forms.formOf(e) ?: return
+        val controls = Forms.controls(form)
+        val button = controls.firstOrNull { (it.isHtml("button") && (it.getAttribute("type") ?: "submit").lowercase() == "submit") || (it.isHtml("input") && Forms.inputType(it) in setOf("submit", "image")) }
+        if (button != null) { if (!button.hasAttribute("disabled")) click(button, "[enter in field]") }
+        else if (controls.count { it.isHtml("input") && Forms.inputType(it) in setOf("text", "search", "email", "url", "tel", "password", "number") } <= 1) submit(form, null)
+    }
+
+    /** The user submitted [form] (a tap on a submit button): constraint validation, then the page's `submit` event, and unless it was cancelled the form is sent. */
     fun submit(form: Element, submitter: Element?) {
+        val p = page
+        if (!form.hasAttribute("novalidate") && submitter?.hasAttribute("formnovalidate") != true) {
+            val bad = app.palladium.engine.js.dom.FormApis.invalidControls(form)
+            if (bad.isNotEmpty()) { platform.log("form: not submitted, ${bad.size} required field(s) empty"); focus(bad.first()); return }
+        }
+        p.dispatchAsync("submit handler", true, null, { prevented -> fromScript(p) { if (!prevented) performSubmit(form, submitter) else platform.log("form: submit event cancelled by the page") } }) { h -> !h.hub.submit(form, submitter) }
+    }
+
+    /** Send [form] (no `submit` event: that was fired already, or this is `form.submit()`). */
+    private fun performSubmit(form: Element, submitter: Element?) {
         val s = Forms.submission(form, submitter, page.doc.url) ?: return
-        focus(null)
+        if (focused != null) focus(null)
         if (s.target == "_blank") { listener?.onOpenInNewTab(this, s.url); return }
         load(s.url, s.method, s.body, s.contentType, referrer = page.url)
     }
@@ -471,7 +566,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
     fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
-    private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
+    private companion object {
+        /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L
+        private val REFRESH = Regex("""^\s*(\d+(?:\.\d*)?|\.\d+)\s*[;,]\s*(?:url\s*=\s*)?(['"]?)(.*?)\2\s*$""", RegexOption.IGNORE_CASE)
+        /** (delay in seconds, url) of a refresh `content` value, or null if it has no URL. */
+        fun parseMetaRefresh(content: String): Pair<Double, String>? { val m = REFRESH.find(content.trim()) ?: return null; val u = m.groupValues[3].trim(); return if (u.isEmpty()) null else (m.groupValues[1].toDoubleOrNull() ?: return null) to u }
+        /** How long typing, keys and focus changes wait for a busy page before they are dropped (a tap is dropped after 300 ms; a typed letter must not be). */ const val INPUT_QUEUE_MS = 20_000L
+    }
 }
 
 private val SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
