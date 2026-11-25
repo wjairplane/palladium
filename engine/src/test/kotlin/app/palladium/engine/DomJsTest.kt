@@ -152,7 +152,7 @@ class DomJsTest {
             console.log(c.checked); c.checked = true; console.log(c.checked, c.matches(':checked'));
             console.log(t.value); t.value = 'b'; console.log(t.value, t.getAttribute('value'));
         """)
-        assertEquals(listOf("http://www.w3.org/2000/svg svg DIV [object HTMLElement] [object SVGElement]", "false", "true true", "a", "b a"), o)
+        assertEquals(listOf("http://www.w3.org/2000/svg svg DIV [object HTMLDivElement] [object SVGElement]", "false", "true true", "a", "b a"), o)
     }
 
     @Test fun selectOptionsAndEqualNode() {

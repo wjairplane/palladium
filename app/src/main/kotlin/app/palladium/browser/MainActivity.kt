@@ -67,6 +67,9 @@ class MainActivity : Activity(), TabListener {
     /** The Android release as a three-part version (`14` -> `14.0.0`), for `Sec-CH-UA-Platform-Version`. */
     private fun devicePlatformVersion(): String = android.os.Build.VERSION.RELEASE.let { r -> r + ".0".repeat(maxOf(0, 2 - r.count { it == '.' })) }
     /** `Accept-Language` from the device's language list (`ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7`); `navigator.languages` reads the same. */
+    /** The msg/emsg, line and script of a page's jserror beacon URL. */
+    private fun selfTestReport(u: String): String = u.substringAfter('?', "").split('&').filter { it.substringBefore('=') in setOf("msg", "emsg", "line", "script", "srcpg") }.joinToString(" ") { k -> k.substringBefore('=') + "=" + try { java.net.URLDecoder.decode(k.substringAfter('='), "UTF-8").take(300) } catch (e: Exception) { k.substringAfter('=').take(300) } }
+
     private fun deviceAcceptLanguage(): String { val l = resources.configuration.locales; return HttpClient.acceptLanguageFor((0 until l.size()).map { l.get(it).toLanguageTag() }) }
     private val main = Handler(Looper.getMainLooper())
 
@@ -128,7 +131,11 @@ class MainActivity : Activity(), TabListener {
                     { outcome, zip -> selfTest = null; http.trace = null; pendingSelfTest = Pair(outcome, zip); if (onScreen) showSelfTestResult() })
                 selfTest = c
                 // the request headers Google's servers get from us (cookie names only, never values), in the step logs
-                http.trace = { u, l -> if (u.substringAfter("://").substringBefore('/').contains("google")) platform.log("net: $l") }
+                http.trace = { u, l ->
+                    if (u.substringAfter("://").substringBefore('/').contains("google")) platform.log("net: $l")
+                    // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
+                    if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
+                }
                 c.start()
             }
             .setNegativeButton("Cancel", null).show()
