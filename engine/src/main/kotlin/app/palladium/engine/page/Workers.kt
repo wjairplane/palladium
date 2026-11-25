@@ -148,7 +148,7 @@ internal class WorkerRunner(
 
     private val taskBudget get() = (page.scriptBudgetMs / (if (page.thirdParty) 4 else 2)).coerceAtLeast(1L)
     private val scriptBudget get() = (page.scriptBudgetMs / (if (page.thirdParty) 2 else 1)).coerceAtLeast(1L)
-    private fun log(s: String) = page.platform.log("workers: #$id $s")
+    private fun log(s: String) { if (TRACE) System.err.println("DEBUG " + (System.currentTimeMillis() % 1000000) + " workers #$id $s"); page.platform.log("workers: #$id $s") }
 
     // ------------------------------------------------------------------ start
     /** Makes the realm and starts fetching the script. Script thread (the creating page's task). */
@@ -277,6 +277,7 @@ internal class WorkerRunner(
     }
 
     private fun console(line: String) {
+        if (TRACE) System.err.println("DEBUG " + (System.currentTimeMillis() % 1000000) + " console: " + line.take(300))
         if (++consoleLines > WorkerLimits.MAX_CONSOLE_LINES) { if (consoleLines == WorkerLimits.MAX_CONSOLE_LINES + 1) log("console: (more console output not shown)"); return }
         page.platform.log("console: [worker #$id] " + if (line.length > 1500) line.take(1500) + "..." else line)
     }
@@ -308,6 +309,7 @@ internal class WorkerRunner(
         val cloned = StructuredClone(from, realm).clone(data)
         val ports = Ports.finishTransfer(from, realm, transfer)
         msgIn++
+        if (TRACE) log("<- " + traceOf(realm, cloned))
         val task = { dispatchMessage(cloned, ports) }
         if (!ready) { if (early.size >= WorkerLimits.MAX_EARLY) { terminate("too many messages before its script ran"); return }; early.add(task) }
         else post("message", taskBudget, task)
@@ -331,6 +333,7 @@ internal class WorkerRunner(
         val cloned = StructuredClone(realm, parentRealm).clone(data)
         val ports = Ports.finishTransfer(realm, parentRealm, transfer)
         msgOut++
+        if (TRACE) log("-> " + traceOf(parentRealm, cloned))
         toParent(arrayOf("message", cloned, parentRealm.newArray(ports)))
     }
 
@@ -526,7 +529,11 @@ internal class WorkerRunner(
     }
     private fun terminateSoon(reason: String) { try { executor.execute { terminate(reason) } } catch (e: RejectedExecutionException) { terminate(reason) } }
 
+    private fun traceOf(realm: Realm, v: Any?): String = try { (JsonBuiltins.stringify(realm, v, Undefined, Undefined) as? String ?: "undefined").let { if (it.length > 600) it.take(600) + "..." else it } } catch (e: Throwable) { "(not JSON: ${e.javaClass.simpleName})" }
+
     companion object {
+        /** `-Dpalladium.workers.trace`: every message in and out is logged (diagnostics on the desktop). */
+        val TRACE = System.getProperty("palladium.workers.trace") != null
         /** What a worker's global keeps of everything the page's Web APIs installed (the rest is window-only). */
         val KEEP = setOf(
             "EventTarget", "Event", "CustomEvent", "ErrorEvent", "PromiseRejectionEvent", "MessageEvent", "DOMException", "TextEncoder", "TextDecoder",

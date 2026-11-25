@@ -16,6 +16,8 @@ interface WindowTarget {
     /** `window.length` and `window[i]`: the child frames of the document shown now. */
     fun childCount(): Int
     fun childWindow(i: Int): Any?
+    /** `window.frames["name"]`: the child frame whose iframe has this `name` (named access works across origins too). */
+    fun childWindowNamed(name: String): Any? = null
     /** `window.parent` and `window.top` as [viewer] sees them. */
     fun parentFor(viewer: Realm?): Any?
     fun topFor(viewer: Realm?): Any?
@@ -63,7 +65,7 @@ class WindowProxy(val target: WindowTarget) : JSObject(null) {
             "opener" -> JSNull
             "focus", "blur", "close" -> noop(r, key)
             "then" -> Undefined
-            else -> { val i = JS.arrayIndex(key); if (i >= 0 && i < target.childCount()) target.childWindow(i.toInt()) ?: Undefined else denied(key) }
+            else -> { val i = JS.arrayIndex(key); if (i >= 0 && i < target.childCount()) target.childWindow(i.toInt()) ?: Undefined else target.childWindowNamed(key) ?: denied(key) }
         }
     }
     private val noops = HashMap<String, JSObject>()
@@ -94,7 +96,7 @@ class WindowProxy(val target: WindowTarget) : JSObject(null) {
         val g = targetGlobal() ?: return Undefined
         val v = g.get(key, g)
         // window[0] and window.frames[1]: the child frames
-        if (v === Undefined && key is String) { val i = JS.arrayIndex(key); if (i >= 0 && i < target.childCount()) return target.childWindow(i.toInt()) ?: Undefined }
+        if (v === Undefined && key is String) { val i = JS.arrayIndex(key); if (i >= 0 && i < target.childCount()) return target.childWindow(i.toInt()) ?: Undefined; target.childWindowNamed(key)?.let { return it } }
         return v
     }
     override fun set(key: Any, value: Any?, receiver: Any?): Boolean {
@@ -106,12 +108,12 @@ class WindowProxy(val target: WindowTarget) : JSObject(null) {
         return g.set(key, value, g)
     }
     override fun hasProperty(key: Any): Boolean {
-        if (!allowed()) return isCrossKey(key) && (key !is String || JS.arrayIndex(key) < 0 || JS.arrayIndex(key) < target.childCount())
+        if (!allowed()) return (isCrossKey(key) && (key !is String || JS.arrayIndex(key) < 0 || JS.arrayIndex(key) < target.childCount())) || (key is String && target.childWindowNamed(key) != null)
         return targetGlobal()?.hasProperty(key) ?: false
     }
     override fun getOwnProperty(key: Any): Prop? {
         if (!allowed()) {
-            if (!isCrossKey(key)) denied(key)
+            if (!isCrossKey(key)) { val named = if (key is String) target.childWindowNamed(key) else null; if (named != null) return Prop(named, PC); denied(key) }
             val v = crossGet(key)
             return Prop(v, if (key == "location") PC else PC)
         }

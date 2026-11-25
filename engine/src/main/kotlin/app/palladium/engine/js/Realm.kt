@@ -9,6 +9,26 @@ class PromiseCapability(val promise: JSObject, val resolveFn: Any?, val rejectFn
 
 fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 
+/**
+ * The well-known symbols, one set for every realm as in the specification: an array made in a frame or a worker must stay iterable (and a
+ * `toStringTag` or `hasInstance` hook must keep working) when another realm's code uses it.
+ */
+object WellKnownSymbols {
+    @JvmField val iterator = JSSymbol("Symbol.iterator")
+    @JvmField val asyncIterator = JSSymbol("Symbol.asyncIterator")
+    @JvmField val hasInstance = JSSymbol("Symbol.hasInstance")
+    @JvmField val toPrimitive = JSSymbol("Symbol.toPrimitive")
+    @JvmField val toStringTag = JSSymbol("Symbol.toStringTag")
+    @JvmField val unscopables = JSSymbol("Symbol.unscopables")
+    @JvmField val species = JSSymbol("Symbol.species")
+    @JvmField val isConcatSpreadable = JSSymbol("Symbol.isConcatSpreadable")
+    @JvmField val match = JSSymbol("Symbol.match")
+    @JvmField val matchAll = JSSymbol("Symbol.matchAll")
+    @JvmField val replace = JSSymbol("Symbol.replace")
+    @JvmField val search = JSSymbol("Symbol.search")
+    @JvmField val split = JSSymbol("Symbol.split")
+}
+
 /** A JavaScript realm: global object, intrinsics, job queue. */
 class Realm {
     companion object {
@@ -66,19 +86,19 @@ class Realm {
     val globalLex = HashMap<String, Array<Any?>>()   // name -> [value, isConst]
 
     // well-known symbols
-    val symIterator = JSSymbol("Symbol.iterator")
-    val symAsyncIterator = JSSymbol("Symbol.asyncIterator")
-    val symHasInstance = JSSymbol("Symbol.hasInstance")
-    val symToPrimitive = JSSymbol("Symbol.toPrimitive")
-    val symToStringTag = JSSymbol("Symbol.toStringTag")
-    val symUnscopables = JSSymbol("Symbol.unscopables")
-    val symSpecies = JSSymbol("Symbol.species")
-    val symIsConcatSpreadable = JSSymbol("Symbol.isConcatSpreadable")
-    val symMatch = JSSymbol("Symbol.match")
-    val symMatchAll = JSSymbol("Symbol.matchAll")
-    val symReplace = JSSymbol("Symbol.replace")
-    val symSearch = JSSymbol("Symbol.search")
-    val symSplit = JSSymbol("Symbol.split")
+    val symIterator = WellKnownSymbols.iterator
+    val symAsyncIterator = WellKnownSymbols.asyncIterator
+    val symHasInstance = WellKnownSymbols.hasInstance
+    val symToPrimitive = WellKnownSymbols.toPrimitive
+    val symToStringTag = WellKnownSymbols.toStringTag
+    val symUnscopables = WellKnownSymbols.unscopables
+    val symSpecies = WellKnownSymbols.species
+    val symIsConcatSpreadable = WellKnownSymbols.isConcatSpreadable
+    val symMatch = WellKnownSymbols.match
+    val symMatchAll = WellKnownSymbols.matchAll
+    val symReplace = WellKnownSymbols.replace
+    val symSearch = WellKnownSymbols.search
+    val symSplit = WellKnownSymbols.split
     val symbolRegistry = HashMap<String, JSSymbol>()
 
     lateinit var evalFn: JSObject

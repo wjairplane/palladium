@@ -162,6 +162,7 @@ abstract class WindowContext : WindowTarget {
     }
     override fun childCount(): Int = current()?.frames?.size ?: 0
     override fun childWindow(i: Int): Any? = current()?.frames?.get(i)?.windowObject()
+    override fun childWindowNamed(name: String): Any? { val fs = current()?.frames ?: return null; for (i in 0 until fs.size) { val c = fs[i]; if (c != null && !c.blocked && name.isNotEmpty() && c.element.getAttribute("name") == name) return c.windowObject() }; return null }
     override fun postMessageFrom(caller: Realm, data: Any?, targetOrigin: String, transfer: List<Any?>) { current()?.postMessage(caller, data, targetOrigin, transfer) }
 }
 

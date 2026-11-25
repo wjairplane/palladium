@@ -400,4 +400,25 @@ class IframeTest {
         eval(frame(p, 1), "window.go()")   // a sandbox without allow-top-navigation has an opaque origin: another origin, and no tap
         assertEquals(1, navs.size)
     }
+
+    @Test fun framesAreReachedByTheirIframeName() {
+        pages["/main"] = "<!doctype html><body><iframe name=\"a-one\" src=/child></iframe><iframe name=\"b-two\" src=\"$cross/child2\"></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><body><script>var who = 'child';</script>"
+        pages["/child2"] = "<!doctype html><body><script>var who = 'cross';</script>"
+        val p = open("/main")
+        assertEquals("child true true", eval(p, "out = [window.frames['a-one'].who, window['a-one'] === frames[0], window.frames['a-one'] === document.getElementsByName('a-one')[0].contentWindow].join(' ')"))
+        // across origins the name still leads to the frame (its window offers only postMessage and a few names)
+        assertEquals("function true SecurityError", eval(p, "var w = window.frames['b-two']; var e = ''; try { w.who } catch (x) { e = x.name }; out = [typeof w.postMessage, w === frames[1], e].join(' ')"))
+        // from inside a frame: the sibling by name through the parent
+        assertEquals("function", eval(frame(p), "out = typeof window.parent.frames['b-two'].postMessage"))
+        assertEquals("undefined", eval(p, "out = typeof window.frames['nope']"))
+    }
+
+    @Test fun arraysAndIteratorsOfAnotherWindowStayIterable() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>var arr = [1, 2, 3]; var m = new Map([[1, 'a']]); function* gen() { yield 7; yield 8; }</script>"
+        pages["/child"] = "<!doctype html><body><script>1</script>"
+        val p = open("/main")
+        assertEquals("1,2,3 1:a 7,8 3", eval(frame(p), "var t = parent; var o = []; for (var x of t.arr) o.push(x); var ks = []; for (var e of t.m) ks.push(e[0] + ':' + e[1]); out = o + ' ' + ks + ' ' + [...t.gen()] + ' ' + Array.from(t.arr).length"))
+        assertEquals("true", eval(frame(p), "out = String(Symbol.iterator === parent.Symbol.iterator)"))
+    }
 }

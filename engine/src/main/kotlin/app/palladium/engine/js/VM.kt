@@ -331,9 +331,10 @@ class VM(val realm: Realm) {
                 Op.DUP2 -> { val a = f.stack[f.sp - 2]; val b = f.stack[f.sp - 1]; f.push(a); f.push(b) }
                 Op.SWAP -> { val s = f.stack; val t = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = t }
                 Op.OVER -> f.push(f.stack[f.sp - 2])
-                Op.LOAD_REG -> { val v = regs[code[pc++]]; f.push(v) }
+                Op.LOAD_REG -> { val v = regs[code[pc++]]; f.push(if (v is StrAcc) v.flat() else v) }
+                Op.APPEND_REG -> { val r = code[pc++]; val b = f.stack[--f.sp]; f.pc = pc; regs[r] = StrAcc.append(regs[r], b) }
                 Op.STORE_REG -> regs[code[pc++]] = f.stack[--f.sp]
-                Op.LOAD_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(v) }
+                Op.LOAD_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) }; f.push(if (v is StrAcc) v.flat() else v) }
                 Op.LOAD_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; val v = s.slots[code[pc++]]; f.push(v) }
                 Op.STORE_SCOPE -> { var s = f.scope!!; var h = code[pc++]; while (h-- > 0) s = s.parent!!; s.slots[code[pc++]] = f.stack[--f.sp] }
                 Op.LOAD_GLOBAL -> { f.pc = pc + 1; f.push(realm.getGlobal(consts[code[pc++]] as String, false)) }
@@ -344,9 +345,9 @@ class VM(val realm: Realm) {
                 Op.GET_PROP -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic) }
                 Op.GET_METHOD -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic); f.push(o) }
                 Op.ARG_REG -> { val i = code[pc]; regs[code[pc + 1]] = if (i < f.argc) f.args[i] else Undefined; pc += 2 }
-                Op.LOAD_REG2 -> { val a = regs[code[pc]]; val b = regs[code[pc + 1]]; pc += 2; f.push(a); f.push(b) }
-                Op.GET_PROP_REG -> { val o = regs[code[pc]]; val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
-                Op.GET_METHOD_REG -> { val o = regs[code[pc]]; val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
+                Op.LOAD_REG2 -> { val a = StrAcc.rv(regs[code[pc]]); val b = StrAcc.rv(regs[code[pc + 1]]); pc += 2; f.push(a); f.push(b) }
+                Op.GET_PROP_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
+                Op.GET_METHOD_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
                 Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a < b else cmpSlow(Op.LT, a, b, f, pc))) pc = t }
                 Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a > b else cmpSlow(Op.GT, a, b, f, pc))) pc = t }
                 Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a <= b else cmpSlow(Op.LE, a, b, f, pc))) pc = t }

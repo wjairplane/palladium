@@ -323,7 +323,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c.line(s)
         an.subBlocks[s]?.let { b -> blockStatement(b, resultReg); return }
         when (s) {
-            is ExprStmt -> { expr(s.expr); if (resultReg >= 0) c.emit(Op.STORE_REG, resultReg) else c.emit(Op.POP) }
+            is ExprStmt -> { if (resultReg >= 0 || !tryAppendStmt(s.expr)) { expr(s.expr); if (resultReg >= 0) c.emit(Op.STORE_REG, resultReg) else c.emit(Op.POP) } }
             is VarDecl -> varDecl(s)
             is FuncDecl -> annexBFunction(s)
             is ClassDecl -> { classDef(s.cls); storeBinding(s.cls.name!!, c.scope, init = true) }
@@ -901,6 +901,36 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             c.emit(Op.SET_SUPER, nm)
         }
         c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
+    }
+
+    /**
+     * `x += value;` as a statement, where x is a `var`, `let` or parameter that lives in a register: APPEND_REG keeps a long string as a builder in
+     * that register (see [StrAcc]) so that building a string piece by piece is linear. Only when [value] cannot assign (so reading x after it, as the
+     * op does, is the same as reading it before) and cannot run code that sees x (no closure captured it).
+     */
+    private fun tryAppendStmt(e: Node): Boolean {
+        if (e !is Assign || e.op != "+=" || e.target !is Ident) return false
+        val id = e.target
+        val r = resolution(id)
+        val v = r.v ?: return false
+        if (r.kind != 0 || v.captured || (v.kind != "var" && v.kind != "let" && v.kind != "param") || !cannotAssign(e.value)) return false
+        if (v.lexical) c.emit(Op.CHECK_REG_TDZ, v.slot, c.const(id.name))
+        expr(e.value)
+        c.emit(Op.APPEND_REG, v.slot)
+        return true
+    }
+    /** An expression made only of reads, calls, operators and literals (a call cannot assign an uncaptured local; a direct `eval` makes the variable captured). */
+    private fun cannotAssign(n: Node?): Boolean = when (n) {
+        null -> true
+        is Ident, is NumLit, is StrLit, is BoolLit, is NullLit, is ThisExpr -> true
+        is TemplateLit -> n.exprs.all { cannotAssign(it) }
+        is Member -> cannotAssign(n.obj) && (!n.computed || cannotAssign(n.prop))
+        is Call -> cannotAssign(n.callee) && n.args.all { cannotAssign(it) }
+        is Binary -> cannotAssign(n.left) && cannotAssign(n.right)
+        is Logical -> cannotAssign(n.left) && cannotAssign(n.right)
+        is Unary -> n.op != "delete" && cannotAssign(n.arg)
+        is Cond -> cannotAssign(n.test) && cannotAssign(n.cons) && cannotAssign(n.alt)
+        else -> false
     }
 
     private fun binOp(op: String): Int = when (op) {

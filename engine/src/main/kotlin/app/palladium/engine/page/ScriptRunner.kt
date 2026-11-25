@@ -1302,6 +1302,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
     }
 
     private var indexedFrames = 0
+    private val namedFrames = HashSet<String>()
     /** `window[0]`, `window[1]`...: the child frames' windows, as accessor properties that follow the frame list. Under the frame tree's monitor (the realm belongs to the script thread). */
     internal fun syncFrameIndices() {
         synchronized(page.monitor) {
@@ -1310,6 +1311,14 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             for (i in indexedFrames until n) r.global.defineAccessor(i.toString(), r.native("get $i", 0) { _, _, _ -> page.frames[i]?.takeIf { !it.blocked }?.windowObject() ?: Undefined }, Undefined, PC)
             for (i in n until indexedFrames) r.global.delete(i.toString())
             indexedFrames = n
+            // `window["frame-name"]`: named access to the child frames (an own property of the window wins, as on the web)
+            for (nm in namedFrames.toList()) { val pr = r.global.getOwnProperty(nm); if (pr != null && pr.isAccessor && page.frames.let { fs -> (0 until fs.size).none { fs[it]?.element?.getAttribute("name") == nm } }) { r.global.delete(nm); namedFrames.remove(nm) } }
+            for (i in 0 until n) {
+                val nm = page.frames[i]?.element?.getAttribute("name")?.takeIf { it.isNotEmpty() && JS.arrayIndex(it) < 0 } ?: continue
+                if (nm in namedFrames || r.global.hasOwn(nm)) continue
+                namedFrames.add(nm)
+                r.global.defineAccessor(nm, r.native("get $nm", 0) { _, _, _ -> (0 until page.frames.size).firstNotNullOfOrNull { j -> page.frames[j]?.takeIf { !it.blocked && it.element.getAttribute("name") == nm }?.windowObject() } ?: Undefined }, r.native("set $nm", 1) { _, a, _ -> r.global.defineData(nm, a.arg(0), PWEC); Undefined }, PC or PE)
+            }
         }
     }
 
