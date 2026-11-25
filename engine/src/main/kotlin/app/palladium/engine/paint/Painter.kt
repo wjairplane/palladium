@@ -61,6 +61,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         // canvas background
         val rootStyle = root.style
         var bgColor = rootStyle.backgroundColor
+        // a frame's canvas is transparent: the UA's white `canvas` background of the root is not painted, and a body's background still propagates to the canvas
+        if (opts.transparent && bgColor == Color.WHITE && rootStyle.backgrounds.isEmpty()) bgColor = Color.TRANSPARENT
         var bgBox: Box = root
         if (bgColor == Color.TRANSPARENT && rootStyle.backgrounds.isEmpty()) {
             val body = root.children.firstOrNull { (it.element)?.isHtml("body") == true }

@@ -389,7 +389,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
             val sibling = page.frames.takeIf { it.size > 0 || page.parentPage != null }?.let { siblingBudgets(r, minOf(ms, remaining)) }
             val prevExtender = r.extender
-            r.extender = if (page.liveScripts && Page.extendLongTasks && what != "click handler") extender(t0) else null
+            r.extender = if (page.liveScripts && Page.extendLongTasks && !page.thirdParty && what != "click handler") extender(t0) else null
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
             // how long, and how much of it was layouts the script forced: tells a slow loop from one that asks for layout again and again

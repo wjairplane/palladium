@@ -40,6 +40,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** The origin of this document, `scheme://host[:port]` or "null". */
     fun origin(): String = originOverride ?: FrameSet.originOfUrl(url)
     override fun originText(): String = origin()
+    /** A frame of another origin than the page around it (ads, widgets): its scripts get half the time budget and are never extended, so one cannot hold the shared script thread for long. */
+    @JvmField var thirdParty = false
     /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
     @JvmField var frameName = ""
     internal fun scriptRunner(): ScriptRunner? = scripts

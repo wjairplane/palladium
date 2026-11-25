@@ -336,6 +336,8 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         p.referrer = host.url
         p.profiling = false
         p.originOverride = when { opaqueOrigin -> "null"; inherit -> host.origin(); else -> null }
+        p.thirdParty = (p.originOverride ?: FrameSet.originOfUrl(url)) != host.topPage.origin()
+        if (p.thirdParty) p.scriptBudgetMs = maxOf(500L, host.scriptBudgetMs / 2)
         p.frameName = element.getAttribute("name") ?: ""
         p.scriptsVisible = host.scriptsVisible
         p.onInvalidate = { host.frameInvalidated() }

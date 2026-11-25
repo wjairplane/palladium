@@ -233,8 +233,10 @@ internal fun LayoutEngine.layoutTableBox(box: BlockBox, cbW: Double, bfc: FloatC
     val hSpec = s.height
     val gridBase = rowH.sum() + spV * (nRows + 1)
     var totalH = gridBase
-    if (hSpec is Len.Abs && hSpec.pct == 0.0) {
-        val want = (if (s.borderBoxSizing) hSpec.px - extraV else hSpec.px) - (topCaps + bottomCaps).sumOf { it.h + it.mt + it.mb }
+    // a percentage height counts when the parent's height is definite (reCAPTCHA's `display: table; height: 100%` centres its cell in the frame)
+    val hPx: Double? = if (hSpec is Len.Abs && hSpec.pct == 0.0) hSpec.px else if (hSpec is Len.Abs && hSpec.pct > 0.0) definitePercentBase(box)?.let { hSpec.resolve(it) } else null
+    if (hPx != null) {
+        val want = (if (s.borderBoxSizing) hPx - extraV else hPx) - (topCaps + bottomCaps).sumOf { it.h + it.mt + it.mb }
         if (want > totalH && nRows > 0) { val d = (want - totalH) / nRows; for (i in 0 until nRows) rowH[i] += d; totalH = want }
     }
     // row positions

@@ -161,11 +161,20 @@ object LoadProfile {
                     val typed = if (sel.startsWith("type:")) sel.substring(5).substringAfter('|') else null
                     val sel1 = if (sel.startsWith("type:")) sel.substring(5).substringBefore('|') else sel
                     val nth = sel1.substringAfterLast('#', "").toIntOrNull(); val sel2 = if (nth != null) sel1.substringBeforeLast('#') else sel1
-                    val el = tab.page.doc.documentElement?.deepDescendants()?.filter { e ->
-                        when { sel2.startsWith("tag=") -> e.localName == sel2.substring(4); sel2.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel2.substring(5))
-                            sel2.startsWith("text=") -> (e.localName == "button" || e.localName == "a") && e.textContent.trim() == sel2.substring(5)
-                            sel2.startsWith("name=") -> e.getAttribute("name") == sel2.substring(5)
-                            else -> (e.getAttribute("class") ?: "").contains(sel2) } }?.toList()?.getOrNull(nth ?: 0)
+                    // `<iframe selector> >>> <selector>`: the element is looked for in the document of the frame the first part leads to (also nested: a >>> b >>> c)
+                    fun pick(pg: app.palladium.engine.page.Page, sel: String, n: Int?): app.palladium.engine.dom.Element? = pg.doc.documentElement?.deepDescendants()?.filter { e ->
+                        when { sel.startsWith("tag=") -> e.localName == sel.substring(4); sel.startsWith("part=") -> (e.getAttribute("part") ?: "").split(' ').contains(sel.substring(5))
+                            sel.startsWith("text=") -> (e.localName == "button" || e.localName == "a") && e.textContent.trim() == sel.substring(5)
+                            sel.startsWith("name=") -> e.getAttribute("name") == sel.substring(5)
+                            sel.startsWith("css=") -> try { app.palladium.engine.css.CssParser.parseSelectorList(sel.substring(4)).any { it.matches(e) } } catch (x: Exception) { false }
+                            else -> (e.getAttribute("class") ?: "").contains(sel) } }?.toList()?.getOrNull(n ?: 0)
+                    var pgNow = tab.page
+                    val chain = sel2.split(">>>").map { it.trim() }
+                    var el: app.palladium.engine.dom.Element? = null
+                    for ((ci, part) in chain.withIndex()) {
+                        el = pick(pgNow, part, if (ci == chain.size - 1) nth else null) ?: break
+                        if (ci < chain.size - 1) pgNow = pgNow.frames.forElement(el)?.page ?: run { el = null; null } ?: break
+                    }
                     if (typed != null && el != null) { platform.log("profile taps #$n: typing '$typed' into <${el.localName} name=${el.getAttribute("name")}>"); ui.execute { tab.typeInto(el, typed) }; Thread.sleep(System.getenv("PROFILE_TAP_WAIT")?.toLongOrNull() ?: 2500L); continue }
                     if (el == null) { platform.log("profile taps #$n: no element for '$sel'"); continue }
                     val v0 = tab.page.doc.renderVersion
@@ -271,6 +280,11 @@ object LoadProfile {
         }
         // PROFILE_EVAL=<file>: its JavaScript runs in the page after the load (a script element inserted by this thread; console.log shows with PROFILE_LOG=1)
         System.getenv("PROFILE_EVAL")?.let { f -> tab.page.evalHarness(java.io.File(f).readText()); Thread.sleep(1500) }
+        // PROFILE_EVAL_FRAME=<path like 0 or 0.1>: the same, in the window of that frame (the n-th iframe of the page, then of that frame...)
+        System.getenv("PROFILE_EVAL_FRAME")?.let { path -> val f = System.getenv("PROFILE_EVAL") ?: return@let
+            var pg: app.palladium.engine.page.Page? = tab.page
+            for (i in path.split('.')) pg = pg?.frames?.get(i.toInt())?.page
+            if (pg == null) System.err.println("profile eval: no frame $path") else { pg.evalHarness(java.io.File(f).readText()); Thread.sleep(1500) } }
         // PROFILE_BOX=<class substring | tag=name>: that element and its flat-tree ancestors with display, position and border box (to find what moved)
         System.getenv("PROFILE_BOX")?.let { sel -> val pg = tab.page; val tr = pg.ensureLayout()
             val el = pg.doc.documentElement!!.deepDescendants().filter { e -> if (sel.startsWith("tag=")) e.localName == sel.substring(4) else (e.getAttribute("class") ?: "").contains(sel) }.toList().getOrNull(System.getenv("PROFILE_BOX_INDEX")?.toIntOrNull() ?: 0)   // PROFILE_BOX_INDEX=n: the n-th match

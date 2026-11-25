@@ -337,6 +337,12 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (h.hasPct) { val pp = p.parent as? BlockBox ?: return h.resolve(vh); return explicitHeightOf(pp)?.let { h.resolve(it) } }
         return h.resolve(0.0).let { if (p.style.borderBoxSizing) it - p.pt - p.pb - p.bt - p.bb else it }
     }
+    /** The definite height a percentage `height` of [box] is a percentage of (its parent's own height), or null while that is auto. */
+    internal fun definitePercentBase(box: Box): Double? {
+        if (box.isOutOfFlow) return null
+        val p = box.parent as? BlockBox ?: return null
+        return explicitHeightOf(p)
+    }
     private fun percentBaseHeight(box: Box): Double {
         if (box.isOutOfFlow) return (box.containingBlock?.let { cb -> cb.h - cb.bt - cb.bb } ?: vh)
         val p = box.parent as? BlockBox ?: return vh
