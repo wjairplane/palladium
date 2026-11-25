@@ -255,7 +255,8 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         if (url.equals("about:blank", true)) return Response("about:blank", 200, mapOf("content-type" to listOf("text/html")), BLANK.toByteArray()) to true
         if (!(url.startsWith("http:", true) || url.startsWith("https:", true) || url.startsWith("file:", true))) return null to false
         val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
-        return host.http.fetch(Request(url, method, headers, body, host.url)) to false
+        // a navigation of an iframe: Sec-Fetch-Dest: iframe, the embedder's URL as the initiator (what makes it cross-site for an ad), its policy for the Referer
+        return host.http.fetch(Request(url, method, headers, body, host.url, mode = "navigate", destination = "iframe", referrerPolicy = host.referrerPolicy, initiator = host.url)) to false
     }
 
     private fun dataResponse(url: String): Response? {
@@ -343,7 +344,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         p.maxInsertedScripts = host.maxInsertedScripts; p.maxInsertedScriptBytes = host.maxInsertedScriptBytes
         p.devicePixelRatio = host.devicePixelRatio; p.darkMode = host.darkMode
         val (w, h) = sizeNow(); p.deviceWidth = w; p.deviceHeight = h
-        p.referrer = host.url
+        p.referrer = app.palladium.engine.net.RequestPolicy.referer(host.url, url, host.referrerPolicy) ?: ""
         p.profiling = false
         p.originOverride = when { opaqueOrigin -> "null"; inherit -> host.origin(); else -> null }
         p.thirdParty = (p.originOverride ?: FrameSet.originOfUrl(url)) != host.topPage.origin()

@@ -634,7 +634,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** Everything this page and the engine can rebuild: parsed style texts, the style cache, the text-measure cache, the HTTP cache in memory, shared compiled scripts. */
     fun dropCaches() {
         styleTexts.clear(); styleCache.clear(); platform.measurer.trim(); http.cache.dropMemory(); Memory.dropShared()
-        frames.forEachPage { styleTexts.clear(); it.styleTexts.clear(); it.styleCache.clear() }
+        frames.forEachPage { it.styleTexts.clear(); it.styleCache.clear() }
     }
     /** The document's `adoptedStyleSheets` (script-made sheets), parsed, after all its own sheets, as the cascade orders them. */
     internal fun adoptedDocSheets(): List<Pair<Stylesheet, String>> =
