@@ -221,9 +221,9 @@ class WorkersTest {
         val p = open("var w = new Worker('/busy.js'); w.postMessage(1); var t0 = Date.now(); var ticks = 0; var h = setInterval(function () { ticks++; }, 20);", budgetMs = 600)
         val t0 = System.currentTimeMillis()
         for (i in 0 until 12) { w(p); Thread.sleep(20) }
-        // each page task waited for at most one worker task (a budget of 150 ms), and the page's timer kept running
-        assertTrue(System.currentTimeMillis() - t0 < 10_000)
-        val end = System.currentTimeMillis() + 5000
+        // the worker lets the page's tasks in every few tens of ms, so these page tasks did not wait for its loop, and the page's timer kept running
+        assertTrue(System.currentTimeMillis() - t0 < 3_000, "page tasks waited for the busy worker: ${System.currentTimeMillis() - t0} ms")
+        val end = System.currentTimeMillis() + 9000
         while (System.currentTimeMillis() < end && synchronized(logs) { logs.none { it.contains("ran too long") && it.contains("workers: #") } }) Thread.sleep(50)
         assertTrue(synchronized(logs) { logs.any { it.contains("workers: #") && it.contains("ran too long") } }, synchronized(logs) { logs.filter { it.contains("worker") }.toString() })
         assertTrue(eval(p, "out = ticks").toInt() > 0)
@@ -262,5 +262,16 @@ class WorkersTest {
         files["/own.js"] = "var shared = 'worker'; function who() { return shared + ':' + typeof document; } onmessage = function (e) { postMessage(who() + ':' + e.data); };"
         val p = open("var shared = 'page'; function who() { return shared + ':' + typeof document; } var w = new Worker('/own.js'); w.onmessage = function (e) { log(who() + '|' + e.data); }; w.postMessage('hi');")
         assertEquals("page:object|worker:undefined:hi", results(p, 1)[0])
+    }
+
+    @Test fun aLongWorkerComputationIsSlicedSoThePageKeepsRunningAndTheWorkerIsNotStopped() {
+        // about 1.5 s of work, more than the page's budget below: it is the worker's own budget (6x) that counts, and only the time it runs itself
+        files["/long.js"] = "onmessage = function () { var t = Date.now(), n = 0; while (Date.now() - t < 1500) { n++; } postMessage('done'); };"
+        val p = open("window.ticks = 0; window.gaps = 0; window.last = Date.now(); setInterval(function () { var now = Date.now(); if (now - last > 400) gaps++; last = now; ticks++; }, 20); var w = new Worker('/long.js'); w.onmessage = function (e) { log(e.data + ':' + ticks + ':' + gaps); }; setTimeout(function () { w.postMessage(1); }, 100);", budgetMs = 1000)
+        val r = results(p, 1, 20_000)[0].split(':')
+        assertEquals("done", r[0])
+        assertTrue(r[1].toInt() >= 10, "the page's timer ran ${r[1]} times while the worker computed")
+        assertEquals("0", r[2], "no gap of 400 ms or more between the page's timer ticks")
+        assertTrue(synchronized(logs) { logs.none { it.contains("workers: #") && it.contains("ran too long") } })
     }
 }

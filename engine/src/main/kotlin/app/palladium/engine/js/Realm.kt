@@ -33,6 +33,8 @@ object WellKnownSymbols {
 class Realm {
     companion object {
         const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
+        /** How long a worker's script runs before [sliceHook] lets the other tasks of the script thread in. */
+        const val SLICE_NANOS = 30_000_000L
         const val GRACE_NANOS = 100_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
@@ -358,7 +360,7 @@ class Realm {
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
     @Volatile var interrupted = false
     @Volatile var deadlineNanos = 0L
-    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; lastSlice = 0L; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
     /** A deadline [excludeTime] never moves past (the page's load deadline); 0 = none. */
     @Volatile var hardDeadlineNanos = 0L
     private var layoutCredit = 0L
@@ -400,8 +402,22 @@ class Realm {
     private val created = System.nanoTime()
     /** The page's monotonic clock in ms (`performance.now()`, `Event.timeStamp`, animation frame and observer times); the script runner swaps in its timers' clock. */
     @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
+    /**
+     * Set on a worker's realm: called from [checkInterrupt] once the script has run [SLICE_NANOS] since the last call, so the worker can let the
+     * other tasks of the shared script thread run in between (see WorkerRunner.yieldToPage). The time spent inside is not the script's:
+     * the hook calls [pauseBudget].
+     */
+    @JvmField var sliceHook: (() -> Unit)? = null
+    private var lastSlice = 0L
+    /** The budget does not run while something else uses the thread for [nanos] (a worker that let the page's tasks run). */
+    fun pauseBudget(nanos: Long) { if (deadlineNanos != 0L && nanos > 0) deadlineNanos += nanos }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
+        sliceHook?.let { h ->
+            val now = System.nanoTime()
+            if (lastSlice == 0L) lastSlice = now
+            else if (now - lastSlice > SLICE_NANOS) { h(); lastSlice = System.nanoTime(); if (interrupted) throw ScriptTerminated("script stopped") }
+        }
         if (throttle > 1.0) throttleSleep()
         val d = deadlineNanos
         if (d != 0L && System.nanoTime() - d > 0) {

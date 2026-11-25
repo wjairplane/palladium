@@ -42,6 +42,14 @@ object Op {
     const val ARG_REG = 182; const val LOAD_REG2 = 183; const val GET_PROP_REG = 184; const val GET_METHOD_REG = 185
     /** `x += value;` on an uncaptured local string (see [StrAcc]): [value] -> []. Operand: register. */
     const val APPEND_REG = 192
+    /** `ARG_RUN first-arg first-reg count`: a run of parameters copied to consecutive registers (arguments not passed leave the registers undefined, as they start). Replaces ARG_REG. */
+    const val ARG_RUN = 193
+    /** `x OP imm` with an integer constant on the right (PUSH_INT + the operator): operand is the constant. */
+    const val BAND_I = 194; const val BOR_I = 195; const val BXOR_I = 196; const val SHL_I = 197; const val SHR_I = 198; const val USHR_I = 199; const val ADD_I = 200; const val SUB_I = 201; const val MOD_I = 202
+    /** An array literal of constants only: operand is a constant-pool entry, an `Array<Any?>` copied into a new array. */
+    const val ARRAY_CONST = 203
+    /** `obj[imm]` with an integer constant (PUSH_INT + GET_ELEM). */
+    const val GET_ELEM_I = 204
     const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
 }
 
@@ -51,6 +59,8 @@ class FunctionCode(
     val kind: String, val lines: IntArray, private val sourceText: String,
 ) {
     /** Range of this function's text in [script] (-1: [sourceText] is the text). */
+    /** The operand-stack size the deepest frame of this code needed so far (it only grows): new frames start with that much, so deep expressions don't regrow the stack on every call. */
+    @JvmField var stackHint = 0
     @JvmField var srcStart = -1
     @JvmField var srcEnd = -1
     /** The function's source text (`Function.prototype.toString`), cut from the script's shared text when asked. */
@@ -104,6 +114,9 @@ class RegexSite(val pattern: String, val flags: String)
 const val OP_PROFILE = false
 object OpProfile {
     @JvmField val counts = LongArray(256)
+    /** Set by a worker's task while it runs: its ops are counted again in [wcounts] (a worker's computation as a repeatable number of ops). */
+    @JvmField var worker = false
+    @JvmField val wcounts = LongArray(256)
     @JvmField var cold = 0L
     @JvmField var runNanos = 0L
     @JvmField var calls = LongArray(8)   // 0 closure inline, 1 native, 2 bound, 3 other; 4 args total for closure calls
@@ -113,12 +126,14 @@ object OpProfile {
     @JvmField val pairs = LongArray(256 * 256)
     @JvmField val triples = HashMap<Int, Long>()
     private var prev = 0; private var prev2 = 0
-    fun count(op: Int) { counts[op]++; pairs[prev * 256 + op]++; if (prev2 != 0) triples.merge((prev2 shl 16) or (prev shl 8) or op, 1L, Long::plus); prev2 = prev; prev = op }
+    fun count(op: Int) { counts[op]++; if (worker) wcounts[op]++; pairs[prev * 256 + op]++; if (prev2 != 0) triples.merge((prev2 shl 16) or (prev shl 8) or op, 1L, Long::plus); prev2 = prev; prev = op }
     init { if (OP_PROFILE) Runtime.getRuntime().addShutdownHook(Thread { dump() }) }
     fun dump() {
         val names = Op::class.java.declaredFields.filter { it.type == Int::class.javaPrimitiveType }.associate { it.getInt(null) to it.name }
         val total = counts.sum()
         System.err.println("---- opcode histogram: $total ops, cold-dispatched $cold; time inside outermost VM.run (JS incl. natives called, nested layouts): ${runNanos / 1_000_000} ms")
+        val wt = wcounts.sum()
+        if (wt > 0) { System.err.println("---- worker tasks: $wt ops"); wcounts.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(30).forEach { System.err.println("w %5.1f%% %12d %s".format(it.value * 100.0 / wt, it.value, names[it.index] ?: it.index)) } }
         counts.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(45).forEach { System.err.println("%5.1f%% %12d %s".format(it.value * 100.0 / total, it.value, names[it.index] ?: it.index)) }
         pairs.withIndex().filter { it.value > 0 }.sortedByDescending { it.value }.take(40).forEach { System.err.println("pair %5.1f%% %s %s".format(it.value * 100.0 / total, names[it.index / 256], names[it.index % 256])) }
         triples.entries.sortedByDescending { it.value }.take(30).forEach { System.err.println("triple %5.1f%% %s %s %s".format(it.value * 100.0 / total, names[(it.key shr 16) and 255], names[(it.key shr 8) and 255], names[it.key and 255])) }

@@ -60,7 +60,19 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             when (op) {
                 Op.POP -> if (o1 == Op.STORE_REG && o2 == Op.DUP && s2 + 1 == s1 && barrier <= s2 && !hasLineAfter(s2)) {   // `x = e;` : DUP, STORE_REG, POP
                     val r = code[s1 + 1]; pos = s2; ensure(2); code[pos++] = Op.STORE_REG; code[pos++] = r; note(s2, Op.STORE_REG); s2 = -1; o2 = -1; return true }
-                Op.STORE_REG -> if (o1 == Op.LOAD_ARG) { put(s1, Op.ARG_REG, code[s1 + 1], a, 0, 3); return true }
+                Op.STORE_REG -> if (o1 == Op.LOAD_ARG) {
+                    val ai = code[s1 + 1]
+                    // the next parameter of a run: ARG_RUN, LOAD_ARG, STORE_REG with consecutive argument and register numbers
+                    if (o2 == Op.ARG_RUN && s2 + 4 == s1 && barrier <= s2 && !hasLineAfter(s2) && code[s2 + 1] + code[s2 + 3] == ai && code[s2 + 2] + code[s2 + 3] == a) {
+                        code[s2 + 3]++; pos = s2 + 4; s1 = s2; o1 = Op.ARG_RUN; s2 = -1; o2 = -1; return true
+                    }
+                    put(s1, Op.ARG_RUN, ai, a, 1, 4); return true
+                }
+                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT) {
+                    val k = when (op) { Op.BAND -> Op.BAND_I; Op.BOR -> Op.BOR_I; Op.BXOR -> Op.BXOR_I; Op.SHL -> Op.SHL_I; Op.SHR -> Op.SHR_I; Op.USHR -> Op.USHR_I; Op.ADD -> Op.ADD_I; Op.SUB -> Op.SUB_I; else -> Op.MOD_I }
+                    put(s1, k, code[s1 + 1], 0, 0, 2); return true
+                }
+                Op.GET_ELEM -> if (o1 == Op.PUSH_INT) { put(s1, Op.GET_ELEM_I, code[s1 + 1], 0, 0, 2); return true }
                 Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
                 Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
                 Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
@@ -814,6 +826,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private fun arrayLiteral(e: ArrayLit) {
+        // only constants: one op that copies a template (obfuscated code makes tables like [23, "W", "push"] at the start of every call)
+        if (e.elements.size in 1..32 && e.elements.all { it is NumLit || it is StrLit || it is NullLit || it is BoolLit }) {
+            val t = arrayOfNulls<Any?>(e.elements.size)
+            for ((i, el) in e.elements.withIndex()) t[i] = when (el) { is NumLit -> el.value; is StrLit -> el.value; is BoolLit -> el.value; else -> JSNull }
+            c.emit(Op.ARRAY_CONST, c.const(t)); return
+        }
         c.emit(Op.ARRAY, e.elements.size)
         for (el in e.elements) {
             when (el) {

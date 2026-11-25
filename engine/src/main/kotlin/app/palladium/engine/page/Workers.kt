@@ -24,6 +24,14 @@ internal object WorkerLimits {
     const val MAX_PER_PAGE = 8
     /** Tasks of one worker that ran into their time budget before the worker is stopped. */
     const val MAX_STRIKES = 10
+    /**
+     * A worker's task may run this many times the page's budget (30 s for 5 s) of its own running time: while it lets the page's tasks in
+     * (see WorkerRunner.yieldToPage) the clock waits. The page's tasks have the page budget because they hold the thread; a worker's
+     * computation (reCAPTCHA's takes seconds) shares it.
+     */
+    const val BUDGET_FACTOR = 6
+    /** Per slice of a worker's running, how long the other tasks may take before the worker goes on. */
+    const val YIELD_MS = 120L
     /** Messages a worker may be sent before its script has run (then it is stopped). */
     const val MAX_EARLY = 5000
     const val MAX_CONSOLE_LINES = 200
@@ -128,6 +136,10 @@ internal class WorkerRunner(
     private var ready = false
     private val early = ArrayList<() -> Unit>()
     private val held = ArrayList<Pair<String, () -> Unit>>()
+    /** A task of this worker is running (maybe waiting inside [yieldToPage]): its other tasks wait for it, in order. */
+    private var busy = false
+    private var yielding = false
+    private val deferred = ArrayList<Triple<String, Long, () -> Unit>>()
     private val futures = java.util.concurrent.CopyOnWriteArrayList<Future<*>>()
     private val epoch = System.nanoTime()
     private var strikes = 0
@@ -146,8 +158,8 @@ internal class WorkerRunner(
     private var pumpAt = Long.MAX_VALUE
     private fun time() = (System.nanoTime() - epoch) / 1_000_000
 
-    private val taskBudget get() = (page.scriptBudgetMs / (if (page.thirdParty) 4 else 2)).coerceAtLeast(1L)
-    private val scriptBudget get() = (page.scriptBudgetMs / (if (page.thirdParty) 2 else 1)).coerceAtLeast(1L)
+    private val taskBudget get() = (page.scriptBudgetMs * WorkerLimits.BUDGET_FACTOR / (if (page.thirdParty) 2 else 1)).coerceAtLeast(1L)
+    private val scriptBudget get() = taskBudget
     private fun log(s: String) { if (TRACE) System.err.println("DEBUG " + (System.currentTimeMillis() % 1000000) + " workers #$id $s"); page.platform.log("workers: #$id $s") }
 
     // ------------------------------------------------------------------ start
@@ -354,8 +366,13 @@ internal class WorkerRunner(
     private fun run(what: String, ms: Long, body: () -> Unit) {
         if (stopped) return
         if (!page.scriptsVisible) { held.add(what to body); return }
-        guarded(what, ms, body)
-        if (!stopped) rearm()
+        if (busy) { deferred.add(Triple(what, ms, body)); return }   // reached from [yieldToPage]: runs after the task that is in progress
+        busy = true
+        try { guarded(what, ms, body) } finally { busy = false }
+        if (!stopped) {
+            rearm()
+            if (deferred.isNotEmpty()) { val l = ArrayList(deferred); deferred.clear(); for ((w, m, b) in l) post(w, m, b) }
+        }
     }
     fun resume() {
         try { executor.execute { val l = ArrayList(held); held.clear(); for ((w, b) in l) run(w, taskBudget, b); rearm() } } catch (e: RejectedExecutionException) {}
@@ -365,7 +382,9 @@ internal class WorkerRunner(
         val prev = Realm.enter(realm)
         val t0 = System.nanoTime()
         tasks++
+        realm.sliceHook = { yieldToPage(realm) }
         realm.setBudget(ms)
+        if (OP_PROFILE) OpProfile.worker = true
         try { body(); if (!stopped) { realm.runMicrotasks(); realm.promiseOps.checkUnhandled() } }
         catch (e: JSException) { realm.reportError(e.value) }
         catch (e: ScriptTerminated) {
@@ -379,10 +398,29 @@ internal class WorkerRunner(
         catch (e: OutOfMemoryError) { terminate("out of memory"); owner.workerOutOfMemory() }
         catch (e: Throwable) { if (!stopped) log("engine error in $what: ${e.javaClass.simpleName}: ${e.message}") }
         finally {
+            if (OP_PROFILE) OpProfile.worker = false
             realm.clearBudget(); Realm.leave(prev)
             busyNanos += System.nanoTime() - t0
             try { realm.vm.scrubPools() } catch (e: Throwable) {}
         }
+    }
+
+    /**
+     * The worker's script has run a slice: the tasks that are due on the shared script thread (the page's clicks and timers, other workers, this
+     * worker's own messages and timers, which wait in [deferred]) run here, on top of this one, for at most [WorkerLimits.YIELD_MS]. Without this a
+     * long computation would hold the page's thread for its whole run (reCAPTCHA's: seconds) and the page would not answer a tap meanwhile.
+     */
+    private fun yieldToPage(realm: Realm) {
+        if (yielding || stopped) return
+        yielding = true
+        val t0 = System.nanoTime()
+        try {
+            val q = executor.queue
+            while (!stopped && (System.nanoTime() - t0) / 1_000_000 < WorkerLimits.YIELD_MS) {
+                val job = q.poll() ?: break
+                job.run()
+            }
+        } finally { yielding = false; realm.pauseBudget(System.nanoTime() - t0) }
     }
 
     private fun rearm() {

@@ -25,7 +25,7 @@ class Completion(val type: Int, val value: Any?, val target: Int = 0, val hDepth
 
 class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     @JvmField var pc = 0
-    @JvmField var stack: Array<Any?> = arrayOfNulls(16)
+    @JvmField var stack: Array<Any?> = arrayOfNulls(if (code.stackHint > 16) code.stackHint else 16)
     @JvmField var sp = 0
     @JvmField val regs: Array<Any?> = arrayOfNulls<Any?>(code.nRegs).also { java.util.Arrays.fill(it, Undefined) }
     @JvmField var scope: Scope? = fn?.scope
@@ -49,7 +49,9 @@ class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     /** Made by the VM's call path for reuse after it returns (see [VM.release]); [next] links the free ones. */
     @JvmField var pooled = false
     @JvmField var next: Frame? = null
-    fun push(v: Any?) { if (sp == stack.size) stack = stack.copyOf(sp * 2); stack[sp++] = v }
+    fun push(v: Any?) { if (sp == stack.size) grow(); stack[sp++] = v }
+    /** The operand stack is full: double it, and tell the code how deep its frames go so the next call starts with a stack that size (see [FunctionCode.stackHint]). */
+    private fun grow() { stack = stack.copyOf(sp * 2); if (code.stackHint < stack.size) code.stackHint = stack.size }
     fun pop(): Any? = stack[--sp]
     fun peek(): Any? = stack[sp - 1]
 }
@@ -103,9 +105,12 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
     override val className get() = "Generator"
 }
 
+/** [VM.finallyOp]'s answer when the frame goes on running (its next pc is in `f.pc`). */
+private val CONTINUE = Any()
+
 class VM(val realm: Realm) {
     init { JsSampler.register(this) }
-    private companion object { const val POOL_REGS = 24; const val POOL_DEPTH = 64 }
+    private companion object { const val POOL_REGS = 72; const val POOL_DEPTH = 64 }
     private var depth = 0
     /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack; Node allows about 2300 nested callbacks, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). */
     private val MAX_RUN_DEPTH = 4000
@@ -159,7 +164,7 @@ class VM(val realm: Realm) {
     private val freeFrames = arrayOfNulls<Frame>(POOL_REGS); private val freeCount = IntArray(POOL_REGS)
     private fun release(f: Frame) {
         val n = f.regs.size
-        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 32) return
+        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 256) return
         // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
         java.util.Arrays.fill(f.regs, Undefined)
         if (f.args === f.argBuf) java.util.Arrays.fill(f.argBuf, 0, minOf(f.argc, f.argBuf.size), null)
@@ -188,7 +193,7 @@ class VM(val realm: Realm) {
         val n = fn.code.nRegs
         if (n < POOL_REGS) {
             val f = freeFrames[n]
-            if (f != null) { freeFrames[n] = f.next; freeCount[n]--; f.next = null; f.fn = fn; f.code = fn.code; f.scope = fn.scope; f.pc = 0; return f }
+            if (f != null) { freeFrames[n] = f.next; freeCount[n]--; f.next = null; f.fn = fn; f.code = fn.code; f.scope = fn.scope; f.pc = 0; if (f.stack.size < fn.code.stackHint) f.stack = arrayOfNulls(fn.code.stackHint); return f }
             return Frame(fn, fn.code).also { it.pooled = true }
         }
         return Frame(fn, fn.code)
@@ -368,14 +373,14 @@ class VM(val realm: Realm) {
                 Op.COPY_SCOPE -> f.scope = f.scope!!.copy()
                 Op.GET_PROP -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic) }
                 Op.GET_METHOD -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic); f.push(o) }
-                Op.ARG_REG -> { val i = code[pc]; regs[code[pc + 1]] = if (i < f.argc) f.args[i] else Undefined; pc += 2 }
+                Op.ARG_RUN -> { val i = code[pc]; val n = minOf(code[pc + 2], f.argc - i); if (n > 0) System.arraycopy(f.args, i, regs, code[pc + 1], n); pc += 3 }
                 Op.LOAD_REG2 -> { val a = StrAcc.rv(regs[code[pc]]); val b = StrAcc.rv(regs[code[pc + 1]]); pc += 2; f.push(a); f.push(b) }
                 Op.GET_PROP_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
                 Op.GET_METHOD_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
-                Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a < b else cmpSlow(Op.LT, a, b, f, pc))) pc = t }
-                Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a > b else cmpSlow(Op.GT, a, b, f, pc))) pc = t }
-                Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a <= b else cmpSlow(Op.LE, a, b, f, pc))) pc = t }
-                Op.JGE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!(if (a is Double && b is Double) a >= b else cmpSlow(Op.GE, a, b, f, pc))) pc = t }
+                Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!lt(a, b, f, pc)) pc = t }
+                Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!gt(a, b, f, pc)) pc = t }
+                Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!le(a, b, f, pc)) pc = t }
+                Op.JGE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!ge(a, b, f, pc)) pc = t }
                 Op.JSEQ_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!JS.strictEquals(a, b)) pc = t }
                 Op.JSNE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (JS.strictEquals(a, b)) pc = t }
                 Op.GET_LENGTH -> { val o = f.stack[f.sp - 1]; val key = consts[code[pc]]; pc += 2; f.pc = pc; f.stack[f.sp - 1] = getLength(o, key!!) }
@@ -421,18 +426,15 @@ class VM(val realm: Realm) {
                     release(done)
                     f.push(v)
                 }
-                Op.RETURN_VIA_FINALLY -> {
-                    val v = f.stack[--f.sp]
+                Op.RETURN_VIA_FINALLY, Op.END_FINALLY -> {
                     f.pc = pc
-                    val target = finallyForReturn(f, v)
-                    if (target >= 0) { pc = target }
+                    val v = finallyOp(op, f)   // CONTINUE: go on at f.pc; anything else: return that value from this frame
+                    if (v === CONTINUE) pc = f.pc
                     else {
-                        var rv = v
-                        if (f.isConstruct) rv = constructResult(f, rv)
-                        if (f === base) { currentFrame = f.caller; return rv }
+                        if (f === base) { currentFrame = f.caller; return v }
                         val c = f.caller!!; inlineDepth--
                         f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
-                        f.push(rv)
+                        f.push(v)
                     }
                 }
                 Op.THROW -> { f.pc = pc; throw JSException(f.stack[--f.sp]) }
@@ -456,10 +458,10 @@ class VM(val realm: Realm) {
                 Op.SNE -> { val b = f.stack[--f.sp]; f.stack[f.sp - 1] = !JS.strictEquals(f.stack[f.sp - 1], b) }
                 Op.EQ -> { val b = f.stack[--f.sp]; f.pc = pc; f.stack[f.sp - 1] = JS.looseEquals(f.stack[f.sp - 1], b) }
                 Op.NE -> { val b = f.stack[--f.sp]; f.pc = pc; f.stack[f.sp - 1] = !JS.looseEquals(f.stack[f.sp - 1], b) }
-                Op.LT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a < b else { f.pc = pc; Ops.compare(a, b, true) == 1 } }
-                Op.GT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a > b else { f.pc = pc; Ops.compare(b, a, false) == 1 } }
-                Op.LE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a <= b else { f.pc = pc; Ops.compare(b, a, false) == 0 } }
-                Op.GE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a >= b else { f.pc = pc; Ops.compare(a, b, true) == 0 } }
+                Op.LT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = lt(a, b, f, pc) }
+                Op.GT -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = gt(a, b, f, pc) }
+                Op.LE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = le(a, b, f, pc) }
+                Op.GE -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = ge(a, b, f, pc) }
                 Op.IN -> { val o = f.stack[--f.sp]; val k = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = hasIn(o, k) }
                 Op.INSTANCEOF -> { val c = f.stack[--f.sp]; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = realm.instanceOf(o, c) }
                 Op.NEG -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) -a else { f.pc = pc; unarySlow(Op.NEG, a) } }
@@ -471,7 +473,11 @@ class VM(val realm: Realm) {
                 Op.TO_NUMERIC -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumeric(a) } }
 
                 Op.OBJECT -> f.push(JSObject(realm.objectProto, realm.emptyShape))
-                Op.ARRAY -> { pc++; f.push(JSArray(realm.arrayProto)) }
+                Op.ARRAY -> f.push(JSArray(realm.arrayProto, code[pc++]))
+                Op.ARRAY_CONST -> f.push(arrayConst(consts[code[pc++]]))
+                Op.GET_ELEM_I -> { val o = f.stack[f.sp - 1]; f.pc = pc + 1; f.stack[f.sp - 1] = getElemI(o, code[pc++]) }
+                Op.BAND_I, Op.BOR_I, Op.BXOR_I, Op.SHL_I, Op.SHR_I, Op.USHR_I, Op.ADD_I, Op.SUB_I, Op.MOD_I -> { f.pc = pc + 1; binI(op, f, code[pc++]) }
+                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { f.pc = pc; bitop(op, f) }
                 Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
                 Op.DEFINE_PROP -> { val k = consts[code[pc]]!!; val ic = code[pc + 1]; pc += 2; val v = f.stack[--f.sp]; f.pc = pc; defineIC(f.stack[f.sp - 1] as JSObject, k, v, f.code, ic) }
                 Op.CLOSURE -> {
@@ -489,28 +495,6 @@ class VM(val realm: Realm) {
                 Op.FOR_IN_NEXT -> { val tgt = code[pc++]; val k = forInNext(f.stack[f.sp - 1] as ForInIter); if (k == null) pc = tgt else f.push(k) }
                 Op.TRY_PUSH -> { val c = code[pc++]; val fin = code[pc++]; (f.handlers ?: ArrayList<Handler>().also { f.handlers = it }).add(Handler(0, c, fin, f.sp, f.scope, f.scopeDepth)) }
                 Op.TRY_POP -> { val hs = f.handlers!!; hs.removeAt(hs.size - 1) }
-                Op.END_FINALLY -> {
-                    val p = f.pending!!.removeAt(f.pending!!.size - 1)
-                    when (p.type) {
-                        Completion.NORMAL -> {}
-                        Completion.THROW -> { f.pc = pc; throw JSException(p.value) }
-                        Completion.TERMINATE -> { f.pc = pc; throw p.value as ScriptTerminated }
-                        Completion.RETURN -> {
-                            f.pc = pc
-                            val target = finallyForReturn(f, p.value)
-                            if (target >= 0) pc = target
-                            else {
-                                var rv = p.value
-                                if (f.isConstruct) rv = constructResult(f, rv)
-                                if (f === base) { currentFrame = f.caller; return rv }
-                                val c = f.caller!!; inlineDepth--
-                                f = c; currentFrame = f; code = f.code.code; consts = f.code.consts; regs = f.regs; pc = f.pc
-                                f.push(rv)
-                            }
-                        }
-                        Completion.JUMP -> { f.pc = pc; tick(); pc = jumpViaFinally(f, p.target, p.hDepth, p.sDepth, p.stDepth) }
-                    }
-                }
                 Op.GEN_START -> { f.pc = pc; return Suspended(Undefined, false) }
                 Op.YIELD -> { val v = f.stack[--f.sp]; f.pc = pc; return Suspended(v, false) }
                 Op.AWAIT -> { val v = f.stack[--f.sp]; f.pc = pc; return Suspended(v, true) }
@@ -629,6 +613,57 @@ class VM(val realm: Realm) {
         return f
     }
 
+    private fun arrayConst(t: Any?): JSArray {
+        @Suppress("UNCHECKED_CAST") val src = t as Array<Any?>
+        val a = JSArray(realm.arrayProto, src.size); val d = a.dense
+        for (x in src) d.add(x)
+        return a
+    }
+    private fun getElemI(o: Any?, i: Int): Any? {
+        if (o is JSArray && i >= 0 && o.sparseLength < 0 && i < o.dense.size) { val v = o.dense[i]; if (v !== Hole) return v }
+        return getElem(o, Dbl.of(i))
+    }
+    /** The operators with an integer constant on the right, on the top of [f]'s stack: a number on the left stays a number, anything else takes the general path. */
+    private fun binI(op: Int, f: Frame, i: Int) {
+        val s = f.stack; val k = f.sp - 1; val a = s[k]
+        s[k] = if (a is Double) when (op) {
+            Op.BAND_I -> Dbl.of(JS.toInt32(a) and i)
+            Op.BOR_I -> Dbl.of(JS.toInt32(a) or i)
+            Op.BXOR_I -> Dbl.of(JS.toInt32(a) xor i)
+            Op.SHL_I -> Dbl.of(JS.toInt32(a) shl (i and 31))
+            Op.SHR_I -> Dbl.of(JS.toInt32(a) shr (i and 31))
+            Op.USHR_I -> { val r = (JS.toInt32(a).toLong() and 0xFFFFFFFFL) ushr (i and 31); if (r <= 1023L) Dbl.of(r.toInt()) else r.toDouble() }
+            Op.ADD_I -> a + i
+            Op.SUB_I -> a - i
+            else -> Ops.arith(Op.MOD, a, Dbl.of(i))
+        } else when (op) {
+            Op.BAND_I -> Ops.arith(Op.BAND, a, Dbl.of(i)); Op.BOR_I -> Ops.arith(Op.BOR, a, Dbl.of(i)); Op.BXOR_I -> Ops.arith(Op.BXOR, a, Dbl.of(i))
+            Op.SHL_I -> Ops.arith(Op.SHL, a, Dbl.of(i)); Op.SHR_I -> Ops.arith(Op.SHR, a, Dbl.of(i)); Op.USHR_I -> Ops.arith(Op.USHR, a, Dbl.of(i))
+            Op.ADD_I -> Ops.add(a, Dbl.of(i)); Op.SUB_I -> Ops.arith(Op.SUB, a, Dbl.of(i))
+            else -> Ops.arith(Op.MOD, a, Dbl.of(i))
+        }
+    }
+    /** BAND, BOR, BXOR, SHL, SHR and USHR on the top two values of [f]'s stack. */
+    private fun bitop(op: Int, f: Frame) {
+        val s = f.stack; val b = s[--f.sp]; val k = f.sp - 1; val a = s[k]
+        s[k] = if (a is Double && b is Double) {
+            val x = JS.toInt32(a); val y = JS.toInt32(b)
+            when (op) {
+                Op.BAND -> Dbl.of(x and y)
+                Op.BOR -> Dbl.of(x or y)
+                Op.BXOR -> Dbl.of(x xor y)
+                Op.SHL -> Dbl.of(x shl (y and 31))
+                Op.SHR -> Dbl.of(x shr (y and 31))
+                else -> { val r = (x.toLong() and 0xFFFFFFFFL) ushr (y and 31); if (r <= 1023L) Dbl.of(r.toInt()) else r.toDouble() }
+            }
+        } else Ops.arith(op, a, b)
+    }
+
+    private fun lt(a: Any?, b: Any?, f: Frame, pc: Int): Boolean = if (a is Double && b is Double) a < b else cmpSlow(Op.LT, a, b, f, pc)
+    private fun gt(a: Any?, b: Any?, f: Frame, pc: Int): Boolean = if (a is Double && b is Double) a > b else cmpSlow(Op.GT, a, b, f, pc)
+    private fun le(a: Any?, b: Any?, f: Frame, pc: Int): Boolean = if (a is Double && b is Double) a <= b else cmpSlow(Op.LE, a, b, f, pc)
+    private fun ge(a: Any?, b: Any?, f: Frame, pc: Int): Boolean = if (a is Double && b is Double) a >= b else cmpSlow(Op.GE, a, b, f, pc)
+
     /** The relational ops on anything but two numbers (the same answers as the LT, GT, LE and GE ops give). */
     private fun cmpSlow(op: Int, a: Any?, b: Any?, f: Frame, pc: Int): Boolean {
         f.pc = pc
@@ -735,7 +770,7 @@ class VM(val realm: Realm) {
                 Op.THROW_REF -> { f.pc = pc; throw realm.referenceError(consts[code[pc++]] as String) }
                 Op.THROW_TYPE -> { f.pc = pc; throw realm.typeError(consts[code[pc++]] as String) }
                 Op.THROW_CONST -> { f.pc = pc; throw realm.typeError("Assignment to constant variable.") }
-                Op.MOD, Op.EXP, Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = Ops.arith(op, a, b) }
+                Op.MOD, Op.EXP -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = Ops.arith(op, a, b) }
                 Op.BNOT -> { val a = f.stack[f.sp - 1]; f.pc = pc; val n = JS.toNumeric(a); f.stack[f.sp - 1] = if (n is BigInteger) n.not() else JS.toInt32(n as Double).inv().toDouble() }
                 Op.ARRAY_HOLE -> (f.stack[f.sp - 1] as JSArray).dense.add(Hole)
                 Op.ARRAY_SPREAD -> { val it = f.stack[--f.sp]; f.pc = pc; val arr = f.stack[f.sp - 1] as JSArray; iterate(it, f) { v -> arr.dense.add(v); true } }
@@ -1385,6 +1420,25 @@ class VM(val realm: Realm) {
 
     // ---- finally machinery
     /** For RETURN with pending finally handlers: returns finally pc or -1 to really return. */
+    /** RETURN_VIA_FINALLY and END_FINALLY (outside [loop]): [Frame.pc] is already set. Returns [CONTINUE] with the next pc in `f.pc`, or the value the frame returns. */
+    private fun finallyOp(op: Int, f: Frame): Any? {
+        val v: Any?
+        if (op == Op.RETURN_VIA_FINALLY) v = f.stack[--f.sp]
+        else {
+            val p = f.pending!!.removeAt(f.pending!!.size - 1)
+            when (p.type) {
+                Completion.NORMAL -> return CONTINUE
+                Completion.THROW -> throw JSException(p.value)
+                Completion.TERMINATE -> throw p.value as ScriptTerminated
+                Completion.JUMP -> { tick(); f.pc = jumpViaFinally(f, p.target, p.hDepth, p.sDepth, p.stDepth); return CONTINUE }
+                else -> v = p.value
+            }
+        }
+        val target = finallyForReturn(f, v)
+        if (target >= 0) { f.pc = target; return CONTINUE }
+        return if (f.isConstruct) constructResult(f, v) else v
+    }
+
     private fun finallyForReturn(f: Frame, v: Any?): Int {
         val hs = f.handlers
         while (hs != null && hs.isNotEmpty()) {
