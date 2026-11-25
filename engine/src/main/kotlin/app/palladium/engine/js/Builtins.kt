@@ -222,6 +222,7 @@ object Builtins {
         val body = if (a.isNotEmpty()) JS.toString(a[a.size - 1]) else ""
         val head = when (kind) { "generator" -> "function*"; "async" -> "async function"; "asyncgen" -> "async function*"; else -> "function" }
         val src = "($head anonymous($params\n) {\n$body\n})"
+        JsDebug.evalSource?.invoke(src)
         val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.message ?: "Syntax error") }
         val an = Analyzer(prog); an.run()
         val code = try { Compiler(an, "Function").compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
@@ -293,9 +294,11 @@ object Builtins {
         val g = global
         g.defineData("NaN", Double.NaN, 0); g.defineData("Infinity", Double.POSITIVE_INFINITY, 0); g.defineData("undefined", Undefined, 0)
         evalFn = method(g, "eval", 1) { _, a, _ ->
-            val src = a.arg(0)
+            // a Trusted Types TrustedScript (platform-prelude.js) is accepted as its text
+            val src = a.arg(0).let { if (it is JSObject && ((it.get("constructor", it) as? JSObject)?.get("name", it) == "TrustedScript")) JS.toStringSafe(it) else it }
             if (src !is String) src
             else {
+                JsDebug.evalSource?.invoke(src)
                 val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
                 val an = Analyzer(prog); an.run()
                 vm.runProgram(try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }, global)

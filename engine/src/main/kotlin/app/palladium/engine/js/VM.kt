@@ -62,10 +62,12 @@ class Suspended(val value: Any?, val isAwait: Boolean)
  */
 object JsDebug {
     @JvmField @Volatile var caught: ((ex: Any?, handler: Frame) -> Unit)? = null
+    /** Every string passed to `eval` (direct or indirect), for finding what a page's obfuscated code generates. */
+    @JvmField @Volatile var evalSource: ((src: String) -> Unit)? = null
     /** "TypeError: x is not a function at file:line:col (created) / caught at file:line:col", one line. */
     fun describeCaught(ex: Any?, handler: Frame): String {
         val what = try { JSException.describe(ex) } catch (e: Throwable) { "?" }
-        val made = (ex as? JSError)?.trace?.firstOrNull()?.toString() ?: "?"
+        val made = (ex as? JSError)?.trace?.take(if (System.getenv("JS_TRACE_DEPTH") != null) 8 else 1)?.joinToString(" < ") ?: "?"
         val c = handler.code; val pc = maxOf(handler.pc - 1, 0)
         return "$what | thrown at $made | caught in ${c.name.ifEmpty { "<anonymous>" }} (${c.fileName}:${c.lineAt(pc)}:${c.colAt(pc)})"
     }
@@ -719,7 +721,7 @@ class VM(val realm: Realm) {
                     val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
                     f.pc = pc
                     if (fn === realm.evalFn) {
-                        val src = args.getOrNull(0)
+                        val src = args.getOrNull(0).let { if (it is JSObject && ((it.get("constructor", it) as? JSObject)?.get("name", it) == "TrustedScript")) JS.toStringSafe(it) else it }   // Trusted Types
                         f.push(if (src !is String) (src ?: Undefined) else directEval(src, f, info, strict))
                     } else f.push(callValue(fn, thisV, args))
                 }
@@ -1212,6 +1214,7 @@ class VM(val realm: Realm) {
     }
 
     private fun directEval(src: String, f: Frame, info: ScopeInfo, strict: Boolean): Any? {
+        JsDebug.evalSource?.invoke(src)
         val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.message ?: "Syntax error") }
         val evalStrict = strict || prog.strict
         val an = Analyzer(prog, info, evalStrict)

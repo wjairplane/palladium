@@ -309,6 +309,20 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         define("PointerEvent", protos.getValue("MouseEvent"))
         for (n in listOf("MouseEvent", "FocusEvent")) getter(protos.getValue(n), "relatedTarget") { t, _, _ -> ev(t).relatedTarget }
         getter(protos.getValue("CustomEvent"), "detail") { t, _, _ -> (t as JSObject).getOwnProperty("detail")?.value ?: JSNull }
+        // the legacy initializers (document.createEvent('MouseEvents').initMouseEvent(...)) and the class names Object.prototype.toString reports
+        for ((n, p) in protos) if (p.getOwnProperty(symToStringTag) == null) p.defineData(symToStringTag, n, PC)
+        fun initBase(t: Any?, a: Array<Any?>) { val e = ev(t); if (e.dispatching) return; e.type = JS.toStringSafe(a.arg(0)); e.bubbles = JS.toBoolean(a.arg(1)); e.cancelable = JS.toBoolean(a.arg(2)) }
+        method(protos.getValue("Event"), "initEvent", 1) { t, a, _ -> initBase(t, a); Undefined }
+        method(protos.getValue("UIEvent"), "initUIEvent", 1) { t, a, _ -> initBase(t, a); ev(t).defineData("detail", a.arg(4).let { if (it === Undefined) 0.0 else it }, PWEC); Undefined }
+        method(protos.getValue("CustomEvent"), "initCustomEvent", 1) { t, a, _ -> initBase(t, a); ev(t).defineData("detail", a.arg(3).let { if (it === Undefined) JSNull else it }, PWEC); Undefined }
+        method(protos.getValue("MouseEvent"), "initMouseEvent", 1) { t, a, _ ->
+            initBase(t, a); val e = ev(t)
+            for ((i, k) in listOf("detail", "screenX", "screenY", "clientX", "clientY").withIndex()) e.defineData(k, a.arg(4 + i).let { if (it === Undefined) 0.0 else JS.toNumber(it) }, PWEC)
+            for ((i, k) in listOf("ctrlKey", "altKey", "shiftKey", "metaKey").withIndex()) e.defineData(k, JS.toBoolean(a.arg(9 + i)), PWEC)
+            e.defineData("button", a.arg(13).let { if (it === Undefined) 0.0 else JS.toNumber(it) }, PWEC)
+            if (a.arg(14) is NodeObj) e.relatedTarget = a.arg(14)
+            Undefined
+        }
         installTargetMethods(global)
     }
 }

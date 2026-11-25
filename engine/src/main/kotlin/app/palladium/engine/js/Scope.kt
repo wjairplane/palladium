@@ -19,6 +19,8 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
     val vars = LinkedHashMap<String, VarInfo>()
     /** Name-based (dynamic) access required: direct eval or with in scope. */
     var dynamic = false
+    /** Sloppy direct eval: the var/function names it declares in the caller's variable environment (they are not bindings of the eval's own scope). */
+    var evalVars: List<String> = emptyList()
     var runtime = false
     var size = 0
     val funcDecls = ArrayList<FuncNode>()
@@ -64,6 +66,11 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         program.scope = root
         hoistVars(program.body, root)
         declareLexical(program.body, root)
+        if (kind == "eval" && !root.strict) {
+            // `eval("var b = 1")` creates b in the CALLER's variable environment: the eval's own scope has no binding for it, so every use is by name
+            val names = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
+            root.evalVars = names; names.forEach { root.vars.remove(it) }; root.dynamic = true
+        }
         for (s in program.body) visit(s, root)
         resolveAll()
         return root

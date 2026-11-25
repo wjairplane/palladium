@@ -107,7 +107,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c = Ctx(null, null, root)
         if (root.kind == "eval" && !root.strict) {
             // sloppy eval: var/function declarations go to the caller's variable environment
-            val varNames = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
+            val varNames = root.evalVars
             for (nm in varNames) c.emit(Op.DECLARE_NAME_VAR, c.const(nm))
         }
         isModule = root.kind == "module"

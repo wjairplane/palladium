@@ -108,7 +108,8 @@ object DomBindings {
         hub.install()
         hub.installTargetMethods(nodeProto)
         // Object.prototype.toString says what a node is, as on the web: Vue's reactive() leaves "HTMLElement" alone but wraps a plain "Object" in a Proxy (which getComputedStyle then refuses)
-        getter(nodeProto, symToStringTag) { t, _, _ -> when (val n = (t as? NodeObj)?.node) { is Element -> if (n.namespace == Element.HTML_NS) "HTMLElement" else if (n.namespace == Element.SVG_NS) "SVGElement" else "Element"; is Text -> "Text"; is Comment -> "Comment"; is Document -> "HTMLDocument"; is DocumentFragment -> "DocumentFragment"; else -> Undefined } }
+        val tagNames = HashMap<String, String>()   // img -> HTMLImageElement, filled below with the interface list
+        getter(nodeProto, symToStringTag) { t, _, _ -> when (val n = (t as? NodeObj)?.node) { is Element -> if (n.namespace == Element.HTML_NS) (tagNames[n.localName] ?: "HTMLElement") else if (n.namespace == Element.SVG_NS) "SVGElement" else "Element"; is Text -> "Text"; is Comment -> "Comment"; is Document -> "HTMLDocument"; is DocumentFragment -> "DocumentFragment"; else -> Undefined } }
         val host = Host(hub, ::wrap, layout)
         ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub, host)
 
@@ -596,6 +597,7 @@ object DomBindings {
                 "HTMLOptGroupElement" to setOf("optgroup"), "HTMLFieldSetElement" to setOf("fieldset"), "HTMLLegendElement" to setOf("legend"), "HTMLProgressElement" to setOf("progress"),
                 "HTMLMeterElement" to setOf("meter"), "HTMLTrackElement" to setOf("track"), "HTMLQuoteElement" to setOf("blockquote", "q"), "HTMLDataElement" to setOf("data"),
                 "HTMLTimeElement" to setOf("time"), "HTMLMapElement" to setOf("map"), "HTMLAreaElement" to setOf("area"), "HTMLOutputElement" to setOf("output"), "HTMLDataListElement" to setOf("datalist"))) {
+            for (tg in tags) tagNames.putIfAbsent(tg, n)
             val c = nativeCtor(n, 0, illegal); c.defineData("prototype", elementProto, 0)
             c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.let { it.namespace == Element.HTML_NS && it.localName in tags } ?: false }, 0)
             global.defineData(n, c, PWC)
