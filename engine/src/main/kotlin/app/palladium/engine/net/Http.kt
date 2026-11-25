@@ -263,7 +263,8 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             trace?.let { t -> t(url, describe(method, url, hdrs, if (req.credentials) cookies.names(url, site) else emptyList())) }
             networkRequests.incrementAndGet()
             try {
-                if (body != null && method != "GET" && method != "HEAD") { conn.doOutput = true; conn.outputStream.use { it.write(body) } }
+                // a POST/PUT/PATCH without a body still says `Content-Length: 0`, as browsers do: without it servers answer 411 (Google's `gen_204` beacons did, which its own error reporter then reports)
+                if (method != "GET" && method != "HEAD" && (body != null || method == "POST" || method == "PUT" || method == "PATCH")) { conn.doOutput = true; conn.outputStream.use { it.write(body ?: ByteArray(0)) } }
                 val status = conn.responseCode
                 val headers = conn.headerFields.filterKeys { it != null }
                 headers.entries.filter { it.key.equals("accept-ch", true) || it.key.equals("critical-ch", true) }.flatMap { it.value }.flatMap { it.split(',') }.map { it.trim().lowercase() }.filter { it.startsWith("sec-ch-") }.toSet()

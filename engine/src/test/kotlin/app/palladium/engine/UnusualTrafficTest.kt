@@ -290,6 +290,18 @@ class UnusualTrafficTest {
         assertEquals(at.sorted(), at, "headers keep the order they were set in: $names")
     }
 
+    @Test fun aPostWithoutABodyStillSendsContentLengthZero() {
+        val ss = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val raw = java.util.concurrent.atomic.AtomicReference("")
+        val th = Thread { ss.accept().use { c -> val buf = ByteArray(8192); val n = c.getInputStream().read(buf); raw.set(String(buf, 0, n)); c.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray()) } }
+        th.start()
+        val r = HttpClient().also { it.cacheEnabled = false }.fetch(Request("http://127.0.0.1:${ss.localPort}/gen_204?x=1", method = "POST", body = null))
+        th.join(5000); ss.close()
+        assertEquals(204, r.status)
+        assertTrue(raw.get().startsWith("POST /gen_204?x=1 HTTP/1.1\r\n"), raw.get())
+        assertTrue(raw.get().lines().any { it.equals("Content-Length: 0", ignoreCase = true) }, "a bodiless POST must say Content-Length: 0 (servers answer 411 otherwise):\n" + raw.get())
+    }
+
     @Test fun siteAndAcceptLanguageHelpers() {
         assertEquals("example.co.uk", RequestPolicy.registrableDomain("www.example.co.uk")); assertEquals("google.com", RequestPolicy.registrableDomain("accounts.google.com"))
         assertEquals("a.github.io", RequestPolicy.registrableDomain("x.a.github.io")); assertEquals("127.0.0.1", RequestPolicy.registrableDomain("127.0.0.1"))
