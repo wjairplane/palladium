@@ -451,4 +451,14 @@ class IframeTest {
         assertEquals("true", eval(frame(p), "out = String(parent.Array.from([1]) instanceof parent.Array)"))
         assertEquals("true", eval(frame(p), "out = String(new parent.Error('x') instanceof parent.Error)"))
     }
+
+    @Test fun whatACallFromAFrameQueuesInTheParentRunsWithoutAnyOtherParentTask() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>window.fired = 0; window.micro = 0; function kick() { setTimeout(function () { window.fired = 1 }, 0); Promise.resolve().then(function () { window.micro = 1 }) }</script>"
+        pages["/child"] = "<!doctype html><body><script>1</script>"
+        val p = open("/main")
+        eval(frame(p), "parent.kick()")
+        // read the parent's globals directly (an `eval` of the harness would be a parent task and run its timers itself)
+        val g = p.scriptGlobal()!!
+        waitUntil(5000) { g.get("fired", g) == 1.0 && g.get("micro", g) == 1.0 }
+    }
 }

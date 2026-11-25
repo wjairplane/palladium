@@ -85,6 +85,30 @@ object JsBench {
             var re = /\s*(\d+|[A-Za-z_]\w*|"(?:[^"\\]|\\.)*"|[{}()\[\],;:+\-*\/=<>!?]+)/g, n = 0, m;
             for (var r = 0; r < 4; r++) { re.lastIndex = 0; while ((m = re.exec(text)) !== null) n += m[1].length } n
         """.trimIndent(), runs = 3),
+        Case("obfuscated decode", """
+            // reCAPTCHA's worker decodes its program like this: UTF-8 into a plain array, base64 through a closure and a char table, XOR with a PRNG closure
+            (function () {
+              var N = 20000, text = ''; for (var i = 0; i < N; i++) text += String.fromCharCode(32 + (i * 7) % 90) + (i % 97 == 0 ? '\u00e9' : '');
+              function utf8(k) { var G = [], S, I = 0, F, R = 63, O = [240, 12, 128], C = ['charCodeAt', 25, 4];
+                for (S = 0; S < k.length; S++) F = k[C[0]](S), F < O[2] ? G[I++] = F : (F < 2048 ? G[I++] = F >> 6 | 192 : ((F & 64512) == 55296 && S + 1 < k.length && (k[C[0]](S + 1) & 64512) == 56320 ? (F = 65536 + ((F & 1023) << 10) + (k[C[0]](++S) & 1023), G[I++] = F >> 18 | O[0], G[I++] = F >> O[1] & R | O[2]) : G[I++] = F >> O[1] | 224, G[I++] = F >> 6 & R | O[2]), G[I++] = F & R | O[2]);
+                return G }
+              var alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=', Bn = {}; for (var i = 0; i < alpha.length; i++) Bn[alpha.charAt(i)] = i;
+              function b64enc(b) { var out = ''; for (var i = 0; i < b.length; i += 3) { var a = b[i], c = b[i + 1] || 0, d = b[i + 2] || 0; out += alpha.charAt(a >> 2) + alpha.charAt((a & 3) << 4 | c >> 4) + alpha.charAt((c & 15) << 2 | d >> 6) + alpha.charAt(d & 63) } return out }
+              function b64dec(S) { var I = 0, out = [], N = function (d, x, K) { for (; I < S.length;) { if (K = (x = S.charAt(I++), Bn[x]), K != null) return K; if (!Bn.hasOwnProperty(x)) throw Error('bad ' + x) } return d }, F, C, Z, O, G = [64, 6, 0], J = 0;
+                for (;;) { F = (C = N(-1), Z = N(G[2]), O = N(G[2]), N(G[2])); if (C == -1) break; out[J++] = C << 2 | Z >> 4; if (O != 64) out[J++] = (Z & 15) << 4 | O >> 2 } return out }
+              function prng(seed) { var s = seed | 0; return function () { s = (s * 1103515245 + 12345) & 0x7fffffff; return s >> 16 & 255 } }
+              function decrypt(F, seed) { var O = prng(seed), I = ''; for (var G = 0; G < F.length; G++) I += String.fromCharCode(F.charCodeAt(G) ^ O()); return I }
+              var t = 0; for (var r = 0; r < 3; r++) { var b = utf8(text); t += b.length; var e = b64enc(b); t += b64dec(e).length; t += decrypt(text, 7).length } return t })()
+        """.trimIndent()),
+        Case("obfuscated dispatch", """
+            // the shape of reCAPTCHA's functions: dozens of parameters of which few are passed, constant tables made on every call, bit tests on a selector, calls through arrays of functions
+            (function () {
+              var W = [];
+              function f0(p, R, k, S, F, O, I, G, Z, C, a, E, h, U, N, f, d, x, K, D, T, J, M, g, v, m, Y, V, t, B) { if (B = [0, 'S', 3], (p >> 1 & 7) == 2 && (S && !k.n && (k.n = R), k.m = S), (p | 48) == p) { for (D = (C = [1, 255, 4], J = []), K = 0; K < O.length; K++) J[K] = O[K] ^ C[1]; return J.length } return p & 15 }
+              function f1(p, R, k, S, F, O, I, G, Z, C, a, E, h, U, N, f, d, x, K, D, T, J, M, g, v, m, Y, V, t, B) { return (p + 3 & 29) < p && W[0](p ^ 48, R, k, S, F, [1, 2, 3, 4]) || (p >> 2 & 3) }
+              W[0] = f0; W[1] = f1;
+              var t = 0, k = { n: 0, m: 0 }; for (var i = 0; i < 60000; i++) { t += W[i & 1](i, 1, k, i & 3, 0, [i, 2, 3]) | 0 } return t })()
+        """.trimIndent()),
         Case("compile synthetic", "COMPILE"),
         Case("compile bundle", "BUNDLE", runs = 3),
     )

@@ -14,13 +14,13 @@ class Closure(proto: JSObject?, @JvmField val code: FunctionCode, @JvmField val 
     override val isConstructor: Boolean get() = !code.isArrow && !code.isAsync && !code.isGenerator && (code.kind == "normal" || code.isClassConstructor)
     override fun call(thisArg: Any?, args: Array<Any?>): Any? {
         val r = realm!!
-        // called from another realm (a frame calling its parent's function, a port bridge delivering a message): what it queued in [r] (timers, promise jobs) needs a turn of r's own
-        if (Realm.currentOrNull() === r) return r.vm.callFunction(this, thisArg, args)
+        // called while the realm is idle: a call from another realm (a frame calling its parent's function, a port bridge delivering a message) or from the host. What it queued in [r] (timers, promise jobs) needs a turn of r's own
+        if (r.vm.depth > 0) return r.vm.callFunction(this, thisArg, args)
         try { return r.vm.callFunction(this, thisArg, args) } finally { r.foreignWork?.invoke() }
     }
     override fun construct(args: Array<Any?>, newTarget: JSObject): Any? {
         val r = realm!!
-        if (Realm.currentOrNull() === r) return r.vm.constructFunction(this, args, newTarget)
+        if (r.vm.depth > 0) return r.vm.constructFunction(this, args, newTarget)
         try { return r.vm.constructFunction(this, args, newTarget) } finally { r.foreignWork?.invoke() }
     }
     override fun debugName() = (getOwnData("name") as? String)?.ifEmpty { code.name.ifEmpty { "anonymous" } } ?: code.name
@@ -120,7 +120,8 @@ private val CONTINUE = Any()
 class VM(val realm: Realm) {
     init { JsSampler.register(this) }
     private companion object { const val POOL_REGS = 72; const val POOL_DEPTH = 64 }
-    private var depth = 0
+    /** How many `run`s of this VM are active (0: idle). */
+    @JvmField var depth = 0
     /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack; Node allows about 2300 nested callbacks, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). */
     private val MAX_RUN_DEPTH = 4000
     private var ticks = 0
@@ -382,7 +383,7 @@ class VM(val realm: Realm) {
                 Op.COPY_SCOPE -> f.scope = f.scope!!.copy()
                 Op.GET_PROP -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic) }
                 Op.GET_METHOD -> { val key = consts[code[pc]]; val ic = code[pc + 1]; pc += 2; val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getPropIC(o, key!!, f.code, ic); f.push(o) }
-                Op.ARG_RUN -> { val i = code[pc]; val n = minOf(code[pc + 2], f.argc - i); if (n > 0) System.arraycopy(f.args, i, regs, code[pc + 1], n); pc += 3 }
+                Op.ARG_RUN -> { val i = code[pc]; val r = code[pc + 1]; var n = minOf(code[pc + 2], f.argc - i); val a = f.args; while (--n >= 0) regs[r + n] = a[i + n]; pc += 3 }
                 Op.LOAD_REG2 -> { val a = StrAcc.rv(regs[code[pc]]); val b = StrAcc.rv(regs[code[pc + 1]]); pc += 2; f.push(a); f.push(b) }
                 Op.GET_PROP_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
                 Op.GET_METHOD_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
