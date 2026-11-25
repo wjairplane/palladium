@@ -28,7 +28,7 @@ object NetApis {
      * [background] runs a task off the script thread (false if it can't: the page is closing) and [post] brings one back to it as
      * a task; given both (a live page), fetch and async XHR don't block the script thread.
      */
-    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String, referrerPolicy: () -> String = { "" }, background: ((() -> Unit) -> Boolean)? = null, post: (((() -> Unit)) -> Unit)? = null) = with(r) {
+    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String, referrerPolicy: () -> String = { "" }, background: ((() -> Unit) -> Boolean)? = null, post: (((() -> Unit)) -> Unit)? = null, blobOwner: Any? = null) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val docUrl = doc.url
         val docOrigin = origin(docUrl)
@@ -57,6 +57,10 @@ object NetApis {
             val alg = str(a.arg(0)).takeIf { it in setOf("SHA-1", "SHA-256", "SHA-384", "SHA-512") } ?: throw typeError("Unrecognized algorithm name")
             TypedArrays.newUint8Array(r, java.security.MessageDigest.getInstance(alg).digest(TypedArrays.bytesOf(a.arg(1)) ?: ByteArray(0)))
         }
+        // blob: URLs (URL.createObjectURL); a worker's `base` is its creator's document URL for relative URLs
+        method(net, "blobUrl", 2) { _, a, _ -> http.blobs.create(TypedArrays.bytesOf(a.arg(0)) ?: ByteArray(0), str(a.arg(1)), docOrigin, blobOwner) }
+        method(net, "blobRevoke", 1) { _, a, _ -> http.blobs.revoke(str(a.arg(0))); Undefined }
+        method(net, "base", 0) { _, _, _ -> docUrl }
         /** A request as the script made it, checked and ready to go to the network (built on the script thread). */
         class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean, val noCors: Boolean = false)
         class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray, val opaque: Boolean = false)
@@ -64,8 +68,8 @@ object NetApis {
         fun prepare(a: Array<Any?>): Prepared {
             val method = str(a.arg(0)).uppercase(); val abs = str(a.arg(1)); val creds = str(a.arg(4))
             val scheme = abs.substringBefore(':').lowercase()
-            if (scheme != "http" && scheme != "https" && scheme != "data") throw typeError("Failed to fetch: unsupported URL scheme '$scheme'")
-            val cross = scheme != "data" && origin(abs) != docOrigin
+            if (scheme != "http" && scheme != "https" && scheme != "data" && scheme != "blob") throw typeError("Failed to fetch: unsupported URL scheme '$scheme'")
+            val cross = scheme != "data" && scheme != "blob" && origin(abs) != docOrigin
             val headers = LinkedHashMap<String, String>()
             (a.arg(2) as? JSArray)?.let { arr ->
                 for (i in 0 until arr.length.toInt()) { val p = arr.getIndex(i) as? JSObject ?: continue; val k = str(p.get("0", p)); if (k.lowercase() !in FORBIDDEN && !k.lowercase().startsWith("sec-") && !k.lowercase().startsWith("proxy-")) headers[k] = str(p.get("1", p)) }

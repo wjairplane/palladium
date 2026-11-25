@@ -31,6 +31,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     val topPage: Page get() = parentPage?.topPage ?: this
     /** What page scripts, layouts and the host's reads of this page hold while they work: the top-level page's own, so a frame tree is one unit (one script thread, one lock). */
     @JvmField var monitor: Any = this
+    /** Live dedicated workers in this whole frame tree (counted on the top page): see [WorkerLimits]. */
+    internal val workerCount = java.util.concurrent.atomic.AtomicInteger()
     /** The iframes of this page's document and the documents they show. */
     val frames = FrameSet(this)
     /** Frames made so far in this whole frame tree (counted on the top page): past [FrameLimits.MAX_FRAMES] the rest stay blank. */
@@ -819,6 +821,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun retire() {
         val sr = scripts; scripts = null
         sr?.release("navigating away")
+        http.blobs.dropOwner(this)
         frames.retireAll()
         var ending = sr   // the release thread lets go of the runner (its timers, module table and queues) before it collects
         onImageSettled = null; onSheetSettled = null; onRealmCreated = null
@@ -834,7 +837,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun release() { retire(); frames.releaseAll(); images.clear(); tree = null }
 
     /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
-    fun shutdown() { scripts?.shutdown(); frames.shutdownAll(); pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
+    fun shutdown() { scripts?.shutdown(); http.blobs.dropOwner(this); frames.shutdownAll(); pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
 
     // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
     private val fetching = java.util.concurrent.atomic.AtomicInteger()

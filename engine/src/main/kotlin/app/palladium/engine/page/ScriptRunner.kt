@@ -123,6 +123,8 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
     @Volatile private var hasPending = false
     @Volatile private var realm: Realm? = null
     private var host: DomBindings.Host? = null
+    /** The dedicated workers this window's scripts made (see Workers.kt). */
+    internal val workers = WorkerSet(this, page)
     /** True while the page still has timers or animation frames waiting. */
     val busy: Boolean get() = !stopped && hasPending
     /** Layout geometry, page environment and scroll/resize delivery for this page's scripts (see PageLayout). */
@@ -217,6 +219,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         parts.add("$nErrors error${if (nErrors == 1) "" else "s"}" + if (nNotShown > 0) " ($nNotShown not shown)" else "")
         if (nModulesFailed > 0) parts.add("$nModulesFailed modules failed")
         realm?.let { if (it.moduleMap.isNotEmpty()) parts.add("${it.moduleMap.size} module files") }
+        workers.summary()?.let { parts.add(it) }
         if (nBudget > 0) parts.add("$nBudget stopped by the time budget")
         if (deadlineHit) parts.add(if (loadOutlasted) "load deadline passed, scripts go on" else "load deadline hit")
         if (realm != null && !stopped) { parts.add("${pending.size} timers pending"); parts.add(if (page.liveScripts) "live" else "deterministic") }
@@ -253,6 +256,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         val was = stopped
         stopped = true; live = false
         realm?.interrupted = true
+        workers.terminateAll(reason)
         while (true) (inflight.poll() ?: break).cancel(true)   // abandoned: a fetch that still finishes posts nothing
         for (f in modFetches.values) f.completeExceptionally(java.util.concurrent.CancellationException())
         modFetches.clear(); importReady.clear()
@@ -291,6 +295,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         try { executor.execute {
             if (changed && live && !stopped) page.platform.log(if (v) "scripts: timers resumed (page visible)" else "scripts: timers paused (page hidden, ${pending.size} pending)")
             if (visible && held.isNotEmpty()) { val tasks = ArrayList(held); held.clear(); for (t in tasks) runTask(t) }
+            if (visible) workers.resume()
             if (visible && dynHeld) { dynHeld = false; pumpDynamic(false); pumpImports(false); afterTask() }
             rearm()
         } } catch (e: RejectedExecutionException) {}
@@ -471,9 +476,11 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
          if (nErrors <= MAX_ERROR_LINES) page.platform.log(line) else nNotShown++ }
 
     /** Out of memory: the page's scripts are dropped from the app's heap rather than risking the whole app. */
+    internal fun workerOutOfMemory() = outOfMemory("a worker")
     private fun outOfMemory(what: String) {
         stopped = true; live = false
         realm?.interrupted = true
+        workers.terminateAll("out of memory")
         timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
         dynQueue.clear(); while (true) (inflight.poll() ?: break).cancel(true)
         realm = null; host = null; page.onImageSettled = null; page.onSheetSettled = null
@@ -553,8 +560,9 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         h.docUrl = { page.doc.url }
         WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
         FontApis.install(r, page.doc, h, page.fontSet) { page.syncFontRules() }
-        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy }, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
-        else NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy })
+        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy }, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) }, blobOwner = page)
+        else NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy }, blobOwner = page)
+        WorkerApis.install(r, workers)
         installWindow(r)
         setupMs = (System.nanoTime() - setup0) / 1_000_000
         page.onRealmCreated?.invoke(r)
@@ -608,17 +616,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             rr.isolate { h.hub.dispatch(rr.global, ev) }
         }
     }
-    /** A MessagePort of [from] sent to another window: a port of [to] takes its place, the old one forwarding both ways (messages are cloned into the realm they go to). */
-    private fun transferPort(from: Realm, to: Realm, port: JSObject): Any? {
-        val ctor = to.global.get("MessageChannel", to.global) as? JSObject ?: return JSNull
-        val ch = to.construct(ctor, emptyArray()) as JSObject
-        val p2 = ch.get("port1", ch) as? JSObject ?: return JSNull
-        val bridge = JSObject(to.objectProto, to.emptyShape)
-        bridge.defineData("_deliver", to.native("_deliver", 1) { _, a, _ -> from.call(port.get("_peerDeliver", port), port, arrayOf(StructuredClone(to, from).clone(a.arg(0)))); Undefined }, PWC)
-        to.call(p2.get("_link", p2), p2, arrayOf(bridge))
-        from.call(port.get("_forward", port), port, arrayOf(from.native("forward", 1) { _, a, _ -> to.call(p2.get("_deliver", p2), p2, arrayOf(StructuredClone(from, to).clone(a.arg(0)))); Undefined }))
-        return p2
-    }
+    private fun transferPort(from: Realm, to: Realm, port: JSObject): Any? = Ports.transfer(from, to, port)
     /** The global object of the page's window (see [ensureRealm]). */
     fun globalObject(): JSObject? = ensureRealm()?.global
 

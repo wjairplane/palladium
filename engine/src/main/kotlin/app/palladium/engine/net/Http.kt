@@ -202,6 +202,8 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     val cache = HttpCache()
     /** `localStorage` of the pages loaded through this client, by origin: in memory, for the session, separate for each client (so private tabs, which have their own, share none with normal ones). */
     val storage = WebStorage()
+    /** The objects behind `blob:` URLs made by page scripts (see [BlobStore]). */
+    val blobs = BlobStore()
     /** Off for private tabs: nothing is kept, in memory or on disk, and no response is shared. */
     var cacheEnabled = true
     private val inflight = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<Response>>()
@@ -226,6 +228,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
     private fun fetchRaw(req: Request): Response {
         val scheme = req.url.substringBefore(':').lowercase()
         if (scheme == "data") return DataUrl.decode(req.url)
+        if (scheme == "blob") return blobs.response(req.url) ?: throw java.io.IOException("Failed to fetch a blob URL that does not exist or was revoked")
         if (scheme == "about") return Response(req.url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), "<!doctype html><html><head><title></title></head><body></body></html>".toByteArray())
         if (scheme != "http" && scheme != "https") throw java.io.IOException("Unsupported scheme: $scheme")
         if (req.method != "GET" || req.body != null || !cacheEnabled || req.headers.keys.any { it.equals("cache-control", true) || it.equals("range", true) }) return network(req, null)

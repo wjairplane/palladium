@@ -2,6 +2,7 @@
   'use strict';
   const N = g.__net;
   delete g.__net;
+  const baseURL = () => (g.document ? g.document.URL : N.base());   // a worker has no document: its creator's URL
   const def = (o, props) => { for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: false }); };
 
   // ---------------------------------------------------------------- errors
@@ -37,6 +38,10 @@
     arrayBuffer() { return Promise.resolve(BYTES.get(this).buffer.slice(0)); }
     slice(s = 0, e = this.size, t = '') { const b = new Blob([], { type: t }); BYTES.set(b, BYTES.get(this).slice(s, e)); return b; }
   }
+  if (g.URL) def(g.URL, {
+    createObjectURL(b) { if (!(b instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed."); return N.blobUrl(BYTES.get(b), b.type); },
+    revokeObjectURL(u) { N.blobRevoke(String(u)); },
+  });
   class File extends Blob {
     constructor(parts, name, opts = {}) { super(parts, opts); this.name = String(name); this.lastModified = opts.lastModified === undefined ? Date.now() : opts.lastModified; }
   }
@@ -154,7 +159,7 @@
     constructor(input, init = {}) {
       init = init || {};
       const src = input instanceof Request ? input : null;
-      this.url = new URL(String(src ? src.url : input), g.document.URL).href;
+      this.url = new URL(String(src ? src.url : input), baseURL()).href;
       this.method = String(init.method || (src && src.method) || 'GET').toUpperCase();
       this.headers = new Headers(init.headers !== undefined ? init.headers : src && src.headers);
       this.credentials = init.credentials || (src && src.credentials) || 'same-origin';
@@ -201,7 +206,7 @@
       this._h = new Headers(); this._rh = new Headers(); this._aborted = false;
     }
     open(method, url, async = true) {
-      this._method = String(method).toUpperCase(); this._url = new URL(String(url), g.document.URL).href; this._async = async !== false;
+      this._method = String(method).toUpperCase(); this._url = new URL(String(url), baseURL()).href; this._async = async !== false;
       this._h = new Headers(); this._aborted = false; this._setState(1);
     }
     setRequestHeader(k, v) { if (this.readyState !== 1) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError'); this._h.append(k, v); }
