@@ -26,7 +26,15 @@ object LoadProfile {
         val platform = object : Platform by AwtPlatform {
             override fun log(msg: String) { logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
         }
-        val http = HttpClient(); Snapshot.install(http)   // SNAP=<dir>: record the load's responses, replay them in later runs
+        val http = HttpClient(); Snapshot.install(http)
+        // PROFILE_LANG=en-GB,en: Accept-Language / navigator.languages (the tablet in the field is en-GB); PROFILE_UA=desktop|<ua string>
+        System.getenv("PROFILE_LANG")?.let { http.acceptLanguage = HttpClient.acceptLanguageFor(it.split(',')) }
+        System.getenv("PROFILE_UA")?.let { http.userAgent = if (it == "desktop") HttpClient.DESKTOP_UA else it }
+        // JS_TRACE_CAUGHT=1: every exception a page script's catch receives (message, where thrown, where caught) on stderr
+        if (System.getenv("JS_TRACE_CAUGHT") == "1") app.palladium.engine.js.JsDebug.caught = { ex, f -> System.err.println("caught: " + app.palladium.engine.js.JsDebug.describeCaught(ex, f)) }
+        // PROFILE_NET=1: every request that is not a plain GET (and every request to a path containing PROFILE_NET_URL) with its body, on stderr
+        if (System.getenv("PROFILE_NET") == "1") { val prev = http.replay; val only = System.getenv("PROFILE_NET_URL")
+            http.replay = { req -> if ((req.method != "GET" && req.method != "OPTIONS") || (only != null && only in req.url)) System.err.println("net: ${req.method} ${req.url}" + (req.body?.let { "\n  body: " + String(it, Charsets.UTF_8).take(3000) } ?: "")); prev?.invoke(req) } }   // SNAP=<dir>: record the load's responses, replay them in later runs
         val done = CountDownLatch(1)
         val layoutExec = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-layout").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
         val ui = Executors.newSingleThreadExecutor { r -> Thread(r, "ui").also { it.isDaemon = true } }

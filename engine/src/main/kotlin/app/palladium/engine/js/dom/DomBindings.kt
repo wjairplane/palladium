@@ -146,6 +146,18 @@ object DomBindings {
             doc.batch { self(t).removeChild(old); insert(self(t), n, ref) }; a.arg(1)
         }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
+        // Node.compareDocumentPosition (DOM Standard): a bit mask of where `other` is relative to this node
+        method(nodeProto, "compareDocumentPosition", 1) { t, a, _ ->
+            val me = self(t); val o = a.arg(0).let { if (JS.isNullish(it)) throw typeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.") else nodeOf(it) }
+            if (me === o) return@method 0.0
+            fun chain(n: Node): List<Node> { val l = ArrayList<Node>(); var c: Node? = n; while (c != null) { l.add(c); c = c.parent }; l.reverse(); return l }
+            val a1 = chain(me); val b1 = chain(o)
+            if (a1[0] !== b1[0]) return@method (1 or 32 or (if (System.identityHashCode(a1[0]) < System.identityHashCode(b1[0])) 4 else 2)).toDouble()   // disconnected: a consistent but arbitrary order
+            var i = 0; while (i < a1.size && i < b1.size && a1[i] === b1[i]) i++
+            if (i == b1.size) return@method (8 or 2).toDouble()   // other is an ancestor: it contains this and precedes it
+            if (i == a1.size) return@method (16 or 4).toDouble()  // other is a descendant
+            (if (b1[i].indexIn(b1[i - 1]) < a1[i].indexIn(a1[i - 1])) 2 else 4).toDouble()
+        }
         method(nodeProto, "isSameNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && nodeOf(it) === self(t) } }
         // structural equality (DOM spec "equals"): same type and name, same data or attributes (any order), pairwise-equal children
         fun equalNodes(x: Node, y: Node): Boolean {
@@ -489,6 +501,7 @@ object DomBindings {
         getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
         GeometryApis.installDocument(r, docProto, host) { wrap(it) }
         Traversal.install(r, docProto, ::wrap) { (it as? NodeObj)?.node }
+        Serialization.install(r, doc.url, ::wrap) { (it as? NodeObj)?.node }
         getter(docProto, "activeElement") { t, _, _ -> val d = self(t) as Document; val f = d.focusedElement
             val root = f?.treeRoot(); wrap(if (f != null && root === d) f else if (f != null && root is ShadowRoot && root.host.treeRoot() === d) root.host else d.body) }
         method(docProto, "hasFocus", 0) { _, _, _ -> true }

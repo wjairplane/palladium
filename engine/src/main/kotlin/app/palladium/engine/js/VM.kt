@@ -56,6 +56,21 @@ class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
 
 class Suspended(val value: Any?, val isAwait: Boolean)
 
+/**
+ * Diagnostics for pages whose scripts swallow their own errors (Google's `_DumpException` reports to the server and carries on): when [caught] is set,
+ * every exception a script's `catch` receives is passed to it with the frame whose handler took it. Null (the normal case) costs one field read per caught exception.
+ */
+object JsDebug {
+    @JvmField @Volatile var caught: ((ex: Any?, handler: Frame) -> Unit)? = null
+    /** "TypeError: x is not a function at file:line:col (created) / caught at file:line:col", one line. */
+    fun describeCaught(ex: Any?, handler: Frame): String {
+        val what = try { JSException.describe(ex) } catch (e: Throwable) { "?" }
+        val made = (ex as? JSError)?.trace?.firstOrNull()?.toString() ?: "?"
+        val c = handler.code; val pc = maxOf(handler.pc - 1, 0)
+        return "$what | thrown at $made | caught in ${c.name.ifEmpty { "<anonymous>" }} (${c.fileName}:${c.lineAt(pc)}:${c.colAt(pc)})"
+    }
+}
+
 /** One line of a JS stack trace. */
 class StackLine(val fn: String, val file: String, val line: Int, val col: Int) {
     val where get() = "$file:$line:$col"
@@ -239,7 +254,7 @@ class VM(val realm: Realm) {
                     continue
                 }
                 f.sp = h.sp
-                if (h.catchPc >= 0) { f.push(ex); f.pc = h.catchPc; currentFrame = f; return f }
+                if (h.catchPc >= 0) { JsDebug.caught?.invoke(ex, f); f.push(ex); f.pc = h.catchPc; currentFrame = f; return f }
                 if (h.finallyPc >= 0) { pendingPush(f, Completion(Completion.THROW, ex)); f.pc = h.finallyPc; currentFrame = f; return f }
             }
             if (f === base) return null
