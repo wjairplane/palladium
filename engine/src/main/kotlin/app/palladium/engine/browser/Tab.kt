@@ -110,7 +110,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
     private fun fromScript(p: Page, dropped: (() -> Unit)? = null, action: () -> Unit) {
-        val guarded: () -> Unit = { if (p === page || p === loadingPage) action() else if (dropped != null) dropped() }
+        val guarded: () -> Unit = { val top = p.topPage; if (top === page || top === loadingPage) action() else if (dropped != null) dropped() }
         val l = listener
         if (l != null) l.onScriptAction(this, guarded) else guarded()
     }
@@ -353,8 +353,26 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     // ------------------------------------------------------------------ interaction
     /** The focused element (`document.activeElement`); lives on the document so that page scripts' `focus()`/`blur()` and taps agree. */
     var focused: Element?
-        get() = page.doc.focusedElement?.takeIf { it.isConnected }
+        get() = deepFocus(page)
         set(v) { page.doc.focusedElement = v }
+
+    /** The page (the tab's, or a frame of it) that owns [n]'s document. */
+    private fun pageOf(n: app.palladium.engine.dom.Node?): Page = page.ownerOf(n) ?: page
+    /** The focused element of [p]'s document, followed into the frame it is when that frame has a focused element of its own. */
+    private fun deepFocus(p: Page): Element? {
+        val e = p.doc.focusedElement?.takeIf { it.isConnected } ?: return null
+        val inner = p.frames.forElement(e)?.page?.let { deepFocus(it) }
+        return inner ?: e
+    }
+    /** Makes [e] (of [p]'s document) the focused element, and the frames around it focused in their parents; documents that had focus lose it. */
+    private fun setFocus(p: Page, e: Element?) {
+        clearFocus(page)
+        if (e == null) return
+        p.doc.focusedElement = e
+        var f = p.frameContext
+        while (f != null) { f.host.doc.focusedElement = f.element; f = f.host.frameContext }
+    }
+    private fun clearFocus(p: Page) { p.doc.focusedElement = null; for (c in p.frames.allContexts()) c.page?.doc?.focusedElement = null }
 
     /**
      * Handle a tap on [node] without waiting for page scripts: they get the click first, and its default action (follow a link,
@@ -362,7 +380,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      * a listener called preventDefault or the tab moved to another page meanwhile. [done] then gets true if the tap was handled.
      */
     fun click(node: Node?, at: String = "", done: ((Boolean) -> Unit)? = null) {
-        val p = page
+        val p = pageOf(node)
         val v = p.doc.renderVersion
         val target = try { tapTarget(node) } catch (e: Exception) { "? ($e)" }
         val handlers = java.util.concurrent.atomic.AtomicReference("?")
@@ -418,10 +436,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     n.isHtml("a", "area") && n.hasAttribute("href") -> {
                         val href = n.getAttribute("href")!!.trim()
                         if (href.startsWith("javascript:")) { defaultNote = "none (javascript: link)"; return false }
-                        val abs = UrlUtil.resolve(page.doc.url, href)
+                        val op = pageOf(n)
+                        val abs = UrlUtil.resolve(op.doc.url, href)
                         val target = n.getAttribute("target")
                         if (n.hasAttribute("download")) { defaultNote = "download ${LogUrl.plain(abs)}"; listener?.onDownload(this, abs, "", "attachment"); return true }
+                        val frame = if (target == "_blank") null else op.navigationTarget(target)
                         if (target == "_blank") { defaultNote = "open in new tab ${LogUrl.plain(abs)}"; listener?.onOpenInNewTab(this, abs) }
+                        else if (frame != null) { defaultNote = "navigate frame ${LogUrl.plain(abs)}"; frame.navigate(abs) }
                         else {
                             val sameDoc = abs.contains('#') && abs.substringBefore('#') == url.substringBefore('#')
                             defaultNote = (if (sameDoc) "fragment of this page " else "navigate ") + LogUrl.plain(abs) + (if (loading && !sameDoc) " (cancels the load in progress)" else "")
@@ -454,7 +475,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
         label?.let { l ->
             val forId = l.getAttribute("for")
-            val ctl = if (forId != null) page.doc.getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
+            val ctl = if (forId != null) (l.document ?: page.doc).getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
             if (ctl != null) { defaultNote = "label: tap its control"; click(ctl); return true }
         }
         if (focused != null) focus(null)
@@ -469,7 +490,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             "radio" -> {
                 val name = e.getAttribute("name")
                 val form = Forms.formOf(e)
-                val group = (form?.let { Forms.controls(it) } ?: page.doc.documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
+                val group = (form?.let { Forms.controls(it) } ?: (e.document ?: page.doc).documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
                 for (r in group) r.checked = false
                 e.checked = true; relayout()
             }
@@ -488,15 +509,19 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     private var valueAtFocus: Pair<Element, String>? = null
 
     fun focus(e: Element?) {
-        val old = page.doc.focusedElement
-        page.doc.focusedElement = e
+        val old = focused
+        setFocus(if (e != null) pageOf(e) else page, e)
         listener?.onFocusInput(this, e)
         invalidate()
         if (old !== e) {
             old?.let { fireChange(it) }
             valueAtFocus = if (e != null && e.isHtml("input", "textarea")) e to Forms.value(e) else null
-            val p = page
-            p.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false }
+            val po = old?.let { pageOf(it) }; val pn = e?.let { pageOf(it) }
+            // a focus move between two documents is two events in two realms: blur in the old one, focus in the new one
+            if (po != null && pn != null && po !== pn) {
+                po.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, null, trusted = true); false }
+                pn.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(null, e, trusted = true); false }
+            } else (pn ?: po ?: page).dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false }
         }
     }
 
@@ -506,7 +531,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         if (v.first !== e) return
         val now = Forms.value(e)
         valueAtFocus = e to now
-        if (now != v.second) page.dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e, trusted = true); false }
+        if (now != v.second) pageOf(e).dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e, trusted = true); false }
     }
 
     fun setValue(e: Element, v: String) { e.formValue = v; invalidate() }
@@ -517,7 +542,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         e.formValue = text
         e.document?.formStateChanged(e, looks = true)
         invalidate()
-        page.dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data, trusted = true); false }
+        pageOf(e).dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data, trusted = true); false }
     }
 
     /**
@@ -525,7 +550,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      * listener prevented them; then `keyup` follows. A page without scripts answers false at once.
      */
     fun pressKey(e: Element, key: String, code: String, keyCode: Int, done: (prevented: Boolean) -> Unit) {
-        val p = page
+        val p = pageOf(e)
         p.dispatchAsync("key handler", true, null, { prevented ->
             fromScript(p) { done(prevented); p.dispatchAsync("key handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.key("keyup", e, key, code, keyCode, trusted = true); false } }
         }, INPUT_QUEUE_MS) { h -> val d = h.hub.key("keydown", e, key, code, keyCode, trusted = true); val k = if (key == "Enter") h.hub.key("keypress", e, key, code, keyCode, trusted = true) else false; d || k }
@@ -545,8 +570,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** Typing without a keyboard (the self-test): focus [e] (events, no editor) and set its text, as if typed. */
     fun typeInto(e: Element, text: String) {
-        val old = page.doc.focusedElement
-        if (old !== e) { old?.let { fireChange(it) }; page.doc.focusedElement = e; valueAtFocus = e to Forms.value(e); page.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false } }
+        val old = focused
+        if (old !== e) { old?.let { fireChange(it) }; setFocus(pageOf(e), e); valueAtFocus = e to Forms.value(e); pageOf(e).dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old?.takeIf { pageOf(it) === pageOf(e) }, e, trusted = true); false } }
         userInput(e, text, "insertText", text)
     }
 
@@ -561,7 +586,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** The user submitted [form] (a tap on a submit button): constraint validation, then the page's `submit` event, and unless it was cancelled the form is sent. */
     fun submit(form: Element, submitter: Element?) {
-        val p = page
+        val p = pageOf(form)
         if (!form.hasAttribute("novalidate") && submitter?.hasAttribute("formnovalidate") != true) {
             val bad = app.palladium.engine.js.dom.FormApis.invalidControls(form)
             if (bad.isNotEmpty()) { platform.log("form: not submitted, ${bad.size} required field(s) empty"); focus(bad.first()); return }
@@ -571,8 +596,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** Send [form] (no `submit` event: that was fired already, or this is `form.submit()`). */
     private fun performSubmit(form: Element, submitter: Element?, userActivated: Boolean = false) {
-        val s = Forms.submission(form, submitter, page.doc.url) ?: return
+        val op = pageOf(form)
+        val s = Forms.submission(form, submitter, op.doc.url) ?: return
         if (focused != null) focus(null)
+        op.navigationTarget(s.target)?.let { it.navigate(s.url, s.method, s.body, s.contentType); return }
         if (s.target == "_blank") { listener?.onOpenInNewTab(this, s.url); return }
         load(s.url, s.method, s.body, s.contentType, referrer = page.url, userActivated = userActivated)
     }

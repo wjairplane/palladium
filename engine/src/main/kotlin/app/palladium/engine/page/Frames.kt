@@ -217,7 +217,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         val src = element.getAttribute("src")?.trim().orEmpty()
         when {
             srcdoc != null -> loadHtmlDocument(srcdoc, host.doc.url, inherit = true)
-            src.isEmpty() || src.equals("about:blank", true) -> if (page != null) loadHtmlDocument(BLANK, "about:blank", inherit = true)
+            src.isEmpty() || src.equals("about:blank", true) -> if (page != null) loadHtmlDocument(BLANK, "about:blank", inherit = true) else host.scriptRunner()?.postElementEvent(element, "load")   // the initial blank document is "loaded" at once
             src.startsWith("javascript:", true) -> {}
             else -> navigate(UrlUtil.resolve(host.doc.url, src))
         }

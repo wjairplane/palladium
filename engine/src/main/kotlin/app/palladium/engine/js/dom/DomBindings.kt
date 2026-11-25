@@ -70,6 +70,8 @@ object DomBindings {
         val geo = GeoCache(layout)
         var rects: DomRects? = null
         var images: ImageApi = NoImages
+        /** True for a frame's document: `document.open()`/`write()`/`close()` after load replace its content (ad scripts fill the blank frame they made this way). */
+        var rewritable = false
         /** The browsing contexts of this document's iframes (`contentWindow`, `contentDocument`); set by the page. */
         var frames: FrameBridge? = null
     }
@@ -503,8 +505,11 @@ object DomBindings {
         // Only while a parser script runs (the whole document is parsed before scripts run here, so this is the common case of
         // a script writing markup after itself): the markup goes in right after that script, and `<script>`s in it run next, as
         // parser scripts. Anywhere else it does nothing: after load it would wipe the page, and browsers ignore it from async scripts.
+        var writeBuf: StringBuilder? = null
+        fun openDoc() { writeBuf = StringBuilder(); doc.children.toList().forEach { doc.removeChild(it) }; host.readyState = "loading" }
         fun write(t: Any?, a: Array<Any?>) {
             val cs = host.currentScript
+            if ((cs == null || !cs.parserInserted || host.readyState != "loading") && host.rewritable && self(t) === doc) { if (writeBuf == null) openDoc(); writeBuf!!.append(a.joinToString("") { str(it) }); return }
             if (cs == null || !cs.parserInserted || host.readyState != "loading") { host.log("document.write ignored (only supported from a parser script while loading)"); return }
             val parent = cs.parent ?: return
             val ref = cs.nextSibling
@@ -514,6 +519,18 @@ object DomBindings {
                 parent.insertBefore(n, ref)
             }
             if (written.isNotEmpty()) host.onWrite(written)
+        }
+        method(docProto, "open", 0) { t, _, _ -> if (host.rewritable && self(t) === doc) openDoc(); t }
+        // closing parses what was written; its scripts run as the nodes go in (the page's insertion hook), in order
+        method(docProto, "close", 0) { t, _, _ ->
+            val buf = writeBuf
+            if (buf != null && self(t) === doc) {
+                writeBuf = null
+                val tmp = Html.parse(buf.toString(), doc.url)
+                doc.batch { for (c in tmp.children.toList()) { tmp.removeChild(c); doc.appendChild(c) } }
+                host.readyState = "complete"
+            }
+            Undefined
         }
         method(docProto, "write", 1) { t, a, _ -> write(t, a); Undefined }
         method(docProto, "writeln", 1) { t, a, _ -> write(t, arrayOf<Any?>(*a, "\n")); Undefined }

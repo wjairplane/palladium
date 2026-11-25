@@ -545,6 +545,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         r.hostPage = page; r.global.host = page
         scriptThread = Thread.currentThread()
         h.frames = frameBridge
+        h.rewritable = page.parentPage != null
         r.modules.host = moduleHost
         h.log = { page.platform.log("js: $it") }
         h.submitForm = { f, s -> page.onSubmit?.invoke(f, s) }
@@ -570,6 +571,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         if (stopped) return null
         realm?.let { return it }
         val r = setupRealm()
+        host?.readyState = "complete"   // made on demand, after the document was parsed: nothing is loading
         if (page.timersStarted) startLive()
         return r
     }
