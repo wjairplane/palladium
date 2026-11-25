@@ -188,10 +188,10 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     // ------------------------------------------------------------------ gestures
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; scrollTargets = null; return true }
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; scrollTargets = null; frameTargets = null; return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             scrolled = true
-            if (scrollInnerContainer(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale)) { invalidate(); return true }
+            if (scrollFrames(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale) || scrollInnerContainer(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale)) { invalidate(); return true }
             scrollXc += dx / scale; scrollYc += dy / scale
             clampScroll(); onScrollChanged?.invoke(scrollYc); invalidate(); return true
         }
@@ -258,6 +258,23 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     /** The overflow:auto/scroll elements under the finger when the gesture's first scroll event came, innermost first; null until then. One hit test per gesture, not one per event. */
     private var scrollTargets: List<Element>? = null
 
+    /** The iframes under the finger when the gesture's first scroll event came, innermost first (a frame scrolls its own document before the page around it does). */
+    private var frameTargets: List<app.palladium.engine.page.FrameContext>? = null
+
+    /** A drag that starts inside an iframe scrolls that frame's document while it can; true if it moved. */
+    private fun scrollFrames(x: Float, y: Float, dx: Double, dy: Double): Boolean {
+        val t = tab ?: return false
+        val targets = frameTargets ?: run {
+            val found = ArrayList<app.palladium.engine.page.FrameContext>()
+            val top = t.page
+            var p = top.ownerOf(hit(x, y, "frame scroll"))
+            while (p != null && p !== top) { p.frameContext?.let { found.add(it) }; p = p.parentPage }
+            found.also { frameTargets = it }
+        }
+        for (c in targets) if (c.scrollBy(dx, dy)) return true
+        return false
+    }
+
     private fun isScroller(tr: RenderTree, n: Element): Boolean {
         val st = (tr.boxes[n] as? BlockBox)?.style ?: return false
         return (st.overflowY == "auto" || st.overflowY == "scroll" || st.overflowX == "auto" || st.overflowX == "scroll") && n !== tr.doc.documentElement && n !== tr.doc.body
@@ -294,19 +311,16 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     /** Screen rect (px) of an element's border box, or null. */
     fun screenRectOf(e: Element): FloatArray? {
-        val tr = tree ?: return null
-        val box = tr.boxes[e] ?: return null
-        val (x, y) = tr.layout.docPos(box)
+        val r = tab?.page?.absoluteRect(e) ?: return null   // also for an element of an iframe's document
         val s = scale
-        return floatArrayOf(((x - scrollXc) * s).toFloat(), ((y - scrollYc) * s).toFloat(), (box.w * s).toFloat(), (box.h * s).toFloat())
+        return floatArrayOf(((r[0] - scrollXc) * s).toFloat(), ((r[1] - scrollYc) * s).toFloat(), (r[2] * s).toFloat(), (r[3] * s).toFloat())
     }
 
     fun ensureVisible(e: Element) {
-        val tr = tree ?: return
-        val box = tr.boxes[e] ?: return
-        val (_, y) = tr.layout.docPos(box)
-        if (y < scrollYc || y + box.h > scrollYc + viewportHc * 0.6) scrollToY(y - viewportHc * 0.3)
+        val r = tab?.page?.absoluteRect(e) ?: return
+        val y = r[1]
+        if (y < scrollYc || y + r[3] > scrollYc + viewportHc * 0.6) scrollToY(y - viewportHc * 0.3)
     }
 
-    fun docPosOf(e: Element): Double? { val tr = tree ?: return null; val box = tr.boxes[e] ?: return null; return tr.layout.docPos(box).second }
+    fun docPosOf(e: Element): Double? = tab?.page?.absoluteRect(e)?.get(1)
 }
