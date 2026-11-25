@@ -247,6 +247,7 @@ internal class WorkerRunner(
             val level = nesting + 1
             if (level > 5 && delay < 4) delay = 4
             val tid = nextTimer++
+            if (TRACE && delay >= 500) log("timer: ${if (repeat) "interval" else "timeout"} $delay ms set at ${vm.jsStack(5).joinToString(" < ") { l -> l.fn + " " + l.file.takeLast(24) + ":" + l.line + ":" + l.col }}")
             pending.add(tid)
             timers.add(Timer(tid, time() + delay, seq++, fn, if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray(), if (repeat) maxOf(delay, 4L) else null, level))
             if (timers.size > 512 && timers.size > 3 * pending.size) timers.removeIf { it.id !in pending }
@@ -368,7 +369,8 @@ internal class WorkerRunner(
         if (!page.scriptsVisible) { held.add(what to body); return }
         if (busy) { deferred.add(Triple(what, ms, body)); return }   // reached from [yieldToPage]: runs after the task that is in progress
         busy = true
-        try { guarded(what, ms, body) } finally { busy = false }
+        val tt0 = System.nanoTime()
+        try { guarded(what, ms, body) } finally { busy = false; if (TRACE) log("task $what: ${(System.nanoTime() - tt0) / 1_000_000} ms") }
         if (!stopped) {
             rearm()
             if (deferred.isNotEmpty()) { val l = ArrayList(deferred); deferred.clear(); for ((w, m, b) in l) post(w, m, b) }

@@ -35,6 +35,8 @@ class Realm {
         const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
         /** How long a worker's script runs before [sliceHook] lets the other tasks of the script thread in. */
         const val SLICE_NANOS = 30_000_000L
+        /** `-Dpalladium.js.trace.errors`: every error object made (by the engine or by `new Error`) is printed with the top of its stack (desktop diagnostics). */
+        @JvmField val TRACE_ERRORS = System.getProperty("palladium.js.trace.errors") != null
         const val GRACE_NANOS = 100_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
@@ -134,6 +136,7 @@ class Realm {
     /** `stack` as V8 writes it: [head], then one "    at fn (file:line:col)" line per frame. */
     fun setStack(e: JSObject, head: String) {
         val t = vm.jsStack()
+        if (TRACE_ERRORS) System.err.println("ERR $head at " + t.take(3).joinToString(" < ") { it.toString().takeLast(90) })
         if (e is JSError) e.trace = t
         e.defineData("stack", head + if (t.isEmpty()) "\n    at <anonymous>" else t.joinToString("") { "\n    at $it" }, PWC)
     }
@@ -408,6 +411,11 @@ class Realm {
      * the hook calls [pauseBudget].
      */
     @JvmField var sliceHook: (() -> Unit)? = null
+    /**
+     * Set by the window's script runner: told after code of another realm called a function of this one. The call may have queued timers or
+     * promise jobs here, and this realm's runner only looks at its timers and microtasks after tasks of its own, so it queues a turn.
+     */
+    @JvmField var foreignWork: (() -> Unit)? = null
     private var lastSlice = 0L
     /** The budget does not run while something else uses the thread for [nanos] (a worker that let the page's tasks run). */
     fun pauseBudget(nanos: Long) { if (deadlineNanos != 0L && nanos > 0) deadlineNanos += nanos }

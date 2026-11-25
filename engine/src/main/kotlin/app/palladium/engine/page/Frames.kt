@@ -59,6 +59,7 @@ class FrameSet(private val page: Page) {
     private fun open(e: Element) {
         if (forElement(e) != null) return
         val top = page.topPage
+        if (Page.MSG_TRACE) page.platform.log("frames: open <iframe name=${e.getAttribute("name")} src=${e.getAttribute("src")?.take(70)}> connected=${e.isConnected}")
         val c = FrameContext(page, e)
         if (page.frameDepth >= FrameLimits.MAX_DEPTH || top.frameCount.get() >= FrameLimits.MAX_FRAMES) {
             c.blocked = true
@@ -75,6 +76,7 @@ class FrameSet(private val page: Page) {
     /** Script thread: an attribute of [e] changed (`src` and `srcdoc` navigate the frame). */
     fun attributeChanged(e: Element, name: String) {
         if (!e.isHtml("iframe") || (name != "src" && name != "srcdoc")) return
+        if (Page.MSG_TRACE) page.platform.log("frames: $name of <iframe name=${e.getAttribute("name")}> set to ${e.getAttribute(name)?.take(70)} connected=${e.isConnected} known=${forElement(e) != null}")
         val c = forElement(e) ?: run { if (e.isConnected) open(e); return }
         if (name == "src" && e.hasAttribute("srcdoc")) return   // srcdoc wins
         c.loadFromAttributes()

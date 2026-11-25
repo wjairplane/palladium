@@ -81,6 +81,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun postMessage(from: app.palladium.engine.js.Realm, data: Any?, targetOrigin: String, transfer: List<Any?>) {
         val sender = from.hostPage as? Page
         val ok = when (targetOrigin) { "*" -> true; "/" -> sender != null && sender.origin() == origin(); else -> FrameSet.normalizeOrigin(targetOrigin) == origin() && origin() != "null" }
+        if (MSG_TRACE) platform.log("postMessage: from ${sender?.url?.take(60)} to ${url.take(60)} target '$targetOrigin' ${if (ok) "delivered" else "DROPPED"} data ${try { app.palladium.engine.js.JS.toStringSafe(app.palladium.engine.js.JsonBuiltins.stringify(from, data, app.palladium.engine.js.Undefined, app.palladium.engine.js.Undefined)).take(160) } catch (e: Throwable) { "?" }}")
         if (!ok) return
         scripts?.deliverMessage(from, data, sender?.origin() ?: "null", sender, transfer)
     }
@@ -861,6 +862,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         private fun changedPx(a: Double, b: Double) = Math.abs(a - b) > 0.01
         /** What a new page's [scriptBudgetMs] starts as (the desktop harness raises it to see whether a stopped script would have finished). */
         @JvmField @Volatile var defaultScriptBudgetMs = 5000L
+        /** `-Dpalladium.msg.trace`: every window.postMessage is logged with its sender, target and whether the target origin matched (desktop diagnostics). */
+        @JvmField val MSG_TRACE = System.getProperty("palladium.msg.trace") != null
         /** Harness only: page scripts run this many times slower (a phone's pace), so the budgets see what they would there. */
         @JvmField @Volatile var scriptThrottle = 1.0
         /** False: a callback that outruns its budget ends at once, as before the budget could be extended (`PROFILE_NOEXTEND=1`, for comparing). */

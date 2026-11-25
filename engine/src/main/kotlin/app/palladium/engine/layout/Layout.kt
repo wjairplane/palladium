@@ -695,6 +695,8 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (wSpec is Len.Auto) ww *= k }
         // auto-width replaced in a narrower container (block-level images with max-width:100% done by CSS)
         r.w = ww + extraH; r.h = hh + extraV
+        // `position: relative` on an image (reCAPTCHA's challenge tiles are one big image shifted by percentages inside a clipping box)
+        applyRelative(r, cbW)
     }
 
     /** True if [r] sits (at any depth) in a box whose width comes from its content: a table cell, a float, an absolutely positioned or inline-level box, a flex or grid item. */

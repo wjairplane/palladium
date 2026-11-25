@@ -372,6 +372,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
 
     /** Nesting of [guarded] on the script thread: an event posted from inside a task joins [soon]; posted between tasks it is queued. */
     private var inGuarded = 0
+    private var foreignQueued = false
 
     /** What the script thread is running now (a script's URL, "timer", "click handler"...): named in error lines. */
     private var task = ""
@@ -540,6 +541,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         val setup0 = System.nanoTime()
         val r = Realm()
         r.errorReporter = { reportUncaught(it) }
+        r.foreignWork = { if (!foreignQueued && !stopped && inGuarded == 0) { foreignQueued = true; runEvent { foreignQueued = false } } }
         r.internalErrorReporter = { engineFault(it) }
         r.onUnhandledRejection = { p, reason -> unhandledRejection(p, reason) }
         // `import()` needs the module graph loader, which doesn't exist yet: it rejects (one log line per page)
@@ -1194,6 +1196,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             var delay = JS.toNumber(a.arg(1)).let { if (it.isNaN()) 0.0 else it }.coerceIn(0.0, 2147483647.0).toLong()
             val level = nesting + 1
             if (level > 5 && delay < 4) delay = 4
+            if (Page.MSG_TRACE && delay >= 2000) page.platform.log("timer: ${if (repeat) "interval" else "timeout"} $delay ms set at ${r.vm.jsStack(6).joinToString(" < ") { l -> l.fn + " " + l.file.takeLast(24) + ":" + l.line + ":" + l.col }}")
             val id = nextId++
             pending.add(id); hasPending = true
             timers.add(Timer(id, time() + delay, seq++, fn, if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray(), if (repeat) maxOf(delay, 4L) else null, level))

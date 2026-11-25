@@ -12,8 +12,17 @@ class Closure(proto: JSObject?, @JvmField val code: FunctionCode, @JvmField val 
     var privateMethods: ArrayList<PrivMethod>? = null
     init { this.realm = realm; this.shape = realm.emptyShape }
     override val isConstructor: Boolean get() = !code.isArrow && !code.isAsync && !code.isGenerator && (code.kind == "normal" || code.isClassConstructor)
-    override fun call(thisArg: Any?, args: Array<Any?>): Any? = realm!!.vm.callFunction(this, thisArg, args)
-    override fun construct(args: Array<Any?>, newTarget: JSObject): Any? = realm!!.vm.constructFunction(this, args, newTarget)
+    override fun call(thisArg: Any?, args: Array<Any?>): Any? {
+        val r = realm!!
+        // called from another realm (a frame calling its parent's function, a port bridge delivering a message): what it queued in [r] (timers, promise jobs) needs a turn of r's own
+        if (Realm.currentOrNull() === r) return r.vm.callFunction(this, thisArg, args)
+        try { return r.vm.callFunction(this, thisArg, args) } finally { r.foreignWork?.invoke() }
+    }
+    override fun construct(args: Array<Any?>, newTarget: JSObject): Any? {
+        val r = realm!!
+        if (Realm.currentOrNull() === r) return r.vm.constructFunction(this, args, newTarget)
+        try { return r.vm.constructFunction(this, args, newTarget) } finally { r.foreignWork?.invoke() }
+    }
     override fun debugName() = (getOwnData("name") as? String)?.ifEmpty { code.name.ifEmpty { "anonymous" } } ?: code.name
 }
 
