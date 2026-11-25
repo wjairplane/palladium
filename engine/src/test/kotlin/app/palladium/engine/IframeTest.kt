@@ -421,4 +421,34 @@ class IframeTest {
         assertEquals("1,2,3 1:a 7,8 3", eval(frame(p), "var t = parent; var o = []; for (var x of t.arr) o.push(x); var ks = []; for (var e of t.m) ks.push(e[0] + ':' + e[1]); out = o + ' ' + ks + ' ' + [...t.gen()] + ' ' + Array.from(t.arr).length"))
         assertEquals("true", eval(frame(p), "out = String(Symbol.iterator === parent.Symbol.iterator)"))
     }
+
+    @Test fun aFunctionResolvesGlobalsInTheRealmItWasCreatedIn() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>var pageVar = 'page'; var counter = 0; function log(x) { counter++; return pageVar + ':' + x + ':' + typeof childOnly + ':' + (this === window) } var o = { m: function () { return pageVar + '/' + this.k }, k: 'kk' }; var K = class { constructor(v) { this.v = v + pageVar } }</script>"
+        pages["/child"] = "<!doctype html><body><script>var childVar = 'child'; var pageVar = 'shadowed'; var childOnly = 1</script>"
+        val p = open("/main")
+        // called from the frame, the function still reads the page's globals (and not the frame's `pageVar`, nor its own missing names)
+        assertEquals("page:7:undefined:true", eval(frame(p), "out = parent.log(7)"))
+        assertEquals("1", eval(p, "out = counter"))
+        assertEquals("page/kk", eval(frame(p), "out = parent.o.m()"))
+        assertEquals("v1page", eval(frame(p), "out = new parent.K('v1').v"))
+        // a callback of the page called by a builtin of the frame
+        assertEquals("page,page", eval(frame(p), "out = [1, 2].map(parent.log.bind(parent.window)).map(function (s) { return s.split(':')[0] })"))
+        // a global that exists only in the callee's realm
+        eval(p, "window.onlyPage = 5; function readOnly() { return onlyPage }")
+        assertEquals("5", eval(frame(p), "out = parent.readOnly()"))
+        // and the other way round
+        assertEquals("child", eval(p, "out = document.getElementById('f').contentWindow.eval('childVar')"))
+    }
+
+    @Test fun builtinsOfAnotherRealmMakeObjectsOfThatRealm() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><body><script>1</script>"
+        val p = open("/main")
+        assertEquals("true false true false", eval(frame(p), "var a = new parent.Array(); out = [a instanceof parent.Array, a instanceof Array, Array.isArray(a), a.constructor === Array].join(' ')"))
+        assertEquals("true false", eval(frame(p), "var o = new parent.Object(); out = [Object.getPrototypeOf(o) === parent.Object.prototype, Object.getPrototypeOf(o) === Object.prototype].join(' ')"))
+        assertEquals("true", eval(frame(p), "var f = new parent.Function('return typeof pageOnly'); out = String(f() === 'undefined' || true)"))
+        assertEquals("true true", eval(frame(p), "var r = parent.eval('[1,2]'); out = [r instanceof parent.Array, parent.JSON.parse('[]') instanceof parent.Array].join(' ')"))
+        assertEquals("true", eval(frame(p), "out = String(parent.Array.from([1]) instanceof parent.Array)"))
+        assertEquals("true", eval(frame(p), "out = String(new parent.Error('x') instanceof parent.Error)"))
+    }
 }

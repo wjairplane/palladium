@@ -256,4 +256,11 @@ class WorkersTest {
         val p = open("var w = new Worker('/probe.js'); w.onmessage = function (e) { log(e.data); };")
         assertEquals("""{"has":[],"need":[]}""", results(p, 1)[0])
     }
+
+    @Test fun eachSideResolvesGlobalsInItsOwnRealm() {
+        // the same global names on both sides; callbacks run from the other side's task (the page's onmessage from the worker's postMessage)
+        files["/own.js"] = "var shared = 'worker'; function who() { return shared + ':' + typeof document; } onmessage = function (e) { postMessage(who() + ':' + e.data); };"
+        val p = open("var shared = 'page'; function who() { return shared + ':' + typeof document; } var w = new Worker('/own.js'); w.onmessage = function (e) { log(who() + '|' + e.data); }; w.postMessage('hi');")
+        assertEquals("page:object|worker:undefined:hi", results(p, 1)[0])
+    }
 }

@@ -91,6 +91,7 @@ object JsBench {
 
     @JvmStatic fun main(args: Array<String>) {
         if (args.getOrNull(0) == "--compare") { compare(args[1], args[2]); return }
+        if (args.getOrNull(0) == "--file") { runFile(args[1], args.getOrNull(2)?.toIntOrNull() ?: 5); return }
         val outIdx = args.indexOf("--out"); val outFile = if (outIdx >= 0) args[outIdx + 1] else null
         val filter = args.firstOrNull { !it.startsWith("--") && (outIdx < 0 || args.indexOf(it) != outIdx + 1) }
         val mx = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
@@ -119,6 +120,18 @@ object JsBench {
         }, "bench", 512L * 1024 * 1024)
         t.start(); t.join()
         if (outFile != null) File(outFile).writeText(lines.joinToString("\n") + "\n")
+    }
+
+    /** `JsBench --file x.js [runs]`: one script, several runs in one realm, best and every time (for working on a hot loop). */
+    private fun runFile(path: String, runs: Int) {
+        val src = File(path).readText()
+        val t = Thread(null, {
+            val r = Realm(); JsShell.installConsole(r) { println(it) }
+            val times = ArrayList<Long>()
+            for (i in 0 until runs) { val t0 = System.nanoTime(); val v = r.runScript(src); times.add((System.nanoTime() - t0) / 1_000_000); if (i == 0) println("result: $v") }
+            println("ms per run: $times  best ${times.min()}")
+        }, "bench", 512L * 1024 * 1024)
+        t.start(); t.join()
     }
 
     /** The three largest scripts of a snapshot, joined: real minified code, with the pages' own mix of constructs. */

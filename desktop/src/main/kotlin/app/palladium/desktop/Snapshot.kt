@@ -11,7 +11,14 @@ import java.security.MessageDigest
  * so two builds of the engine (or two widths) lay out exactly the same page. Without SNAP nothing changes.
  */
 object Snapshot {
-    private fun key(u: String) = MessageDigest.getInstance("SHA-1").digest(u.toByteArray()).joinToString("") { "%02x".format(it) }
+    /** SNAP_STRIP=cb,t: query parameters left out of the key (cache busters that change on every load). */
+    private val strip = System.getenv("SNAP_STRIP")?.split(',')?.filter { it.isNotBlank() }.orEmpty()
+    private fun key(u0: String): String {
+        var u = u0
+        for (p in strip) u = u.replace(Regex("([?&])" + Regex.escape(p) + "=[^&#]*(&|$)")) { m -> if (m.groupValues[2].isEmpty()) "" else m.groupValues[1] }
+        return rawKey(u)
+    }
+    private fun rawKey(u: String) = MessageDigest.getInstance("SHA-1").digest(u.toByteArray()).joinToString("") { "%02x".format(it) }
     fun install(http: HttpClient) {
         val dir = System.getenv("SNAP")?.let { File(it).also { d -> d.mkdirs() } } ?: return
         if (File(dir, "COMPLETE").exists()) http.replay = replay@{ req ->

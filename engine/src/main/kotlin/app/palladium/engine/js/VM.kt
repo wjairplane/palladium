@@ -104,6 +104,7 @@ class JSGenerator(proto: JSObject?, val frame: Frame) : JSObject(proto) {
 }
 
 class VM(val realm: Realm) {
+    init { JsSampler.register(this) }
     private companion object { const val POOL_REGS = 24; const val POOL_DEPTH = 64 }
     private var depth = 0
     /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack; Node allows about 2300 nested callbacks, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). */
@@ -557,7 +558,7 @@ class VM(val realm: Realm) {
     private fun callArray(f: Frame): Frame {
         val args = arrayFromList(f.stack[--f.sp])
         val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
-        if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
             val nf = newFrame(fn, thisV, args, Undefined, reuse = true)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -570,7 +571,7 @@ class VM(val realm: Realm) {
         val args = arrayFromList(f.stack[--f.sp])
         val ctor = f.stack[--f.sp]
         if (!JS.isConstructor(ctor)) throw notCallable(f, ctor, "a constructor")
-        if (ctor is Closure && inlineDepth < 2000) {
+        if (ctor is Closure && ctor.realm === realm && inlineDepth < 2000) {
             val nf = newConstructFrame(ctor, args, ctor)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -583,7 +584,7 @@ class VM(val realm: Realm) {
     private fun construct(f: Frame, argc: Int): Frame {
         val stack = f.stack; val base = f.sp - argc
         val ctor = stack[base - 1]
-        if (ctor is Closure && inlineDepth < 2000 && ctor.code.canConstruct(ctor)) {
+        if (ctor is Closure && ctor.realm === realm && inlineDepth < 2000 && ctor.code.canConstruct(ctor)) {
             val nf = takeFrame(ctor)
             var buf = nf.argBuf
             if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }
@@ -619,7 +620,7 @@ class VM(val realm: Realm) {
         val parent = active.getProto()
         if (parent == null || !parent.isConstructor) throw realm.typeError("Super constructor ${JS.toStringSafe(parent)} of anonymous class is not a constructor")
         val nt = ctorFrame(f).newTarget as? JSObject ?: throw realm.syntaxError("'super' keyword unexpected here")
-        if (parent is Closure && inlineDepth < 2000) {
+        if (parent is Closure && parent.realm === realm && inlineDepth < 2000) {
             val nf = newConstructFrame(parent, args, nt)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -637,7 +638,7 @@ class VM(val realm: Realm) {
     private fun call(f: Frame, argc: Int): Frame {
         val stack = f.stack; val base = f.sp - argc
         val fn = stack[base - 2]; val thisV = stack[base - 1]
-        if (fn is Closure && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
             val nf = takeFrame(fn)
             var buf = nf.argBuf
             if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }
