@@ -55,6 +55,9 @@ class JsTest {
     /** V8's error texts for TypeError / RangeError / SyntaxError / ReferenceError, JSON.parse and RegExp errors against Node 22 (errors.expected). */
     @Test fun errorMessagesMatchNode() = matchesNode("errors")
 
+    /** The fused and specialised interpreter ops (integer-constant operators, bit operators, constant array literals, constant indexes, runs of parameters) against Node 22 (fusion.expected). */
+    @Test fun fusedOpsMatchNode() = matchesNode("fusion")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()
