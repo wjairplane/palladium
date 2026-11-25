@@ -1,7 +1,7 @@
 {
   "name": "Google: home, typing a query, results, sign-in",
-  "version": "2026-11-25a",
-  "buildNote": "Google fixes. Typing in Google's search box did nothing the page could see: the engine sent no focus, input, keydown or change events, Enter in the box (a <textarea>, not an input) could not submit, form.submit()/requestSubmit()/click() on a button did nothing, and a script error (a polyfill reading HTMLElement.prototype.getContext) stopped Google's main script bundle, so the home page never became interactive. Now: focus/input/key/change/submit events, Enter reaches the page first and submits the form unless the page handles it, textarea with enterkeyhint gets the keyboard's Search key, new Range/Selection, CSSStyleRule, MessageChannel, FormData(form). Check: (1) 'Google: home page' shows the logo, the search box and the Trending searches list below it (no script errors in the step's log). (2) 'Google: type a query and search' shows the typed word 'cat' in the box at +4 s, then a results page or Google's own 'unusual traffic'/consent page at +10 s (both prove the search was submitted: the log has 'form:'/'scripts: page navigates to .../search?q=cat'). (3) 'Google: results' lists results and tapping the first result opens the site, Back returns to the results. (4) 'Google: Sign in' shows 'Sign in / Use your Google Account' with the 'Email or phone' box. Baseline steps are unchanged: Wikipedia, BBC, timeanddate, NYT (120 s), BBC after NYT, Wikipedia, MDN.",
+  "version": "2026-11-25b",
+  "buildNote": "Google 'unusual traffic' fixes (network layer). Google answered the first search from the home network with its /sorry captcha page, so our requests had to look less like a bot. Compared with Chromium (Playwright, same flow), these differed and are fixed: the User-Agent had no Chrome/ or Version/ token (now a Chrome-shaped Android UA with a Palladium/0.1 token, plus Sec-CH-UA client hints and navigator.userAgentData that agree with it); no Sec-Fetch-Site/Mode/User/Dest, Upgrade-Insecure-Requests or Origin on POST; a typed address sent the previous page as Referer; the same Referer rules for every request (strict-origin-when-cross-origin, Referrer-Policy header/meta, rel=noreferrer); every subresource claimed an HTML Accept; Accept-Encoding lacked br (Brotli bodies are decoded now); Accept-Language was fixed to en-US (now the device's languages); CORS preflights carried cookies; navigator.cookieEnabled was false; event.isTrusted was always false (now true for the user's typing, taps and keys); cookies: quotes were stripped from values, Max-Age overflow, Secure/__Secure-/__Host-/SameSite=None rules, HttpOnly cookies overwritable from script, 'Expires' with hyphens and odd dates, SameSite enforced on cross-site requests; Accept-CH hints are sent back. Check: (1) every Google step's log now has 'net:' lines, one per request to a Google host: 'net: GET https://www.google.com/search?q=... | sec-ch-ua: ... | User-Agent: ... | Accept: ... | Sec-Fetch-Site: ... | Referer: ... | Cookie: [AEC, NID, ...]' (cookie NAMES only, never values) and '  -> 200 set-cookie: ...' / '  -> 302 Location: ...' lines. (2) On the search step the /search request must list the cookies AEC and NID (a missing cookie there is the classic bot sign), Sec-Fetch-Site same-origin, Sec-Fetch-Dest document, Sec-Fetch-User ?1 for the typed search, Referer https://www.google.com/ (full URL), and after the 'enablejs' reload the second /search has Sec-Fetch-User absent and Referer = the first /search URL. (3) Whether Google still answers with 'unusual traffic' is the result of interest; report it with the net: lines. Earlier Google fixes (events, Enter, forms) are unchanged. Baseline steps are unchanged: Wikipedia, BBC, timeanddate, NYT (120 s), BBC after NYT, Wikipedia, MDN.",
   "steps": [
     {
       "group": "baseline",
@@ -105,7 +105,7 @@
         4,
         12
       ],
-      "check": "Google logo, a rounded search box with a magnifier and the camera icon, 'Sign in' button top right; below the box a 'Trending searches' list (a few lines with a trending arrow). The log of this step has no 'js error' lines."
+      "check": "Google logo, a rounded search box with a magnifier and the camera icon, 'Sign in' button top right; below the box a 'Trending searches' list (a few lines with a trending arrow). The log of this step has no 'js error' lines. The step's log has 'net:' lines for www.google.com (the document, xjs scripts/styles, /async/hpba, gen_204 pings, /complete/search): each with sec-ch-ua, Sec-Fetch-Mode/Dest matching its kind (document/script/style/image/empty) and, from the second request on, 'Cookie: [AEC, NID, ...]' (names only)."
     },
     {
       "group": "this build",
@@ -132,7 +132,7 @@
           "shot": 4
         }
       ],
-      "check": "At +6 s the word 'cat' is in the search box (and a list of suggestions may drop down). After Enter (+10 s) the page changes to the results for 'cat', or to a Google page saying 'unusual traffic' / asking for consent; any of these means the search was sent. The log should show 'form:' or 'scripts: page navigates to https://www.google.com/search?q=cat' and a 'tap:' or 'key' line. If the box stays on the home page with 'cat' and nothing happens, typing/Enter is still broken."
+      "check": "At +6 s the word 'cat' is in the search box (and a list of suggestions may drop down). After Enter (+10 s) the page changes to the results for 'cat', or to a Google page saying 'unusual traffic' / asking for consent; any of these means the search was sent. The log should show 'form:' or 'scripts: page navigates to https://www.google.com/search?q=cat' and a 'tap:' or 'key' line. If the box stays on the home page with 'cat' and nothing happens, typing/Enter is still broken. The 'net:' lines for /search: first /search (Sec-Fetch-User ?1, Referer https://www.google.com/, Cookie names incl. AEC and NID), then the reload with '&sei=' (no Sec-Fetch-User, Referer = the first /search URL), then, if blocked, '-> 302 Location: .../sorry/index'. Chromium sends the same shape."
     },
     {
       "group": "this build",
@@ -162,7 +162,7 @@
           "shot": 3
         }
       ],
-      "check": "Search results for 'cat' (blue titles, green site names, grey snippets), or Google's 'unusual traffic' page if it blocks this network (say which). At +26 s the first result's website opened (tap: line says 'navigate'), and after Back (+33 s) the results are shown again."
+      "check": "Search results for 'cat' (blue titles, green site names, grey snippets), or Google's 'unusual traffic' page if it blocks this network (say which). At +26 s the first result's website opened (tap: line says 'navigate'), and after Back (+33 s) the results are shown again. Its first net: line is the typed-in-URL navigation: no Referer, Sec-Fetch-Site none, Sec-Fetch-User ?1."
     },
     {
       "group": "this build",
@@ -184,7 +184,7 @@
           "shot": 8
         }
       ],
-      "check": "At +13 s the sign-in page: Google logo, 'Sign in', 'Use your Google Account', an 'Email or phone' box and a blue Next button. The tap: line says 'navigate https://accounts.google.com/...'. Nothing is typed or entered."
+      "check": "At +13 s the sign-in page: Google logo, 'Sign in', 'Use your Google Account', an 'Email or phone' box and a blue Next button. The tap: line says 'navigate https://accounts.google.com/...'. Nothing is typed or entered. The accounts.google.com net: lines have Sec-Fetch-Site same-site (from www.google.com) and carry the .google.com cookies (AEC, NID)."
     }
   ]
 }

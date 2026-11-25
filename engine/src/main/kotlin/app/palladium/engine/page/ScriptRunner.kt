@@ -13,6 +13,7 @@ import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Charsets
 import app.palladium.engine.net.Request
+import app.palladium.engine.net.RequestPolicy
 import java.util.PriorityQueue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Future
@@ -305,7 +306,7 @@ class ScriptRunner(private val page: Page) {
         var n = node; while (n != null && n !is Element) n = n.parent
         val target = n
         var clickEv: EventObj? = null
-        dispatchAsync("click handler", target != null, note, { done(it || clickEv?.defaultPrevented == true) }) { h -> val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent", composed = true); clickEv = e; h.hub.dispatch(h.wrap(target) as JSObject, e); e.defaultPrevented }
+        dispatchAsync("click handler", target != null, note, { done(it || clickEv?.defaultPrevented == true) }) { h -> val e = h.hub.create("click", bubbles = true, cancelable = true, kind = "MouseEvent", composed = true); e.trusted = true; clickEv = e; h.hub.dispatch(h.wrap(target) as JSObject, e); e.defaultPrevented }
     }
 
     /**
@@ -513,8 +514,8 @@ class ScriptRunner(private val page: Page) {
         h.docUrl = { page.doc.url }
         WebApis.install(r, page.doc, h, page.http.storage, page.sessionStorage)
         FontApis.install(r, page.doc, h, page.fontSet) { page.syncFontRules() }
-        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
-        else NetApis.install(r, page.doc, h, page.http, page.referrer)
+        if (page.liveScripts) NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy }, background = { t -> try { inflight.removeIf { it.isDone }; inflight.add(page.submitFetch(t)); true } catch (e: RejectedExecutionException) { false } }, post = { runEvent(it) })
+        else NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy })
         installWindow(r)
         setupMs = (System.nanoTime() - setup0) / 1_000_000
         page.onRealmCreated?.invoke(r)
@@ -614,7 +615,7 @@ class ScriptRunner(private val page: Page) {
      */
     private fun fetchScriptNow(abs: String, module: Boolean?): Fetched = try {
         if (module == null) {
-            val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url))
+            val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url, mode = "no-cors", destination = "script", referrerPolicy = page.referrerPolicy))
             val ct = resp.contentType.substringBefore(';').trim().lowercase()
             // browsers never run a script served as an image, audio, video or CSV (a tracking pixel loaded through a script tag is only an error event)
             if (resp.ok && (ct.startsWith("image/") || ct.startsWith("audio/") || ct.startsWith("video/") || ct == "text/csv")) Fetched(null, "blocked: a script can't be served as $ct")
@@ -623,7 +624,7 @@ class ScriptRunner(private val page: Page) {
             val docOrigin = originOf(page.doc.url)
             val cross = !abs.startsWith("data:", true) && originOf(abs) != docOrigin
             val creds = module || !cross
-            val resp = page.http.fetch(Request(abs, headers = if (cross) mapOf("Accept" to "*/*", "Origin" to docOrigin) else mapOf("Accept" to "*/*"), referrer = page.url, credentials = creds))
+            val resp = page.http.fetch(Request(abs, headers = if (cross) mapOf("Accept" to "*/*", "Origin" to docOrigin) else mapOf("Accept" to "*/*"), referrer = page.url, credentials = creds, mode = "cors", destination = "script", referrerPolicy = page.referrerPolicy))
             val acao = resp.header("access-control-allow-origin")
             val ct = resp.contentType.substringBefore(';').trim().lowercase()
             when {
@@ -1113,10 +1114,13 @@ class ScriptRunner(private val page: Page) {
         installLocationAndHistory(r)
         val nav = JSObject(objectProto)
         nav.defineData("userAgent", page.http.userAgent, PWEC)
-        nav.defineData("language", "en-US", PWEC)
-        nav.defineData("languages", newArray(listOf("en-US", "en")), PWEC)
-        nav.defineData("platform", "Linux", PWEC)
-        nav.defineData("cookieEnabled", false, PWEC)
+        // the languages the Accept-Language header carries, so that scripts and servers see the same list
+        val tags = page.http.acceptLanguage.split(',').map { it.substringBefore(';').trim() }.filter { it.isNotEmpty() }.ifEmpty { listOf("en-US", "en") }
+        val uaString = page.http.userAgent
+        nav.defineData("language", tags.first(), PWEC)
+        nav.defineData("languages", newArray(tags), PWEC)
+        nav.defineData("platform", if (uaString.contains("Android")) "Linux armv8l" else "Linux x86_64", PWEC)
+        nav.defineData("cookieEnabled", true, PWEC)
         // what pages test for before using a feature
         nav.defineData("onLine", true, PWEC); nav.defineData("webdriver", false, PWEC); nav.defineData("hardwareConcurrency", Runtime.getRuntime().availableProcessors().coerceIn(1, 8).toDouble(), PWEC)
         // fingerprinting scripts walk these: empty lists (no plugins or MIME types to offer), like a phone's browser
@@ -1127,7 +1131,7 @@ class ScriptRunner(private val page: Page) {
         }
         method(nav, "javaEnabled", 0) { _, _, _ -> false }
         nav.defineData("pdfViewerEnabled", false, PWEC)
-        nav.defineData("maxTouchPoints", 5.0, PWEC); nav.defineData("vendor", "Google Inc.", PWEC); nav.defineData("product", "Gecko", PWEC); nav.defineData("appName", "Netscape", PWEC)
+        nav.defineData("maxTouchPoints", 5.0, PWEC); nav.defineData("vendor", if (RequestPolicy.chromeMajor(uaString) != null) "Google Inc." else "", PWEC); nav.defineData("deviceMemory", 4.0, PWEC); nav.defineData("product", "Gecko", PWEC); nav.defineData("appName", "Netscape", PWEC)
         nav.defineData("appVersion", page.http.userAgent.removePrefix("Mozilla/"), PWEC); nav.defineData("doNotTrack", JSNull, PWEC)
         // navigator.sendBeacon: a POST that nobody waits for, through fetch (so CORS, cookies and the page's pool apply as for fetch); false if it can't be queued
         method(nav, "sendBeacon", 1) { _, a, _ ->
@@ -1143,6 +1147,26 @@ class ScriptRunner(private val page: Page) {
             } catch (e: JSException) { false }
         }
         global.defineData("navigator", nav, PWC)
+        // navigator.userAgentData, for a User-Agent that claims Chromium: the same brands, mobile flag and platform as the Sec-CH-UA headers
+        RequestPolicy.chromeMajor(uaString)?.let { major ->
+            val mobile = RequestPolicy.isMobile(uaString); val platform = RequestPolicy.platformName(uaString)
+            isolate { evalScript("""(function () {
+                var brands = Object.freeze([['Chromium', '$major'], ['Not=A?Brand', '24'], ['Palladium', '0']].map(function (b) { return Object.freeze({ brand: b[0], version: b[1] }); }));
+                var data = { brands: brands, mobile: $mobile, platform: '$platform' };
+                function NavigatorUAData() {} var d = Object.create(NavigatorUAData.prototype);
+                Object.defineProperty(NavigatorUAData.prototype, 'brands', { get: function () { return brands; }, enumerable: true, configurable: true });
+                Object.defineProperty(NavigatorUAData.prototype, 'mobile', { get: function () { return $mobile; }, enumerable: true, configurable: true });
+                Object.defineProperty(NavigatorUAData.prototype, 'platform', { get: function () { return '$platform'; }, enumerable: true, configurable: true });
+                NavigatorUAData.prototype.toJSON = function () { return { brands: brands.slice(), mobile: $mobile, platform: '$platform' }; };
+                NavigatorUAData.prototype.getHighEntropyValues = function (hints) {
+                    var o = this.toJSON(); var all = { architecture: '', bitness: '', model: '', platformVersion: '${page.http.platformVersion}', uaFullVersion: '$major.0.0.0', wow64: false, formFactors: [$mobile ? 'Mobile' : 'Desktop'],
+                        fullVersionList: [{ brand: 'Chromium', version: '$major.0.0.0' }, { brand: 'Not=A?Brand', version: '24.0.0.0' }, { brand: 'Palladium', version: '0.1' }] };
+                    (hints || []).forEach(function (h) { if (h in all) o[h] = all[h]; });
+                    return Promise.resolve(o);
+                };
+                Object.defineProperty(navigator, 'userAgentData', { get: function () { return d; }, enumerable: true, configurable: true });
+            })();""", "ua-data.js") }
+        }
         // window.postMessage: the window can only post to itself (no frames or other windows): a `message` event follows the current task if the target origin allows it
         method(global, "postMessage", 1) { _, a, _ ->
             val opt = a.arg(1)

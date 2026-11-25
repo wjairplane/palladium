@@ -62,8 +62,12 @@ class MainActivity : Activity(), TabListener {
     }
     private val cookies = CookieJar()
     /** The disk cache lives in the app's private cache dir (the system may clear it); private tabs use [privateHttp], which keeps nothing. */
-    private val http by lazy { HttpClient(cookies).also { it.cache.dir = java.io.File(cacheDir, "http") } }
-    private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false } }
+    private val http by lazy { HttpClient(cookies).also { it.cache.dir = java.io.File(cacheDir, "http"); it.acceptLanguage = deviceAcceptLanguage(); it.platformVersion = devicePlatformVersion() } }
+    private val privateHttp by lazy { HttpClient(CookieJar()).also { it.cacheEnabled = false; it.acceptLanguage = deviceAcceptLanguage(); it.platformVersion = devicePlatformVersion(); if (store.desktopMode) it.userAgent = DESKTOP_UA } }
+    /** The Android release as a three-part version (`14` -> `14.0.0`), for `Sec-CH-UA-Platform-Version`. */
+    private fun devicePlatformVersion(): String = android.os.Build.VERSION.RELEASE.let { r -> r + ".0".repeat(maxOf(0, 2 - r.count { it == '.' })) }
+    /** `Accept-Language` from the device's language list (`ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7`); `navigator.languages` reads the same. */
+    private fun deviceAcceptLanguage(): String { val l = resources.configuration.locales; return HttpClient.acceptLanguageFor((0 until l.size()).map { l.get(it).toLanguageTag() }) }
     private val main = Handler(Looper.getMainLooper())
 
     private val pendingCookies = java.util.concurrent.atomic.AtomicReference<List<Cookie>?>()
@@ -121,8 +125,10 @@ class MainActivity : Activity(), TabListener {
             .setMessage("Plan: ${plan.name}\n${plan.buildNote}\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.$problem")
             .setPositiveButton("Start") { _, _ ->
                 val c = SelfTestController(this, t, pageView, platform, store, { tabs.toList() }, content, plan, { tb, hidden -> selfTestHide(tb, hidden) },
-                    { outcome, zip -> selfTest = null; pendingSelfTest = Pair(outcome, zip); if (onScreen) showSelfTestResult() })
+                    { outcome, zip -> selfTest = null; http.trace = null; pendingSelfTest = Pair(outcome, zip); if (onScreen) showSelfTestResult() })
                 selfTest = c
+                // the request headers Google's servers get from us (cookie names only, never values), in the step logs
+                http.trace = { u, l -> if (u.substringAfter("://").substringBefore('/').contains("google")) platform.log("net: $l") }
                 c.start()
             }
             .setNegativeButton("Cancel", null).show()
@@ -398,7 +404,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
                 5 -> pickUrl("History", store.history().take(200).map { it.title.ifEmpty { it.url } to it.url }, clear = { store.clearHistory() })
                 6 -> openFind()
                 7 -> t?.let { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.url).putExtra(Intent.EXTRA_SUBJECT, it.title), "Share")) }
-                8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient().userAgent; onViewportChanged(); t?.reload() }
+                8 -> { store.desktopMode = !store.desktopMode; http.userAgent = if (store.desktopMode) DESKTOP_UA else HttpClient.MOBILE_UA; privateHttp.userAgent = http.userAgent; onViewportChanged(); t?.reload() }
                 9 -> { store.darkMode = !store.darkMode; for (x in tabs) x.darkMode = store.darkMode; t?.reload() }
                 12 -> { store.javascript = !store.javascript; for (x in tabs) x.javascriptEnabled = store.javascript; t?.reload() }
                 13 -> { t?.stopScripts(); toast("Page scripts stopped") }
@@ -685,6 +691,6 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         private var appInfoLogged = false
         private val PRIVATE_LOG_PREFIXES = listOf("load:", "styles:", "scripts:")
         private val URL_PATTERN = Regex("[a-zA-Z][a-zA-Z0-9+.-]*:(//)?[^\\s,;)]+")
-        const val DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Palladium/0.1 Safari/537.36"
+        const val DESKTOP_UA = HttpClient.DESKTOP_UA
     }
 }

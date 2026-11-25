@@ -41,8 +41,10 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun historyTraversed(u: String, stateJson: String?) { val old = url; changeUrl(u); scripts?.traversed(old, u, stateJson) }
     /** The user followed a link to a fragment of this document. */
     fun fragmentNavigated(u: String) { val old = url; changeUrl(u); scripts?.fragmentNavigated(old, u) }
-    /** URL of the page that linked here (for `document.referrer`). */
+    /** `document.referrer`: the URL of the page that linked here, as far as the referrer policy lets it be seen. */
     var referrer: String = ""
+    /** The Referrer-Policy of this document (the response header, then `<meta name=referrer>`); "" is the default, strict-origin-when-cross-origin. */
+    var referrerPolicy: String = ""
     var doc: Document = Html.parse("", "about:blank")
     var title: String = ""
     val sheets = ArrayList<Pair<Stylesheet, String>>()      // author sheets in document order (sheet, media)
@@ -172,7 +174,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     private fun fetchFont(abs: String): ByteArray {
         val docOrigin = originOf(doc.url)
         val cross = !abs.startsWith("data:", true) && originOf(abs) != docOrigin
-        val r = http.fetch(Request(abs, headers = if (cross) mapOf("Accept" to "*/*", "Origin" to docOrigin) else mapOf("Accept" to "*/*"), referrer = url, credentials = !cross))
+        val r = http.fetch(Request(abs, headers = if (cross) mapOf("Accept" to "*/*", "Origin" to docOrigin) else mapOf("Accept" to "*/*"), referrer = url, credentials = !cross, mode = "cors", destination = "font", referrerPolicy = referrerPolicy))
         if (!r.ok) throw java.io.IOException("HTTP ${r.status}")
         if (cross) { val acao = r.header("access-control-allow-origin"); if (acao != "*" && acao != docOrigin) throw java.io.IOException("blocked by CORS policy: no matching Access-Control-Allow-Origin (page origin $docOrigin)") }
         if (r.body.size > FontFormats.MAX_FILE_BYTES) throw java.io.IOException("font file too large (${r.body.size} bytes)")
@@ -186,9 +188,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun load(target: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, referrer: String? = null): Response {
         val headers = HashMap<String, String>()
         if (contentType != null) headers["Content-Type"] = contentType
-        this.referrer = referrer ?: ""
+        this.referrer = RequestPolicy.referer(referrer, target) ?: ""
         val t0 = System.nanoTime()
-        val resp = http.fetch(Request(target, method, headers, body, referrer))
+        val resp = http.fetch(Request(target, method, headers, body, referrer, mode = "navigate", destination = "document"))
         timing.netMs = (System.nanoTime() - t0) / 1_000_000
         loadResponse(resp)
         return resp
@@ -196,6 +198,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     fun loadResponse(resp: Response) {
         url = resp.url
+        referrerPolicy = RequestPolicy.parsePolicy(resp.header("referrer-policy"))
         val mt = resp.mimeType
         val html = when {
             mt.startsWith("image/") -> "<!doctype html><html><head><meta name=viewport content='width=device-width'><title>${resp.url.substringAfterLast('/')}</title></head><body style='margin:0;background:#0e0e0e;display:flex;align-items:center;justify-content:center;min-height:100vh'><img src=\"${resp.url}\" style='max-width:100%'></body></html>"
@@ -217,6 +220,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** Called after the DOM exists: fetch stylesheets and images, compute viewport. */
     fun afterParse() {
+        doc.head?.childElements?.lastOrNull { it.isHtml("meta") && it.getAttribute("name")?.lowercase() == "referrer" }?.getAttribute("content")?.let { c -> RequestPolicy.parsePolicy(c).takeIf { it.isNotEmpty() }?.let { referrerPolicy = it } }
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
         scripts?.shutdown(); scripts = null; shown.set(false); sheetsReady = false
         if (javascriptEnabled) {
@@ -315,7 +319,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     private fun fetchCss(abs: String, depth: Int): Stylesheet? = fetchingNow { fetchCssNow(abs, depth) }
     private fun fetchCssNow(abs: String, depth: Int): Stylesheet? {
         return try {
-            val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url))
+            val r = http.fetch(Request(abs, headers = mapOf("Accept" to "text/css,*/*;q=0.1"), referrer = url, mode = "no-cors", destination = "style", referrerPolicy = referrerPolicy))
             if (!r.ok) { platform.log("css $abs: HTTP ${r.status}"); return null }
             val text = Charsets.decode(r.body, r.contentType.ifEmpty { "text/css" })
             val sheet = timing.allocating(timing.cssBytes) { CssParser.parse(text) }
@@ -433,7 +437,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
     private fun loadImageNow(u: String): ImageInfo? {
         return try {
-            val r = http.fetch(Request(u, headers = mapOf("Accept" to platform.imageAccept), referrer = url))
+            val r = http.fetch(Request(u, headers = mapOf("Accept" to platform.imageAccept), referrer = url, mode = "no-cors", destination = "image", referrerPolicy = referrerPolicy))
             val mime = r.mimeType.ifEmpty { guessMime(u) }
             if (mime.contains("svg") || u.lowercase().substringBefore('?').endsWith(".svg") || r.body.take(256).toByteArray().toString(kotlin.text.Charsets.UTF_8).trimStart().let { it.startsWith("<svg") || it.startsWith("<?xml") && it.contains("<svg") }) {
                 val svgDoc = Html.parse(Charsets.decode(r.body, "text/xml"), u)

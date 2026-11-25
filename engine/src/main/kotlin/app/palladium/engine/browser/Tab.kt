@@ -14,6 +14,9 @@ class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0
     var docId = 0
     /** history.pushState/replaceState state, as JSON. */
     var state: String? = null
+    /** The page that led here and its Referrer-Policy: a reload or Back sends the same `Referer` again, as browsers do. */
+    var referrer: String? = null
+    var referrerPolicy = ""
 }
 
 /** Callbacks into the UI layer. Invoked on the loader thread unless stated; UI must post to its main thread. */
@@ -155,9 +158,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         return searchTemplate.replace("%s", URLEncoder.encode(t, "UTF-8"))
     }
 
-    fun navigate(input: String) = load(resolveInput(input))
+    fun navigate(input: String) = load(resolveInput(input), userActivated = true)
 
-    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null) {
+    /**
+     * Load [url]. [referrer] is the page that started it (null: the user, from the address bar), [userActivated] a navigation the user made
+     * (a tap, typing; `Sec-Fetch-User`), [referrerPolicy] overrides the page's policy (`rel=noreferrer`, a link's `referrerpolicy`).
+     */
+    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null) {
         // same-document fragment navigation
         val cur = history.getOrNull(index)?.url
         if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory && !loading) {
@@ -175,7 +182,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         history.getOrNull(index)?.scrollY = lastScrollY
         if (addHistory) { truncateForward(); history.add(HistoryEntry(url, url, 0.0, method, body, contentType)); index = history.size - 1 }
         val gen = ++generation
+        http.prefersDark = darkMode
         val entry = history.getOrNull(index)   // the entry this load fills in
+        val policy = referrerPolicy ?: if (referrer != null) page.referrerPolicy else entry?.referrerPolicy ?: ""
+        if (referrer != null) { entry?.referrer = referrer; entry?.referrerPolicy = policy }
+        val sentReferrer = referrer ?: entry?.referrer?.takeIf { !addHistory }
         current?.cancel(true)
         loading = true; progress = 10
         app.palladium.engine.page.Memory.note()
@@ -202,9 +213,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     resp = Response(url, 200, mapOf("content-type" to listOf(if (f.name.endsWith(".htm") || f.name.endsWith(".html")) "text/html" else "text/plain")), f.readBytes())
                 } else {
                     val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
-                    resp = http.fetch(Request(url, method, headers, body, referrer ?: cur))
+                    resp = http.fetch(Request(url, method, headers, body, sentReferrer, mode = "navigate", destination = "document", userActivated = userActivated || (!addHistory && referrer == null), referrerPolicy = policy, initiator = referrer))
                 }
                 p.timing.netMs = since()
+                p.referrer = app.palladium.engine.net.RequestPolicy.referer(sentReferrer, url, policy) ?: ""
                 if (gen != generation) return@submit
                 val mt = resp.mimeType
                 val disp = resp.header("content-disposition")
@@ -369,6 +381,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
     }
 
+    /** The policy a link asks for: `rel=noreferrer` sends none, else its own `referrerpolicy` attribute; null leaves the page's policy. */
+    private fun linkReferrerPolicy(a: Element): String? =
+        if (a.getAttribute("rel")?.lowercase()?.split(Regex("\\s+"))?.contains("noreferrer") == true) "no-referrer"
+        else app.palladium.engine.net.RequestPolicy.parsePolicy(a.getAttribute("referrerpolicy")).ifEmpty { null }
+
     /** What the last [activate] did, in words for the `tap:` line. */
     private var defaultNote = ""
 
@@ -408,7 +425,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                         else {
                             val sameDoc = abs.contains('#') && abs.substringBefore('#') == url.substringBefore('#')
                             defaultNote = (if (sameDoc) "fragment of this page " else "navigate ") + LogUrl.plain(abs) + (if (loading && !sameDoc) " (cancels the load in progress)" else "")
-                            load(abs, referrer = page.url)
+                            load(abs, referrer = page.url, userActivated = !scriptActivation, referrerPolicy = linkReferrerPolicy(n))
                         }
                         return true
                     }
@@ -479,7 +496,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             old?.let { fireChange(it) }
             valueAtFocus = if (e != null && e.isHtml("input", "textarea")) e to Forms.value(e) else null
             val p = page
-            p.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e); false }
+            p.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false }
         }
     }
 
@@ -489,7 +506,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         if (v.first !== e) return
         val now = Forms.value(e)
         valueAtFocus = e to now
-        if (now != v.second) page.dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e); false }
+        if (now != v.second) page.dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e, trusted = true); false }
     }
 
     fun setValue(e: Element, v: String) { e.formValue = v; invalidate() }
@@ -500,7 +517,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         e.formValue = text
         e.document?.formStateChanged(e, looks = true)
         invalidate()
-        page.dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data); false }
+        page.dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data, trusted = true); false }
     }
 
     /**
@@ -510,8 +527,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun pressKey(e: Element, key: String, code: String, keyCode: Int, done: (prevented: Boolean) -> Unit) {
         val p = page
         p.dispatchAsync("key handler", true, null, { prevented ->
-            fromScript(p) { done(prevented); p.dispatchAsync("key handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.key("keyup", e, key, code, keyCode); false } }
-        }, INPUT_QUEUE_MS) { h -> val d = h.hub.key("keydown", e, key, code, keyCode); val k = if (key == "Enter") h.hub.key("keypress", e, key, code, keyCode) else false; d || k }
+            fromScript(p) { done(prevented); p.dispatchAsync("key handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.key("keyup", e, key, code, keyCode, trusted = true); false } }
+        }, INPUT_QUEUE_MS) { h -> val d = h.hub.key("keydown", e, key, code, keyCode, trusted = true); val k = if (key == "Enter") h.hub.key("keypress", e, key, code, keyCode, trusted = true) else false; d || k }
     }
 
     /**
@@ -529,7 +546,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     /** Typing without a keyboard (the self-test): focus [e] (events, no editor) and set its text, as if typed. */
     fun typeInto(e: Element, text: String) {
         val old = page.doc.focusedElement
-        if (old !== e) { old?.let { fireChange(it) }; page.doc.focusedElement = e; valueAtFocus = e to Forms.value(e); page.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e); false } }
+        if (old !== e) { old?.let { fireChange(it) }; page.doc.focusedElement = e; valueAtFocus = e to Forms.value(e); page.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false } }
         userInput(e, text, "insertText", text)
     }
 
@@ -549,15 +566,15 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             val bad = app.palladium.engine.js.dom.FormApis.invalidControls(form)
             if (bad.isNotEmpty()) { platform.log("form: not submitted, ${bad.size} required field(s) empty"); focus(bad.first()); return }
         }
-        p.dispatchAsync("submit handler", true, null, { prevented -> fromScript(p) { if (!prevented) performSubmit(form, submitter) else platform.log("form: submit event cancelled by the page") } }) { h -> !h.hub.submit(form, submitter) }
+        p.dispatchAsync("submit handler", true, null, { prevented -> fromScript(p) { if (!prevented) performSubmit(form, submitter, userActivated = true) else platform.log("form: submit event cancelled by the page") } }) { h -> !h.hub.submit(form, submitter, trusted = true) }
     }
 
     /** Send [form] (no `submit` event: that was fired already, or this is `form.submit()`). */
-    private fun performSubmit(form: Element, submitter: Element?) {
+    private fun performSubmit(form: Element, submitter: Element?, userActivated: Boolean = false) {
         val s = Forms.submission(form, submitter, page.doc.url) ?: return
         if (focused != null) focus(null)
         if (s.target == "_blank") { listener?.onOpenInNewTab(this, s.url); return }
-        load(s.url, s.method, s.body, s.contentType, referrer = page.url)
+        load(s.url, s.method, s.body, s.contentType, referrer = page.url, userActivated = userActivated)
     }
 
     fun selectOption(sel: Element, index: Int) { sel.selectedIndex = index; relayout() }

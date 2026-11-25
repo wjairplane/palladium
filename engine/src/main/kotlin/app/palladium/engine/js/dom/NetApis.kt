@@ -28,7 +28,7 @@ object NetApis {
      * [background] runs a task off the script thread (false if it can't: the page is closing) and [post] brings one back to it as
      * a task; given both (a live page), fetch and async XHR don't block the script thread.
      */
-    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String, background: ((() -> Unit) -> Boolean)? = null, post: (((() -> Unit)) -> Unit)? = null) = with(r) {
+    fun install(r: Realm, doc: Document, host: DomBindings.Host, http: HttpClient, referrer: String, referrerPolicy: () -> String = { "" }, background: ((() -> Unit) -> Boolean)? = null, post: (((() -> Unit)) -> Unit)? = null) = with(r) {
         fun str(v: Any?) = JS.toStringSafe(v)
         val docUrl = doc.url
         val docOrigin = origin(docUrl)
@@ -68,7 +68,7 @@ object NetApis {
             val cross = scheme != "data" && origin(abs) != docOrigin
             val headers = LinkedHashMap<String, String>()
             (a.arg(2) as? JSArray)?.let { arr ->
-                for (i in 0 until arr.length.toInt()) { val p = arr.getIndex(i) as? JSObject ?: continue; val k = str(p.get("0", p)); if (k.lowercase() !in FORBIDDEN) headers[k] = str(p.get("1", p)) }
+                for (i in 0 until arr.length.toInt()) { val p = arr.getIndex(i) as? JSObject ?: continue; val k = str(p.get("0", p)); if (k.lowercase() !in FORBIDDEN && !k.lowercase().startsWith("sec-") && !k.lowercase().startsWith("proxy-")) headers[k] = str(p.get("1", p)) }
             }
             if (headers.keys.none { it.equals("accept", true) }) headers["Accept"] = "*/*"
             val body = if (method == "GET" || method == "HEAD") null else TypedArrays.bytesOf(a.arg(3))
@@ -86,7 +86,7 @@ object NetApis {
                         val ph = HashMap<String, String>(); ph["Origin"] = docOrigin; ph["Access-Control-Request-Method"] = q.method
                         val asked = unsafeHeaders + (if (ct != null && ct !in SIMPLE_TYPES) listOf("content-type") else emptyList())
                         if (asked.isNotEmpty()) ph["Access-Control-Request-Headers"] = asked.sorted().joinToString(",")
-                        val pre = http.fetch(Request(q.abs, "OPTIONS", ph, null, ref, credentials = q.withCreds))
+                        val pre = http.fetch(Request(q.abs, "OPTIONS", ph, null, ref, credentials = false, referrerPolicy = referrerPolicy()))
                         val allowOrigin = pre.header("access-control-allow-origin")
                         val okOrigin = (allowOrigin == "*" && !q.withCreds) || allowOrigin == docOrigin
                         val methods = (pre.header("access-control-allow-methods") ?: "").split(',').map { it.trim().uppercase() }
@@ -95,7 +95,7 @@ object NetApis {
                             throw FetchError("Failed to fetch: CORS preflight failed for ${q.abs}")
                     }
                 }
-                val resp = http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds))
+                val resp = http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds, mode = if (q.noCors) "no-cors" else "cors", referrerPolicy = referrerPolicy()))
                 // mode 'no-cors' (beacons: `fetch(url, { mode: 'no-cors' })`): the request goes out, the page gets an opaque response (status 0, nothing readable)
                 if (q.noCors) return Result(0, "", true, emptyList(), ByteArray(0), opaque = true)
                 var exposed = emptySet<String>()

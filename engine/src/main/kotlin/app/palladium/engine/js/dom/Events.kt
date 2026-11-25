@@ -19,6 +19,8 @@ class EventObj(proto: JSObject?, val time: Double) : JSObject(proto) {
     var dispatching = false
     /** The `composed` flag: the event also crosses shadow roots on its way up. */
     var composed = false
+    /** `isTrusted`: made by the browser for something the user did (a key, typing, a tap), not by a script. */
+    var trusted = false
     /** `relatedTarget` of mouse and focus events (retargeted for each listener that sits outside a shadow tree it comes from). */
     var relatedTarget: Any? = JSNull
     /** The event path while dispatching (for `composedPath()`). */
@@ -48,9 +50,9 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     private fun objOf(n: Node): JSObject = wrap(n) as JSObject
 
     /** `blur`/`focusout` on [old] and `focus`/`focusin` on [new], as a browser fires them when focus moves (focus and blur don't bubble; focusin and focusout do). */
-    fun focusMoved(old: Element?, new: Element?) {
+    fun focusMoved(old: Element?, new: Element?, trusted: Boolean = false) {
         fun fire(type: String, bubbles: Boolean, t: Element, related: Element?) {
-            val e = create(type, bubbles, false, "FocusEvent", composed = true)
+            val e = create(type, bubbles, false, "FocusEvent", composed = true); e.trusted = trusted
             e.relatedTarget = if (related != null) wrap(related) else JSNull
             dispatch(objOf(t), e)
         }
@@ -59,8 +61,8 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     }
 
     /** `keydown`/`keypress`/`keyup` for [key] at [target]; true if a listener called preventDefault. */
-    fun key(type: String, target: Element, key: String, code: String, keyCode: Int): Boolean {
-        val e = create(type, true, true, "KeyboardEvent", composed = true)
+    fun key(type: String, target: Element, key: String, code: String, keyCode: Int, trusted: Boolean = false): Boolean {
+        val e = create(type, true, true, "KeyboardEvent", composed = true); e.trusted = trusted
         e.defineData("key", key, PWEC); e.defineData("code", code, PWEC)
         e.defineData("keyCode", keyCode.toDouble(), PWEC); e.defineData("which", keyCode.toDouble(), PWEC); e.defineData("charCode", if (type == "keypress") keyCode.toDouble() else 0.0, PWEC)
         for (m in listOf("ctrlKey", "shiftKey", "altKey", "metaKey", "repeat", "isComposing")) e.defineData(m, false, PWEC)
@@ -70,18 +72,18 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     }
 
     /** An `input` event after the user changed a field's text ([inputType] "insertText", "deleteContentBackward"...). */
-    fun input(target: Element, inputType: String, data: String?) {
-        val e = create("input", true, false, "InputEvent", composed = true)
+    fun input(target: Element, inputType: String, data: String?, trusted: Boolean = false) {
+        val e = create("input", true, false, "InputEvent", composed = true); e.trusted = trusted
         e.defineData("inputType", inputType, PWEC); e.defineData("data", data ?: JSNull, PWEC); e.defineData("isComposing", false, PWEC)
         dispatch(objOf(target), e)
     }
 
     /** A plain event (`change`, ...) at [target]. */
-    fun simple(type: String, target: Element, bubbles: Boolean = true, cancelable: Boolean = false): Boolean = dispatch(objOf(target), create(type, bubbles, cancelable))
+    fun simple(type: String, target: Element, bubbles: Boolean = true, cancelable: Boolean = false, trusted: Boolean = false): Boolean = dispatch(objOf(target), create(type, bubbles, cancelable).also { it.trusted = trusted })
 
     /** The `submit` event of [form] with the control that submitted it; true if the submission may go on (not cancelled). */
-    fun submit(form: Element, submitter: Element?): Boolean {
-        val e = create("submit", true, true, "SubmitEvent")
+    fun submit(form: Element, submitter: Element?, trusted: Boolean = false): Boolean {
+        val e = create("submit", true, true, "SubmitEvent"); e.trusted = trusted
         e.defineData("submitter", if (submitter != null) wrap(submitter) else JSNull, PWEC)
         return dispatch(objOf(form), e)
     }
@@ -276,7 +278,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         getter(base, "defaultPrevented") { t, _, _ -> ev(t).defaultPrevented }
         getter(base, "eventPhase") { t, _, _ -> ev(t).phase.toDouble() }
         getter(base, "timeStamp") { t, _, _ -> ev(t).time }
-        getter(base, "isTrusted") { _, _, _ -> false }
+        getter(base, "isTrusted") { t, _, _ -> ev(t).trusted }
         method(base, "preventDefault", 0) { t, _, _ -> ev(t).let { if (it.cancelable) it.defaultPrevented = true }; Undefined }
         method(base, "stopPropagation", 0) { t, _, _ -> ev(t).stopped = true; Undefined }
         method(base, "stopImmediatePropagation", 0) { t, _, _ -> ev(t).let { it.stopped = true; it.stoppedNow = true }; Undefined }
