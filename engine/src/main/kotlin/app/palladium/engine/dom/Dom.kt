@@ -314,6 +314,8 @@ interface InsertionHook {
 class Document : Node() {
     override val nodeName = "#document"; override val nodeType = 9
     var url: String = "about:blank"
+    /** The page that owns this document (set by `Page.doc`): lets the host find the browsing context of any node, frames included. */
+    @JvmField var owner: Any? = null
     var quirks = false
     var title: String? = null
     var mutationListener: ((Node) -> Unit)? = null

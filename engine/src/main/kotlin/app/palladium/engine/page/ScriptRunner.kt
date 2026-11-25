@@ -6,6 +6,8 @@ import app.palladium.engine.dom.Node
 import app.palladium.engine.dom.Text
 import app.palladium.engine.js.*
 import app.palladium.engine.js.dom.DomBindings
+import app.palladium.engine.js.dom.FrameBridge
+import app.palladium.engine.js.dom.StructuredClone
 import app.palladium.engine.js.dom.EventObj
 import app.palladium.engine.js.dom.FontApis
 import app.palladium.engine.js.dom.NetApis
@@ -50,7 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * `import()` fetches its graph the same way but never blocks the script thread (a deterministic page waits for it before moving virtual
  * time on). `nomodule` scripts never run. Import maps (`<script type=importmap>`) are read before any module is loaded.
  */
-class ScriptRunner(private val page: Page) {
+class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? = null) {
     private class Timer(val id: Int, val at: Long, val seq: Long, val fn: Any?, val args: Array<Any?>, val interval: Long?, val nesting: Int) { var runs = 0 }
     private class Frame(val id: Int, val fn: Any?)
     /** A script-inserted external script: fetched on the page's pool, run on the script thread. */
@@ -156,9 +158,14 @@ class ScriptRunner(private val page: Page) {
         if (dirtyPending) { dirtyPending = false; page.scriptsChanged(relayoutPending); relayoutPending = false }
     }
 
-    private val executor = ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(null, r, "palladium-js", 64L * 1024 * 1024)).also { it.isDaemon = true; Profiler.watch(it) } }.also {
+    /** A frame runs its scripts on the thread of the page that holds it (one script thread for the whole frame tree: windows of one page call each other's functions directly). */
+    private val ownsExecutor = shared == null
+    private val executor: ScheduledThreadPoolExecutor = shared ?: ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(null, r, "palladium-js", 64L * 1024 * 1024)).also { it.isDaemon = true; Profiler.watch(it) } }.also {
         it.removeOnCancelPolicy = true; it.setKeepAliveTime(30, TimeUnit.SECONDS); it.allowCoreThreadTimeOut(true)
     }
+    /** The thread pool the frames of this page run their scripts on. */
+    val sharedExecutor: ScheduledThreadPoolExecutor get() = executor
+    private fun stopExecutor() { if (ownsExecutor) executor.shutdown() }
 
     private fun realNanos() = System.nanoTime() - epoch + skippedMs * 1_000_000
     private fun realMs() = realNanos() / 1_000_000
@@ -173,16 +180,24 @@ class ScriptRunner(private val page: Page) {
         for (e in all) { e.scriptStarted = true; e.parserInserted = true; e.forceAsync = false }
         val scripts = all.filter { kindOf(it) != Kind.NONE }
         nFound = all.size; nSkippedType = all.size - scripts.size
-        if (scripts.isEmpty()) { stopped = true; executor.shutdown(); page.platform.log("scripts: ${summary(t0)}"); return }
+        if (scripts.isEmpty()) {
+            // a page with iframes (and a frame, which a script of the page may ask for) keeps its runner: windows are made on demand
+            if (page.parentPage == null && !page.hasFrameElements()) { stopped = true; stopExecutor() }
+            page.platform.log("scripts: ${summary(t0)}"); return
+        }
         // classic scripts in document order (async ones included: deterministic), then `defer` ones, as after parsing in a browser
         // (a module is deferred whatever its attributes, unless async; `defer` means nothing on one)
         val (deferred, normal) = scripts.partition { if (kindOf(it) == Kind.MODULE) !it.hasAttribute("async") else it.hasAttribute("defer") && !it.hasAttribute("async") && !it.getAttribute("src").isNullOrBlank() }
-        val end = t0 + timeoutMs * 1_000_000
-        loadDeadline = end
+        var end = t0 + timeoutMs * 1_000_000
+        // a frame's scripts wait for the page's own task on the shared thread: its clock starts when it gets to run, not when it was queued
+        if (page.parentPage == null) loadDeadline = end
         // a live page is already on screen: past the deadline its scripts go on as the page's own work (each task still under its
         // budget), only the load stops waiting for them; a bare page (tests, the desktop tool) stops them, deterministically
         val live = page.liveScripts
-        submit(timeoutMs + 1000, stopOnTimeout = !live) { try { runAll(normal + deferred) } finally { loadDeadline = 0 } }
+        submit(timeoutMs + 1000 + (if (page.parentPage != null) FRAME_QUEUE_MS else 0L), stopOnTimeout = !live) {
+            if (page.parentPage != null) { end = System.nanoTime() + timeoutMs * 1_000_000; loadDeadline = end }
+            try { runAll(normal + deferred) } finally { loadDeadline = 0 }
+        }
         // what loading queued (first observer reports, which often start lazy loading) also runs before the first paint
         if (!stopped && !loadOutlasted) submit(maxOf(0L, (end - System.nanoTime()) / 1_000_000) + 1000, stopOnTimeout = !live) {}
         val tm = page.timing
@@ -231,7 +246,7 @@ class ScriptRunner(private val page: Page) {
     }
 
     /** Last resort for a script stuck somewhere that doesn't check the budget: kill the page's scripts and wait briefly. */
-    private fun abort(reason: String) { shutdown(reason); try { executor.awaitTermination(1, TimeUnit.SECONDS) } catch (e: InterruptedException) {} }
+    private fun abort(reason: String) { shutdown(reason); if (ownsExecutor) try { executor.awaitTermination(1, TimeUnit.SECONDS) } catch (e: InterruptedException) {} }
 
     /** Stops the page's scripts for good: timers, animation frames, script fetches and whatever is running now. Safe from any thread. */
     fun shutdown(reason: String = "page closed") {
@@ -241,7 +256,7 @@ class ScriptRunner(private val page: Page) {
         while (true) (inflight.poll() ?: break).cancel(true)   // abandoned: a fetch that still finishes posts nothing
         for (f in modFetches.values) f.completeExceptionally(java.util.concurrent.CancellationException())
         modFetches.clear(); importReady.clear()
-        executor.shutdownNow()
+        if (ownsExecutor) executor.shutdownNow() else pump?.cancel(false)
         if (!was && realm != null) page.platform.log("scripts: stopped ($reason)" + if (nNotShown > 0) ", $nNotShown more errors not shown" else "")
     }
 
@@ -255,7 +270,7 @@ class ScriptRunner(private val page: Page) {
     }
 
     /** Waits up to [ms] for the script thread to end after [release] (a running task is interrupted and finishes on its own). */
-    fun awaitEnd(ms: Long) { try { executor.awaitTermination(ms, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt() } }
+    fun awaitEnd(ms: Long) { if (ownsExecutor) try { executor.awaitTermination(ms, TimeUnit.MILLISECONDS) } catch (e: InterruptedException) { Thread.currentThread().interrupt() } }
 
     /** Switch to real-time timers (see class comment). Called by the tab once the page is on screen. */
     fun startLive() {
@@ -363,7 +378,7 @@ class ScriptRunner(private val page: Page) {
     private fun guarded(ms: Long, what: String, body: () -> Unit) {
         val r = realm ?: return
         if (stopped) return
-        synchronized(page) {
+        synchronized(page.monitor) {
             scriptThread = Thread.currentThread(); inGuarded++
             val prev = Realm.enter(r)
             val prevTask = task; task = what
@@ -372,6 +387,7 @@ class ScriptRunner(private val page: Page) {
             val remaining = if (clip != 0L) maxOf((clip - System.nanoTime()) / 1_000_000, 1L) else Long.MAX_VALUE
             r.setBudget(minOf(ms, remaining)); r.hardDeadlineNanos = clip
             val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
+            val sibling = page.frames.takeIf { it.size > 0 || page.parentPage != null }?.let { siblingBudgets(r, minOf(ms, remaining)) }
             val prevExtender = r.extender
             r.extender = if (page.liveScripts && Page.extendLongTasks && what != "click handler") extender(t0) else null
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
@@ -383,6 +399,7 @@ class ScriptRunner(private val page: Page) {
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
             finally {
                 r.clearBudget(); r.extender = prevExtender; Realm.leave(prev); task = prevTask; inGuarded--
+                sibling?.invoke()
                 if (inGuarded == 0) try { r.vm.scrubPools() } catch (e: Throwable) {}   // stale references in pooled frames would keep detached trees alive
                 val ms = (System.nanoTime() - t0) / 1_000_000   // a callback that got through but took a large part of its budget (React's synchronous renders), so a near miss shows in the log too
                 if (ms >= SLOW_CALLBACK_MS && !what.contains('/') && ++nSlowCallbacks <= MAX_SLOW_LINES && !stopped) page.platform.log("js: slow $what: $ms ms (${layoutBridge.layouts - l0} forced layouts)")
@@ -422,6 +439,24 @@ class ScriptRunner(private val page: Page) {
         }
     }
 
+    /** The realm of this runner's page, if it has one. */
+    internal fun currentRealm(): Realm? = realm
+
+    /**
+     * A task of one window may call functions of another window of the same page (a parent calling into its frame). Those run in their own
+     * realm, whose deadline is its own: so while this task runs, the realms of the whole frame tree that are not running a task of their own
+     * get the same budget, and lose it with the task.
+     */
+    private fun siblingBudgets(self: Realm, ms: Long): (() -> Unit)? {
+        val top = page.topPage
+        var others: ArrayList<Realm>? = null
+        fun consider(p: Page) { val rr = p.scriptRunner()?.currentRealm() ?: return; if (rr !== self && rr.deadlineNanos == 0L) { (others ?: ArrayList<Realm>().also { others = it }).add(rr) } }
+        consider(top); for (c in top.frames.allContexts()) c.page?.let { consider(it) }
+        val l = others ?: return null
+        for (rr in l) rr.setBudget(ms)
+        return { for (rr in l) rr.clearBudget() }
+    }
+
     private fun engineFault(e: Throwable) { if (!stopped) logError("js: engine error in $task: ${describeFault(e)}") }
 
     private var nConsole = 0
@@ -442,7 +477,7 @@ class ScriptRunner(private val page: Page) {
         timers.clear(); frames.clear(); pending.clear(); held.clear(); soon.clear(); hasPending = false
         dynQueue.clear(); while (true) (inflight.poll() ?: break).cancel(true)
         realm = null; host = null; page.onImageSettled = null; page.onSheetSettled = null
-        pump?.cancel(false); executor.shutdown()   // the idle thread ends; later tasks are refused
+        pump?.cancel(false); stopExecutor()   // the idle thread ends; later tasks are refused
         page.platform.log("js: $what: out of memory, page scripts stopped")
         page.platform.log("scripts: stopped (out of memory)")
     }
@@ -492,9 +527,9 @@ class ScriptRunner(private val page: Page) {
             l.getAttribute("href")?.takeIf { it.isNotBlank() }?.let { requestModule(UrlUtil.resolve(page.doc.url, it.trim()), l.getAttribute("crossorigin").equals("use-credentials", true)) }
     }
 
-    private fun runAll(scripts: List<Element>) {
-        // external parser scripts are fetched in parallel on the page's pool, then run in order
-        prefetch()
+    /** Makes the page's script realm (once): its builtins, DOM, web APIs and window. Script thread. */
+    private fun setupRealm(): Realm {
+        realm?.let { return it }
         val setup0 = System.nanoTime()
         val r = Realm()
         r.errorReporter = { reportUncaught(it) }
@@ -507,6 +542,9 @@ class ScriptRunner(private val page: Page) {
         JsShell.installConsole(r) { console(it) }
         val h = DomBindings.install(r, page.doc, layoutBridge)
         realm = r; host = h
+        r.hostPage = page; r.global.host = page
+        scriptThread = Thread.currentThread()
+        h.frames = frameBridge
         r.modules.host = moduleHost
         h.log = { page.platform.log("js: $it") }
         h.submitForm = { f, s -> page.onSubmit?.invoke(f, s) }
@@ -524,6 +562,69 @@ class ScriptRunner(private val page: Page) {
         page.onImageSettled = { u -> imageWatcher.settled(u) }
         page.onSheetSettled = { u -> sheetWatcher.settled(u) }
         imageWatcher.watchDocument()
+        return r
+    }
+
+    /** The realm of this page's window, made now if the page has none yet (a script asks for the window of a frame that has no scripts of its own). Script thread. */
+    fun ensureRealm(): Realm? {
+        if (stopped) return null
+        realm?.let { return it }
+        val r = setupRealm()
+        if (page.timersStarted) startLive()
+        return r
+    }
+    /** The wrapper of this page's document in its own realm (what another window's `contentDocument` gives). */
+    fun documentWrapper(): Any? { ensureRealm(); return host?.wrap(page.doc) }
+    /** The wrapper of [n] (a node of this page's document) in this page's realm. */
+    fun wrapNode(n: Node): Any? = host?.wrap(n)
+    /** `load` and the like at an element of this page, as an event of its own after what runs now. */
+    fun postElementEvent(e: Element, type: String) { runEvent { elementEvent(e, type) } }
+
+    private val frameBridge = object : FrameBridge {
+        override fun windowOf(e: Element): Any? { val c = page.frames.forElement(e) ?: return null; return if (c.blocked) null else c.windowObject() }
+        override fun documentOf(e: Element, viewer: Realm): Any? {
+            val c = page.frames.forElement(e) ?: return null
+            if (c.blocked || !c.accessibleFrom(viewer)) return null
+            return c.current()?.scriptRunner()?.documentWrapper()
+        }
+    }
+
+    /**
+     * `window.postMessage` arriving at this window: [data] is cloned into this realm now (the sender may change it right after), and a `message`
+     * event follows as a task of its own. Ports in [transfer] come along as ports of this realm tied to the sender's.
+     */
+    fun deliverMessage(from: Realm, data: Any?, sourceOrigin: String, sender: Page?, transfer: List<Any?>) {
+        val r = ensureRealm() ?: return
+        val cloned = StructuredClone(from, r).clone(data)
+        val ports = ArrayList<Any?>()
+        for (t in transfer) if (t is JSObject && JS.isCallable(t.get("_forward", t))) ports.add(transferPort(from, r, t))
+        runEvent {
+            val h = host ?: return@runEvent; val rr = realm ?: return@runEvent
+            val ev = h.hub.create("message", bubbles = false, cancelable = false, kind = "MessageEvent")
+            ev.defineData("data", cloned, PWEC); ev.defineData("origin", sourceOrigin, PWEC); ev.defineData("lastEventId", "", PWEC)
+            ev.defineData("source", sender?.windowFor(rr) ?: JSNull, PWEC); ev.defineData("ports", rr.newArray(ports), PWEC)
+            rr.isolate { h.hub.dispatch(rr.global, ev) }
+        }
+    }
+    /** A MessagePort of [from] sent to another window: a port of [to] takes its place, the old one forwarding both ways (messages are cloned into the realm they go to). */
+    private fun transferPort(from: Realm, to: Realm, port: JSObject): Any? {
+        val ctor = to.global.get("MessageChannel", to.global) as? JSObject ?: return JSNull
+        val ch = to.construct(ctor, emptyArray()) as JSObject
+        val p2 = ch.get("port1", ch) as? JSObject ?: return JSNull
+        val bridge = JSObject(to.objectProto, to.emptyShape)
+        bridge.defineData("_deliver", to.native("_deliver", 1) { _, a, _ -> from.call(port.get("_peerDeliver", port), port, arrayOf(StructuredClone(to, from).clone(a.arg(0)))); Undefined }, PWC)
+        to.call(p2.get("_link", p2), p2, arrayOf(bridge))
+        from.call(port.get("_forward", port), port, arrayOf(from.native("forward", 1) { _, a, _ -> to.call(p2.get("_deliver", p2), p2, arrayOf(StructuredClone(from, to).clone(a.arg(0)))); Undefined }))
+        return p2
+    }
+    /** The global object of the page's window (see [ensureRealm]). */
+    fun globalObject(): JSObject? = ensureRealm()?.global
+
+    private fun runAll(scripts: List<Element>) {
+        // external parser scripts are fetched in parallel on the page's pool, then run in order
+        prefetch()
+        val r = setupRealm()
+        val h = host!!
         val queue = ArrayList(scripts); parserQueue = queue
         h.onWrite = { written -> val ok = written.filter { runnable(it) }; queue.addAll(parserIndex + 1, ok.filter { !isModule(it) }); queue.addAll(ok.filter { isModule(it) }); nFound += written.size }   // written modules are deferred: after the rest
         var inline = 0
@@ -913,11 +1014,13 @@ class ScriptRunner(private val page: Page) {
                 if (n is Element) for (e in sequenceOf(n) + n.descendants()) if (e.isHtml("script")) found.add(e)
             }
             for (e in found) prepare(e)
+            page.frames.elementsInserted(nodes)
             for (n in nodes) if (n is Element) { if (n.isHtml("img", "picture", "source")) imageChanged(n, false); for (d in n.descendants()) if (d.isHtml("img")) imageChanged(d, false) }
             for (n in nodes) if (n is Element) { if (n.isHtml("link")) sheetWatcher.update(n); for (d in n.descendants()) if (d.isHtml("link")) sheetWatcher.update(d) }
         }
         override fun attributeSet(e: Element, name: String) {
             if (Thread.currentThread() !== scriptThread || stopped) return
+            if (e.isHtml("iframe")) page.frames.attributeChanged(e, name)
             if (name == "src" && e.isHtml("script")) prepare(e)
             else if ((name == "href" || name == "rel") && e.isHtml("link")) sheetWatcher.update(e)
             else if (name == "src" || name == "srcset" || name == "sizes" || name == "media" || name == "type") { if (e.isHtml("img", "source")) imageChanged(e, e.isHtml("img") && (name == "src" || name == "srcset")) }
@@ -1167,22 +1270,34 @@ class ScriptRunner(private val page: Page) {
                 Object.defineProperty(navigator, 'userAgentData', { get: function () { return d; }, enumerable: true, configurable: true });
             })();""", "ua-data.js") }
         }
-        // window.postMessage: the window can only post to itself (no frames or other windows): a `message` event follows the current task if the target origin allows it
-        method(global, "postMessage", 1) { _, a, _ ->
+        // window.postMessage: to this window or, through a frame's WindowProxy, to another one; the origin check, the clone and the `message` event are Page.postMessage's
+        method(global, "postMessage", 1) { t, a, _ ->
             val opt = a.arg(1)
-            val target = JS.toStringSafe((if (opt is JSObject) opt.get("targetOrigin", opt) else opt).let { if (it === Undefined) "/" else it })
-            val origin = originOf(page.url)
-            if (target == "*" || target == "/" || target == origin) {
-                val data = a.arg(0)
-                runEvent {
-                    val h = host ?: return@runEvent; val rr = realm ?: return@runEvent
-                    val ev = h.hub.create("message", bubbles = false, cancelable = false, kind = "MessageEvent")
-                    ev.defineData("data", data, PWEC); ev.defineData("origin", origin, PWEC); ev.defineData("lastEventId", "", PWEC); ev.defineData("source", rr.global, PWEC); ev.defineData("ports", rr.newArray(), PWEC)
-                    rr.isolate { h.hub.dispatch(rr.global, ev) }
-                }
-            }
+            val target: String; val transferV: Any?
+            if (opt is JSObject) { target = opt.get("targetOrigin", opt).let { if (it === Undefined) "/" else JS.toStringSafe(it) }; transferV = opt.get("transfer", opt) }
+            else { target = if (opt === Undefined) "/" else JS.toStringSafe(opt); transferV = a.arg(2) }
+            val targetPage = ((t as? JSObject)?.host as? Page) ?: page
+            targetPage.postMessage(Realm.current(), a.arg(0), target, if (transferV is JSArray) transferV.dense.toList() else emptyList())
             Undefined
         }
+        method(global, "structuredClone", 1) { _, a, _ -> StructuredClone(this, this).clone(a.arg(0)) }
+        installFrameWindow(r)
+    }
+
+    /** `parent`, `top`, `frames`, `length`, `frameElement`, `name` of a window that may have frames or be one. */
+    private fun installFrameWindow(r: Realm) = with(r) {
+        val g = global
+        fun live(name: String, f: () -> Any?) = g.defineAccessor(name, native("get $name", 0) { _, _, _ -> f() }, native("set $name", 1) { _, a, _ -> g.defineData(name, a.arg(0), PWEC); Undefined }, PC or PE)
+        val fc = page.frameContext
+        if (fc != null) {
+            live("parent") { fc.parentFor(r) ?: JSNull }
+            live("top") { fc.topFor(r) ?: JSNull }
+            // the element is a node of the parent's document: only for a parent that is the same origin
+            live("frameElement") { if (fc.host.origin() != "null" && fc.host.origin() == page.origin()) fc.host.scriptRunner()?.wrapNode(fc.element) ?: JSNull else JSNull }
+            g.defineData("name", fc.element.getAttribute("name") ?: "", PWEC)
+        }
+        live("frames") { page.ownWindowProxy() }
+        live("length") { page.frames.size.toDouble() }
     }
 
     // ------------------------------------------------------------------ location and history
@@ -1417,6 +1532,8 @@ class ScriptRunner(private val page: Page) {
         const val FRAME_MS = 16L
         const val MIN_REDRAW_MS = 16L
         const val SLICE_NANOS = 12_000_000L
+        /** A frame's load waits this much longer than a page's for its first turn on the shared script thread (the page's own scripts run first). */
+        const val FRAME_QUEUE_MS = 20_000L
         /** A click waits at most this long for the script thread to become free, then goes ahead without page scripts. */
         const val CLICK_QUEUE_MS = 300L
         /** Longest a click handler may run (the tap's default action waits for it). */

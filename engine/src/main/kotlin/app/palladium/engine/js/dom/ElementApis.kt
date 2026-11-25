@@ -212,6 +212,7 @@ object ElementApis {
             Undefined
         }
         FormApis.install(r, elementProto, wrapObj, hub, host) { host.docUrl() }
+        FrameApis.install(r, elementProto, host)
         // text selection is not modelled: these exist so a component that selects a field's text on open (MDN's search) doesn't fail
         for (n in listOf("select", "setSelectionRange", "setRangeText")) if (elementProto.getOwnProperty(n) == null) method(elementProto, n, 0) { _, _, _ -> Undefined }
         GeometryApis.install(r, elementProto, host, wrapObj)

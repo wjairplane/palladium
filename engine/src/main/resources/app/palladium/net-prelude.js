@@ -343,7 +343,7 @@
     def(g, { MessageEvent });
   }
   class MessagePort extends EventTarget {
-    #other = null; #queue = []; #started = false; #closed = false; #onmessage = null;
+    #other = null; #queue = []; #started = false; #closed = false; #onmessage = null; #fwd = null;
     constructor(key) { super(); if (key !== PORT_KEY) throw new TypeError('Illegal constructor'); }
     get onmessage() { return this.#onmessage; }
     set onmessage(f) { this.#onmessage = typeof f === 'function' ? f : null; if (this.#onmessage) this.start(); }
@@ -352,7 +352,10 @@
       let v = data; try { if (typeof g.structuredClone === 'function') v = g.structuredClone(data); } catch (e) { throw e; }
       o._deliver(v);
     }
-    _deliver(v) { this.#queue.push(v); if (this.#started) this.#flush(); }
+    _deliver(v) { if (this.#fwd) { this.#fwd(v); return; } this.#queue.push(v); if (this.#started) this.#flush(); }
+    // a port sent to another window (a frame): this one forwards what reaches it, and relays what the new port sends to its own peer
+    _forward(f) { this.#fwd = f; }
+    _peerDeliver(v) { const o = this.#other; if (o) o._deliver(v); }
     _link(p) { this.#other = p; }
     // dispatchEvent also runs the onmessage handler
     #flush() { setTimeout(() => { const q = this.#queue; this.#queue = []; for (const v of q) { if (this.#closed) break; const ev = new g.MessageEvent('message', { data: v }); this.dispatchEvent(ev); } }, 0); }

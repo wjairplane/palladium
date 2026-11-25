@@ -48,7 +48,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     override val scrollX get() = page.scrollX
     override val scrollY get() = page.scrollY
 
-    override fun tree(): RenderTree? = synchronized(page) {
+    override fun tree(): RenderTree? = synchronized(page.monitor) {
         val doc = page.doc
         val env = page.env()
         val key = key(env)
@@ -126,7 +126,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     override fun hitTest(x: Double, y: Double): Node? {
         val t = tree() ?: return null
         val env = page.env()
-        return page.hitTestTree(t, x, y, PaintOptions(page.scrollX, page.scrollY, env.vw, env.vh))
+        return page.hitTestTree(t, x, y, PaintOptions(page.scrollX, page.scrollY, env.vw, env.vh), intoFrames = false)
     }
 
     override fun post(task: () -> Unit) = postTask(task)

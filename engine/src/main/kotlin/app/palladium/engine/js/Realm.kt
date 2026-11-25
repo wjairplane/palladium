@@ -24,6 +24,8 @@ class Realm {
     }
 
     val vm = VM(this)
+    /** The host's owner of this realm (the page whose window it is): lets natives find the window that called them, across frames. */
+    @JvmField var hostPage: Any? = null
     /** Root of this realm's shape tree: shapes are per realm so that they die with it and compiled code shared between pages never reaches one. */
     @JvmField val emptyShape: Shape = Shape.newRoot()
     /** The shapes closures start with (names and attributes as [makeClosure] defines them), so a closure gets its slots in one go. Null with shapes off. */

@@ -9,6 +9,12 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
     private val stack = ArrayList<State>()
     private var cur = State(doubleArrayOf(1.0, 0.0, 0.0, 1.0, 0.0, 0.0), false)
     var hit: Any? = null
+    /** False: a point inside an iframe gives the `<iframe>` element itself, not a node of its document. */
+    var intoFrames = true
+    /** The hit point in the current local coordinates, or null if the transform cannot be inverted (what frames hit-test with). */
+    fun localPoint(): Pair<Double, Double>? = local()
+    /** A clip already excluded the point. */
+    val clippedNow: Boolean get() = cur.clipped
 
     override fun save() { stack.add(State(cur.m.copyOf(), cur.clipped)) }
     override fun restore() { if (stack.isNotEmpty()) cur = stack.removeAt(stack.size - 1) }
@@ -60,8 +66,9 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
 
 object HitTest {
     /** Returns the topmost DOM node at document-viewport point (x,y) (viewport coords, scroll applied by painter options). */
-    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false): Node? {
+    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false, intoFrames: Boolean = true): Node? {
         val g = HitGfx(x, y)
+        g.intoFrames = intoFrames
         g.pointerNone = { e -> tree.styles[e]?.pointerEvents == "none" }
         g.passThrough = { e ->
             var cur: Element = e; var found: Element? = null

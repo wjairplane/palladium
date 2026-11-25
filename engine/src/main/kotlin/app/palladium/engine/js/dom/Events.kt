@@ -238,7 +238,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         return !ev.defaultPrevented
     }
 
-    private fun targetOf(t: Any?): JSObject = t as? JSObject ?: r.global
+    private fun targetOf(t: Any?): JSObject = if (t is WindowProxy) (t.targetGlobal() ?: r.global) else t as? JSObject ?: r.global
     private fun optBool(o: Any?, k: String): Boolean = (o as? JSObject)?.let { JS.toBoolean(it.get(k, it)) } ?: false
 
     /** Define addEventListener/removeEventListener/dispatchEvent on [holder] (a prototype, or the global). */

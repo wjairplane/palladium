@@ -70,6 +70,8 @@ object DomBindings {
         val geo = GeoCache(layout)
         var rects: DomRects? = null
         var images: ImageApi = NoImages
+        /** The browsing contexts of this document's iframes (`contentWindow`, `contentDocument`); set by the page. */
+        var frames: FrameBridge? = null
     }
 
     fun install(r: Realm, doc: Document, layout: ScriptLayout = NoLayout): Host = with(r) {
@@ -314,8 +316,8 @@ object DomBindings {
         // width/height: the attribute if it has one, else the image's own size; set, they write the attribute
         for (dim in listOf("width", "height")) accessor(elementProto, dim, { t, _, _ ->
             val e = el(t)
-            if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
-        }) { t, a, _ -> val e = el(t); if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
+            if (e.isHtml("iframe", "frame", "embed", "object", "canvas")) (e.getAttribute(dim) ?: "") else if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("iframe", "frame", "embed", "object", "canvas")) e.setAttribute(dim, str(a.arg(0))) else if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
         val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")
         accessor(elementProto, "type", { t, _, _ ->
             val e = el(t)

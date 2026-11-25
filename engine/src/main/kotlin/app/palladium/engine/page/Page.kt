@@ -19,7 +19,62 @@ interface Platform {
     val imageAccept: String get() = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
 }
 
-class Page(val platform: Platform, val http: HttpClient) : Resources {
+class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FETCH_THREADS) : Resources, app.palladium.engine.js.dom.OriginHolder {
+    // ------------------------------------------------------------------ frames (see NOTES-iframes.md)
+    /** The page this one is a frame of (null for a top-level page). */
+    @JvmField @Volatile var parentPage: Page? = null
+    /** The browsing context that shows this page when it is a frame. */
+    @JvmField @Volatile var frameContext: FrameContext? = null
+    /** 0 for a top-level page, the parent's depth + 1 for a frame. */
+    @JvmField var frameDepth = 0
+    /** The top-level page of this frame tree. */
+    val topPage: Page get() = parentPage?.topPage ?: this
+    /** What page scripts, layouts and the host's reads of this page hold while they work: the top-level page's own, so a frame tree is one unit (one script thread, one lock). */
+    @JvmField var monitor: Any = this
+    /** The iframes of this page's document and the documents they show. */
+    val frames = FrameSet(this)
+    /** Frames made so far in this whole frame tree (counted on the top page): past [FrameLimits.MAX_FRAMES] the rest stay blank. */
+    internal val frameCount = java.util.concurrent.atomic.AtomicInteger()
+    /** Set for a frame whose origin is not what its URL says: the creator's (about:blank, srcdoc) or opaque ("null": sandboxed, data: URLs). */
+    @Volatile var originOverride: String? = null
+    /** The origin of this document, `scheme://host[:port]` or "null". */
+    fun origin(): String = originOverride ?: FrameSet.originOfUrl(url)
+    override fun originText(): String = origin()
+    /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
+    @JvmField var frameName = ""
+    internal fun scriptRunner(): ScriptRunner? = scripts
+    /** True if the document has an `<iframe>` (its runner is kept even without scripts: windows are made on demand). */
+    internal fun hasFrameElements(): Boolean = doc.documentElement?.descendants()?.any { it.isHtml("iframe") } == true
+    /** This page's window as a WindowProxy: what `window.frames` is (indexable by child frame). */
+    fun ownWindowProxy(): app.palladium.engine.js.JSObject = frameContext?.windowObject() ?: topWindowContext.windowObject()
+    /** Called on the loading thread as soon as the document is parsed, before its scripts run (a frame announces itself as the shown document here). */
+    @JvmField var onParsed: (() -> Unit)? = null
+    /** A frame's window as [viewer] sees it, or this page's own global (the top-level window); see [FrameContext]. */
+    fun windowFor(viewer: app.palladium.engine.js.Realm?): Any? = frameContext?.windowObject() ?: topWindowContext.let { tc ->
+        val g = scripts?.globalObject()
+        if (g != null && (viewer == null || viewer.hostPage === this || tc.accessibleFrom(viewer))) g else tc.windowObject()
+    }
+    private val topWindowContext: TopContext by lazy { TopContext(this) }
+    /** The global object of this page's script realm (made on demand), or null if it has none. */
+    fun scriptGlobal(): app.palladium.engine.js.JSObject? = scripts?.globalObject()
+    /** `window.postMessage` aimed at this page's window, called from the realm [from]. */
+    fun postMessage(from: app.palladium.engine.js.Realm, data: Any?, targetOrigin: String, transfer: List<Any?>) {
+        val sender = from.hostPage as? Page
+        val ok = when (targetOrigin) { "*" -> true; "/" -> sender != null && sender.origin() == origin(); else -> FrameSet.normalizeOrigin(targetOrigin) == origin() && origin() != "null" }
+        if (!ok) return
+        scripts?.deliverMessage(from, data, sender?.origin() ?: "null", sender, transfer)
+    }
+    /** The frame a link or form with this `target` navigates, or null for "the tab" (`_top`, a new window). Called for a page that is itself a frame or has named frames. */
+    fun navigationTarget(target: String?): FrameContext? {
+        val t = target?.trim().orEmpty()
+        return when {
+            t.isEmpty() || t.equals("_self", true) -> frameContext
+            t.equals("_parent", true) -> parentPage?.frameContext
+            t.equals("_top", true) || t.equals("_blank", true) -> null
+            else -> topPage.frames.findNamed(t)
+        }
+    }
+
     /** The document's URL (what `location` shows); history.pushState and fragment changes update it from the script thread. */
     /** This page's `sessionStorage` (by origin); a tab gives its pages one shared set, so it survives navigation within the tab. `localStorage` is [HttpClient.storage]. */
     var sessionStorage = app.palladium.engine.net.WebStorage()
@@ -45,7 +100,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     var referrer: String = ""
     /** The Referrer-Policy of this document (the response header, then `<meta name=referrer>`); "" is the default, strict-origin-when-cross-origin. */
     var referrerPolicy: String = ""
-    var doc: Document = Html.parse("", "about:blank")
+    var doc: Document = Html.parse("", "about:blank").also { it.owner = this }
+        set(v) { field = v; v.owner = this }
     var title: String = ""
     val sheets = ArrayList<Pair<Stylesheet, String>>()      // author sheets in document order (sheet, media)
     val images = ConcurrentHashMap<String, Any>()          // url -> ImageInfo or MISSING
@@ -110,13 +166,16 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     internal var onRealmCreated: ((app.palladium.engine.js.Realm) -> Unit)? = null
     /** Harness only (`PROFILE_EVAL`): run [code] in the page's realm. */
     fun evalHarness(code: String) { scripts?.evalHarness(code) }
-    fun startTimers() { if (liveScripts) scripts?.startLive() }
+    /** True once the host called [startTimers]: frames that load later start theirs when they are shown. */
+    @Volatile internal var timersStarted = false
+    @Volatile internal var scriptsVisible = true
+    fun startTimers() { timersStarted = true; if (liveScripts) scripts?.startLive(); frames.forEachPage { it.startTimers() } }
     /** Timers and animation frames wait while the page isn't visible. */
-    fun setScriptsVisible(v: Boolean) { scripts?.setVisible(v) }
-    /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. */
-    fun stopScripts() { scripts?.shutdown("stopScripts()") }
+    fun setScriptsVisible(v: Boolean) { scriptsVisible = v; scripts?.setVisible(v); frames.forEachPage { it.setScriptsVisible(v) } }
+    /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. The scripts of its frames stop too. */
+    fun stopScripts() { scripts?.shutdown("stopScripts()"); frames.forEachPage { it.stopScripts() } }
     /** True while scripts still have timers or animation frames pending. */
-    val scriptsBusy: Boolean get() = scripts?.busy == true
+    val scriptsBusy: Boolean get() = scripts?.busy == true || frames.anyPage { it.scriptsBusy }
     /** Called by the script runner (off the UI thread) after scripts changed the DOM ([relayout]) or only scrolled a box. */
     internal fun scriptsChanged(relayout: Boolean) { if (relayout) dirty = true; onInvalidate?.invoke() }
     /** Let page scripts handle a click first and wait for them; true if they called preventDefault. Not for a UI thread: see [dispatchClickAsync]. */
@@ -126,7 +185,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     /** Feed the page an input of the host and wait for its handlers (see [ScriptRunner.dispatchAsync]); [body] runs on the script thread and returns true for preventDefault. */
     fun dispatchAsync(label: String, hasTarget: Boolean, note: ((String) -> Unit)? = null, done: (Boolean) -> Unit, queueMs: Long = ScriptRunner.CLICK_QUEUE_MS, body: (app.palladium.engine.js.dom.DomBindings.Host) -> Boolean) { scripts?.dispatchAsync(label, hasTarget, note, done, queueMs, body) ?: run { note?.invoke("none (no scripts)"); done(false) } }
     private val poolThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()
-    private val pool: ExecutorService = Executors.newFixedThreadPool(FETCH_THREADS) { r -> Memory.guard(Thread(r, "palladium-fetch")).also { it.isDaemon = true; poolThreads.add(it) } }
+    private val pool: ExecutorService = Executors.newFixedThreadPool(fetchThreads) { r -> Memory.guard(Thread(r, "palladium-fetch")).also { it.isDaemon = true; poolThreads.add(it) } }
     private object MISSING
 
     // ------------------------------------------------------------------ web fonts
@@ -159,12 +218,12 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             is LayerRule -> walk(r.rules)
             else -> {}
         } }
-        val snapshot = synchronized(this) { ArrayList(sheets) }
+        val snapshot = synchronized(monitor) { ArrayList(sheets) }
         for ((sh, media) in snapshot) if (media.isBlank() || MediaEval.matches(media, e)) walk(sh.rules)
         fontSet.update(out)
     }
     private var fontTimerPool: java.util.concurrent.ScheduledThreadPoolExecutor? = null
-    @Synchronized private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(r, "palladium-fonts")).also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it }
+    private fun fontTimer(): java.util.concurrent.ScheduledExecutorService = synchronized(monitor) { fontTimerPool ?: java.util.concurrent.ScheduledThreadPoolExecutor(1) { r -> Memory.guard(Thread(r, "palladium-fonts")).also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true; fontTimerPool = it } }
     private fun originOf(u: String): String = try { java.net.URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority}" else "null" } } catch (e: Exception) { "null" }
     /**
      * A font file: fetched through the page's HTTP client (and its cache) like a stylesheet, but with a browser's CORS mode for fonts: a
@@ -223,11 +282,14 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         doc.head?.childElements?.lastOrNull { it.isHtml("meta") && it.getAttribute("name")?.lowercase() == "referrer" }?.getAttribute("content")?.let { c -> RequestPolicy.parsePolicy(c).takeIf { it.isNotEmpty() }?.let { referrerPolicy = it } }
         baseHref()?.let { doc.url = UrlUtil.resolve(url, it) }
         scripts?.shutdown(); scripts = null; shown.set(false); sheetsReady = false
+        onParsed?.let { onParsed = null; it() }
         if (javascriptEnabled) {
             // scripts that measure the page must see it styled: fetch the stylesheets first, like a browser that holds scripts back for pending CSS
             val hasScripts = doc.documentElement?.let { r -> (sequenceOf(r) + r.descendants()).any { it.isHtml("script") } } == true
             // assigned before running, so shutdown() can reach scripts that are still loading
-            val sr = ScriptRunner(this); scripts = sr
+            val sr = ScriptRunner(this, parentPage?.scripts?.sharedExecutor); scripts = sr
+            if (!scriptsVisible) sr.setVisible(false)
+            frames.start()   // the document's iframes start loading while its own scripts run
             // scripts and images download while styles load. The page is shown once its render-blocking scripts (classic ones in
             // <head>, such as the one that sets a `client-js` class its CSS depends on) have run, as browsers do, but at the latest
             // RENDER_BLOCKING_WAIT_MS after its styles are in; the other scripts run on the shown page
@@ -239,7 +301,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
             if (hasScripts) showNow()
-        } else platform.log("scripts: off")   // so a log without script lines still says why
+        } else { platform.log("scripts: off"); frames.start() }   // so a log without script lines still says why
         title = titleText()
         collectStylesheets()
         sheetsSeenVersion = doc.version; sheetsReady = true
@@ -248,6 +310,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         if (startImages().any { !it.isDone }) showNow()
         inLoad = true
         try { prefetchImages() } finally { inLoad = false }
+        frames.awaitLoaded(if (liveScripts) FRAME_WAIT_MS else scriptTimeoutMs)
         timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
@@ -288,7 +351,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         val start = System.nanoTime()
         val deadline = start + CSS_WAIT_MS * 1_000_000
         try { waitSheets(entries, out, deadline) } finally { timing.stylesMs += (System.nanoTime() - start) / 1_000_000 }
-        synchronized(this) { sheets.clear(); sheets.addAll(out); sheetsVersion++ }   // swapped in one go: a script's forced layout never sees a half-filled list
+        synchronized(monitor) { sheets.clear(); sheets.addAll(out); sheetsVersion++ }   // swapped in one go: a script's forced layout never sees a half-filled list
         platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
     }
     private fun waitSheets(entries: List<Pair<Future<Stylesheet>, String>>, out: ArrayList<Pair<Stylesheet, String>>, deadline: Long) {
@@ -415,14 +478,16 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      * What this `<img>` shows now: the choice HTML's source selection makes ([ImageSelect]) for this viewport and pixel ratio. Kept per
      * element until the DOM or the viewport changes, since layout asks for every image on every pass.
      */
-    @Synchronized override fun imageChoice(img: Element, baseUrl: String): ImageChoice? {
+    override fun imageChoice(img: Element, baseUrl: String): ImageChoice? = synchronized(monitor) {
         val key = "$layoutWidth/$layoutHeight/$devicePixelRatio/$baseUrl"
         if (choicesVersion != doc.version || choicesKey != key) { choices.clear(); choicesVersion = doc.version; choicesKey = key }
-        if (choices.containsKey(img)) return choices[img]
-        val env = Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
-        val c = ImageSelect.choose(img, ImageSelect.Context(env, baseUrl, imageTypes))
-        choices[img] = c
-        return c
+        if (choices.containsKey(img)) choices[img]
+        else {
+            val env = Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+            val c = ImageSelect.choose(img, ImageSelect.Context(env, baseUrl, imageTypes))
+            choices[img] = c
+            c
+        }
     }
     fun imageChoice(img: Element): ImageChoice? = imageChoice(img, doc.url)
     private val imageTypes by lazy { ImageSelect.typesOf(platform.imageAccept) }
@@ -489,13 +554,14 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         override fun image(url: String): Any? = (images[url] as? ImageInfo)?.handle?.takeIf { it !is Element } ?: run { this@Page.image(url); null }
         override fun svgImage(url: String): Element? = svgDocs[url] as? Element
         override fun canvas(e: Element): Any? = canvasProvider?.invoke(e)
-        override fun paintFrame(e: Element, g: Gfx, w: Double, h: Double) { frameProvider?.invoke(e, g, w, h) }
+        override fun paintFrame(e: Element, g: Gfx, w: Double, h: Double, opts: PaintOptions) { frames.paint(e, g, w, h, opts) }
     }
     var canvasProvider: ((Element) -> Any?)? = null
-    var frameProvider: ((Element, Gfx, Double, Double) -> Unit)? = null
 
     // ------------------------------------------------------------------ viewport
     fun computeViewport() {
+        // a frame is laid out at the size of its box: no viewport meta, no zoom
+        if (parentPage != null) { layoutWidth = deviceWidth.coerceAtLeast(1.0); layoutHeight = deviceHeight.coerceAtLeast(1.0); initialScale = 1.0; return }
         val meta = doc.head?.childElements?.lastOrNull { it.isHtml("meta") && it.getAttribute("name")?.lowercase() == "viewport" }?.getAttribute("content")?.lowercase()
         var w: Double? = null; var scale: Double? = null
         if (meta != null) {
@@ -511,9 +577,9 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
 
     /** The environment the page is styled with; the one source for `@media` rules and scripts (`matchMedia`, `innerWidth`...). */
-    @Synchronized fun env(): Env {
+    fun env(): Env = synchronized(monitor) {
         computeViewport()
-        return Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+        Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
     }
 
     // ------------------------------------------------------------------ layout & paint
@@ -538,18 +604,19 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     }
     @Volatile private var layoutReports = 0
 
-    @Synchronized fun layout(): RenderTree {
-        try { return profiledLayout("layout") { layoutNow() }.also { Memory.check(this) } }
+    fun layout(): RenderTree = synchronized(monitor) {
+        try { profiledLayout("layout") { layoutNow() }.also { Memory.check(this) } }
         catch (e: OutOfMemoryError) {
             // keep showing the last tree: the page is not laid out again until something changes it
             Memory.outOfMemory(this, "layout")
-            return tree?.also { dirty = false } ?: throw e
+            tree?.also { dirty = false } ?: throw e
         }
     }
 
     /** Everything this page and the engine can rebuild: parsed style texts, the style cache, the text-measure cache, the HTTP cache in memory, shared compiled scripts. */
     fun dropCaches() {
         styleTexts.clear(); styleCache.clear(); platform.measurer.trim(); http.cache.dropMemory(); Memory.dropShared()
+        frames.forEachPage { styleTexts.clear(); it.styleTexts.clear(); it.styleCache.clear() }
     }
     /** The document's `adoptedStyleSheets` (script-made sheets), parsed, after all its own sheets, as the cascade orders them. */
     internal fun adoptedDocSheets(): List<Pair<Stylesheet, String>> =
@@ -629,6 +696,7 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         tree = t; treeSheetsVersion = sv; treeFontsVersion = fv
         layoutDocVersion = v
         dirty = false
+        frames.layoutChildren(t)
         return t
     }
 
@@ -651,8 +719,13 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      */
     fun ensureLayout(): RenderTree {
         if (tree != null && dirty && treeStillCurrent()) dirty = false
-        return if (dirty || tree == null) layout() else tree!!
+        if (dirty || tree == null) return layout()
+        val t = tree!!
+        if (frames.needsLayout()) synchronized(monitor) { frames.layoutChildren(t) }   // only a frame changed: it is laid out again, this page is not
+        return t
     }
+    /** A frame of this page (or one nested in it) changed: the host redraws and its next layout pass lays the frame out again. */
+    internal fun frameInvalidated() { dirty = true; onInvalidate?.invoke() }
 
     /** Images the last [layout] asked for that weren't loaded, with the size it gave them (empty: none, such as a list marker's). */
     private val layoutMisses = ConcurrentHashMap<String, DoubleArray>()
@@ -667,7 +740,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
      * lacked either still missing or arrived with the size (or, given both attributes, the proportions) it was given. A page shown
      * early then needs no second full layout at the end of its load.
      */
-    @Synchronized fun treeStillCurrent(): Boolean {
+    fun treeStillCurrent(): Boolean = synchronized(monitor) { treeStillCurrentNow() }
+    private fun treeStillCurrentNow(): Boolean {
         val t = tree ?: return false
         if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion || treeFontsVersion != fontSet.loadVersion.get()) return false
         val a = t.engine.env; val b = env()
@@ -689,12 +763,30 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
 
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, measurer, paintHost, opts).paint(fontGfx(g)) }
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false): Node? = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full)
+    /** The node under (x, y) in [t]; a point inside an iframe gives a node of the frame's document ([intoFrames]; false stops at the `<iframe>` element). */
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames)
 
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()
         return HitTest.at(t, { Painter(t, measurer, paintHost, opts) }, x, y)
     }
+
+    /**
+     * Where [e]'s border box is in this page's document coordinates (x, y, width, height), for [e] of this page's document or of a frame
+     * nested in it (then: the frame's content box plus the position inside the frame, less the frame's scroll). Null if it has no box.
+     */
+    fun absoluteRect(e: Element): DoubleArray? {
+        val owner = e.document?.owner as? Page ?: return null
+        if (owner === this) { val t = tree ?: return null; val b = t.boxes[e] ?: return null; val (x, y) = t.layout.docPos(b); return doubleArrayOf(x, y, b.w, b.h) }
+        val fc = owner.frameContext ?: return null
+        val outer = fc.host.absoluteRect(fc.element) ?: return null
+        val inner = owner.absoluteRect(e) ?: return null
+        val box = fc.host.tree?.boxes?.get(fc.element) as? ReplacedBox
+        val ox = outer[0] + (box?.let { it.bl + it.pl } ?: 0.0); val oy = outer[1] + (box?.let { it.bt + it.pt } ?: 0.0)
+        return doubleArrayOf(ox + inner[0] - owner.scrollX, oy + inner[1] - owner.scrollY, inner[2], inner[3])
+    }
+    /** The page that owns [n]'s document: this page or a frame nested in it (null for a node of no page). */
+    fun ownerOf(n: Node?): Page? = (n?.document?.owner as? Page)?.takeIf { it.topPage === topPage }
 
     val contentHeight: Double get() = tree?.root?.let { maxOf(it.scrollH, it.h) } ?: 0.0
     val contentWidth: Double get() = tree?.root?.let { maxOf(it.scrollW, it.w) } ?: 0.0
@@ -709,21 +801,22 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
     fun retire() {
         val sr = scripts; scripts = null
         sr?.release("navigating away")
+        frames.retireAll()
         var ending = sr   // the release thread lets go of the runner (its timers, module table and queues) before it collects
         onImageSettled = null; onSheetSettled = null; onRealmCreated = null
-        pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled()
+        pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled()
         styleTexts.clear(); styleCache.clear()
         val d = doc
-        Memory.guard(Thread({ try { synchronized(this) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown(); ending?.awaitEnd(2000); ending = null; Memory.collectAfterRetire() }, "palladium-release")).also { it.isDaemon = true }.start()
+        Memory.guard(Thread({ try { synchronized(monitor) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown(); ending?.awaitEnd(2000); ending = null; Memory.collectAfterRetire() }, "palladium-release")).also { it.isDaemon = true }.start()
     }
     /** Counts down once [retire]'s detaching walk is over (tests and measurements wait for it). */
     val detached = java.util.concurrent.CountDownLatch(1)
 
     /** The page is replaced for good: [retire], and its decoded images and render tree go as well (nothing shows it any more). */
-    fun release() { retire(); images.clear(); tree = null }
+    fun release() { retire(); frames.releaseAll(); images.clear(); tree = null }
 
     /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
-    fun shutdown() { scripts?.shutdown(); pool.shutdownNow(); fontSet.release(); synchronized(this) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
+    fun shutdown() { scripts?.shutdown(); frames.shutdownAll(); pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
 
     // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
     private val fetching = java.util.concurrent.atomic.AtomicInteger()
@@ -764,6 +857,8 @@ class Page(val platform: Platform, val http: HttpClient) : Resources {
         const val CSS_WAIT_MS = 20_000L
         /** Longest the first showing of a page waits for its render-blocking scripts once its styles are in. */
         const val RENDER_BLOCKING_WAIT_MS = 1000L
+        /** Longest the load of a live page waits for its iframes (they go on loading and appear as they arrive). */
+        const val FRAME_WAIT_MS = 3000L
         /** Layouts outside a load at least this slow get a profile in the log (at most 3 per page). */
         const val PROFILE_LAYOUT_MS = 1000L
         /**

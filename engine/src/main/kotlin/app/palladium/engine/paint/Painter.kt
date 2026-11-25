@@ -15,13 +15,16 @@ class PaintOptions(
     var darkMode: Boolean = false,
     /** the host shows a native editor over the focused text control, so don't paint the control's own text, caret and ring */
     var hideFocusedControl: Boolean = false,
+    /** A frame's document paints no white canvas of its own: what its page does not cover shows what is behind the frame. */
+    var transparent: Boolean = false,
 )
 
 /** Host-provided rendering of special content. */
 interface PaintHost {
     fun image(url: String): Any? = null
     fun canvas(e: Element): Any? = null
-    fun paintFrame(e: Element, g: Gfx, w: Double, h: Double) {}
+    /** Paints (or, for a hit-testing [Gfx], hit-tests) the document of the `<iframe>`/`<object>` [e]; [g]'s origin is the content box, [w] x [h] its size. */
+    fun paintFrame(e: Element, g: Gfx, w: Double, h: Double, opts: PaintOptions) {}
     fun svgImage(url: String): Element? = null
 }
 
@@ -64,7 +67,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             if (body != null) { bgColor = body.style.backgroundColor; bgBox = body; rootBgFromBody = true }
         }
         val canvasW = max(opts.viewportW, root.scrollW); val canvasH = max(opts.viewportH, root.scrollH)
-        if (!hitOnly) g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
+        if (!hitOnly && !opts.transparent) g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
         if (!hitOnly && bgColor != Color.TRANSPARENT) g.fillRect(0.0, 0.0, canvasW, canvasH, bgColor)
         if (!hitOnly && bgBox.style.backgrounds.isNotEmpty()) paintBgImages(g, bgBox.style, 0.0, 0.0, canvasW, canvasH, 0.0, 0.0, canvasW, canvasH, null, bgBox)
         g.hitArea(0.0, 0.0, canvasW, canvasH, root.element)
@@ -286,7 +289,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     /** Paint b's children (normal flow) with g's origin at b's border-box origin. */
     private fun paintContents(g: Gfx, b: Box) {
-        if (b is ReplacedBox) { if (!hitOnly) paintReplaced(g, b); return }   // its box took the hit in paintDecorations
+        if (b is ReplacedBox) { if (!hitOnly) paintReplaced(g, b) else if (b.kind == ReplacedKind.IFRAME && b.style.visibility == "visible") paintFrameBox(g, b); return }   // its box took the hit in paintDecorations
         if (b !is BlockBox) return
         val s = b.style
         var scrolledBy: Element? = null
@@ -877,7 +880,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
             }
             ReplacedKind.AUDIO -> { g.fillPath(PathData().rrect(cx, cy, cw, ch, DoubleArray(8) { ch / 2 }), Paint.Solid(0xFFF1F3F4.toInt())); g.fillPath(PathData().moveTo(cx + 20, cy + ch / 2 - 7).lineTo(cx + 32, cy + ch / 2).lineTo(cx + 20, cy + ch / 2 + 7).close(), Paint.Solid(Color.BLACK)) }
-            ReplacedKind.IFRAME, ReplacedKind.OBJECT -> { g.save(); g.clipRect(cx, cy, cw, ch); g.translate(cx, cy); if (e != null) host.paintFrame(e, g, cw, ch); g.restore() }
+            ReplacedKind.IFRAME, ReplacedKind.OBJECT -> paintFrameBox(g, r)
             ReplacedKind.INPUT -> paintInput(g, r)
             ReplacedKind.TEXTAREA -> paintTextArea(g, r)
             ReplacedKind.SELECT -> paintSelect(g, r)
@@ -891,6 +894,15 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 if (frac > 0) { g.save(); g.clipPath(PathData().rrect(cx, cy, cw, ch, rad)); g.fillRect(cx, cy, cw * frac, ch, if (r.kind == ReplacedKind.METER) 0xFF2EA043.toInt() else (s.accentColor ?: 0xFF1A73E8.toInt())); g.restore() }
             }
         }
+    }
+
+    /** An iframe's (or object's) document, clipped to the content box, with the origin at its corner; hit testing goes through here too. */
+    private fun paintFrameBox(g: Gfx, r: ReplacedBox) {
+        val e = r.element ?: return
+        val cx = r.bl + r.pl; val cy = r.bt + r.pt
+        g.save(); g.clipRect(cx, cy, r.contentW, r.contentH); g.translate(cx, cy)
+        host.paintFrame(e, g, r.contentW, r.contentH, opts)
+        g.restore()
     }
 
     private inline fun drawObjectFit(g: Gfx, r: ReplacedBox, sz: Pair<Double, Double>?, cx: Double, cy: Double, cw: Double, ch: Double, draw: (Double, Double, Double, Double) -> Unit) {
