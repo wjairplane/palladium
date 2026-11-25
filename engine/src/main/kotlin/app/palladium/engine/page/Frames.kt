@@ -65,6 +65,7 @@ class FrameSet(private val page: Page) {
             page.platform.log("frames: not loading an iframe (${if (page.frameDepth >= FrameLimits.MAX_DEPTH) "nested over ${FrameLimits.MAX_DEPTH} deep" else "more than ${FrameLimits.MAX_FRAMES} frames on this page"})")
         } else top.frameCount.incrementAndGet()
         list.add(c)
+        page.scriptRunner()?.syncFrameIndices()
         c.loadFromAttributes()
     }
     /** Script thread: nodes were inserted into the document. */
@@ -81,7 +82,9 @@ class FrameSet(private val page: Page) {
 
     /** Frames whose iframe element left the document are closed. */
     private fun sweep() {
-        for (c in list) if (!c.element.isConnected && !c.closed) { c.close(); list.remove(c); page.topPage.frameCount.decrementAndGet() }
+        var removed = false
+        for (c in list) if (!c.element.isConnected && !c.closed) { c.close(); list.remove(c); page.topPage.frameCount.decrementAndGet(); removed = true }
+        if (removed) page.scriptRunner()?.syncFrameIndices()
     }
 
     /** True if some frame's document has changed and needs laying out (or has no layout yet). */
@@ -167,7 +170,14 @@ class TopContext(private val page: Page) : WindowContext() {
     override fun current(): Page? = page
     override val inheritedOrigin: String get() = "null"
     override val isClosed: Boolean get() = false
-    override fun navigateFrom(caller: Realm?, url: String) { val abs = UrlUtil.resolve((caller?.hostPage as? Page)?.doc?.url ?: page.doc.url, url.trim()); if (!abs.startsWith("javascript:", true)) page.onNavigate?.invoke(abs, false) }
+    override fun navigateFrom(caller: Realm?, url: String) {
+        val cp = caller?.hostPage as? Page
+        val abs = UrlUtil.resolve(cp?.doc?.url ?: page.doc.url, url.trim())
+        if (abs.startsWith("javascript:", true)) return
+        // a frame of another origin (an ad) takes the page away only for a tap it just got; sandboxes say their own
+        if (cp != null && cp !== page && (!cp.mayNavigateTop(cp.recentlyActivated()) || (cp.thirdParty && !cp.recentlyActivated()))) { page.platform.log("frames: a frame tried to navigate the page without a tap, blocked: ${abs.take(100)}"); return }
+        page.onNavigate?.invoke(abs, false)
+    }
     override fun parentFor(viewer: Realm?): Any? = page.windowFor(viewer)
     override fun topFor(viewer: Realm?): Any? = page.windowFor(viewer)
 }
@@ -189,10 +199,10 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     private fun attrSize(a: String, def: Double) = element.getAttribute(a)?.trim()?.let { v -> app.palladium.engine.css.Scan.leadingNumber(v)?.toDoubleOrNull()?.takeIf { v.endsWith("%").not() && it > 0 } } ?: def
 
     // ---- sandbox
-    private val sandboxTokens: Set<String> get() = (element.getAttribute("sandbox") ?: "").lowercase().split(' ', '\t', '\n', '\r').filter { it.isNotEmpty() }.toSet()
-    private val sandboxed: Boolean get() = element.hasAttribute("sandbox")
-    val scriptsAllowed: Boolean get() = !sandboxed || "allow-scripts" in sandboxTokens
-    val opaqueOrigin: Boolean get() = sandboxed && "allow-same-origin" !in sandboxTokens
+    val sandboxFlags: Set<String> get() = (element.getAttribute("sandbox") ?: "").lowercase().split(' ', '\t', '\n', '\r').filter { it.isNotEmpty() }.toSet()
+    val isSandboxed: Boolean get() = element.hasAttribute("sandbox")
+    val scriptsAllowed: Boolean get() = !isSandboxed || "allow-scripts" in sandboxFlags
+    val opaqueOrigin: Boolean get() = isSandboxed && "allow-same-origin" !in sandboxFlags
 
     override val inheritedOrigin: String get() = if (opaqueOrigin) "null" else host.origin()
     override val isClosed: Boolean get() = closed
@@ -352,7 +362,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         val s = app.palladium.engine.browser.Forms.submission(form, submitter, p.doc.url) ?: return
         val ctx = p.navigationTarget(s.target)
         if (ctx != null) ctx.navigate(s.url, s.method, s.body, s.contentType)
-        else if (s.target.equals("_top", true) || s.target.equals("_parent", true)) host.topPage.onNavigate?.invoke(s.url, false)
+        else if (s.target.equals("_top", true) || s.target.equals("_parent", true)) { if (p.mayNavigateTop(p.recentlyActivated())) host.topPage.onNavigate?.invoke(s.url, false) else host.platform.log("frames: a sandboxed frame may not navigate the page: ${s.url.take(100)}") }
     }
 
     // ---- size, layout, scrolling

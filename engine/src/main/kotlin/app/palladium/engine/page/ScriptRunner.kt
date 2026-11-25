@@ -1298,8 +1298,21 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             live("frameElement") { if (fc.host.origin() != "null" && fc.host.origin() == page.origin()) fc.host.scriptRunner()?.wrapNode(fc.element) ?: JSNull else JSNull }
             g.defineData("name", fc.element.getAttribute("name") ?: "", PWEC)
         }
-        live("frames") { page.ownWindowProxy() }
+        live("frames") { global }
         live("length") { page.frames.size.toDouble() }
+        syncFrameIndices()
+    }
+
+    private var indexedFrames = 0
+    /** `window[0]`, `window[1]`...: the child frames' windows, as accessor properties that follow the frame list. Under the frame tree's monitor (the realm belongs to the script thread). */
+    internal fun syncFrameIndices() {
+        synchronized(page.monitor) {
+            val r = realm ?: return
+            val n = page.frames.size
+            for (i in indexedFrames until n) r.global.defineAccessor(i.toString(), r.native("get $i", 0) { _, _, _ -> page.frames[i]?.takeIf { !it.blocked }?.windowObject() ?: Undefined }, Undefined, PC)
+            for (i in n until indexedFrames) r.global.delete(i.toString())
+            indexedFrames = n
+        }
     }
 
     // ------------------------------------------------------------------ location and history

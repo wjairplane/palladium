@@ -384,4 +384,20 @@ class IframeTest {
         assertNull(ref.get(), "the frame's page is collectable once the iframe is gone")
         assertNull(docRef.get())
     }
+
+    @Test fun aFrameOfAnotherOriginMayNotTakeThePageAwayWithoutATap() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=\"$cross/child\"></iframe><iframe id=g src=/same sandbox=\"allow-scripts\"></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><body><script>window.go = function () { top.location = 'http://example.invalid/away' }; window.go2 = function () { top.location.href = 'http://example.invalid/away2' }</script>"
+        pages["/same"] = "<!doctype html><body><script>window.go = function () { try { top.location = 'http://example.invalid/sandboxed' } catch (e) { window.err = e.name } }</script>"
+        val p = open("/main")
+        val navs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        p.onNavigate = { u, _ -> navs.add(u) }
+        eval(frame(p, 0), "window.go(); window.go2()")
+        assertEquals(emptyList<String>(), navs.toList(), "no tap: the ad's redirect is dropped")
+        frame(p, 0).markActivated()
+        eval(frame(p, 0), "window.go()")
+        assertEquals(listOf("http://example.invalid/away"), navs.toList())
+        eval(frame(p, 1), "window.go()")   // a sandbox without allow-top-navigation has an opaque origin: another origin, and no tap
+        assertEquals(1, navs.size)
+    }
 }

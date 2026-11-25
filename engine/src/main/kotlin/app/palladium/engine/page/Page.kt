@@ -40,6 +40,23 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** The origin of this document, `scheme://host[:port]` or "null". */
     fun origin(): String = originOverride ?: FrameSet.originOfUrl(url)
     override fun originText(): String = origin()
+    /** When the user last tapped or typed in this page or in a frame of it (a tap marks the page it lands in and the pages around it). */
+    @Volatile var lastActivationMs = 0L
+    fun markActivated() { val now = System.currentTimeMillis(); var p: Page? = this; while (p != null) { p.lastActivationMs = now; p = p.parentPage } }
+    fun recentlyActivated(): Boolean = System.currentTimeMillis() - lastActivationMs < ACTIVATION_MS
+    /**
+     * May this frame take the whole page somewhere else (`target=_top`, `top.location = ...`)? A sandboxed frame needs `allow-top-navigation` (or
+     * `allow-top-navigation-by-user-activation` after a tap, [userGesture]); the frames around it count too. A top-level page always may.
+     */
+    fun mayNavigateTop(userGesture: Boolean): Boolean {
+        var p: Page? = this
+        while (p != null && p.parentPage != null) {
+            val fc = p.frameContext
+            if (fc != null && fc.isSandboxed) { val t = fc.sandboxFlags; if ("allow-top-navigation" !in t && !(userGesture && "allow-top-navigation-by-user-activation" in t)) return false }
+            p = p.parentPage
+        }
+        return true
+    }
     /** A frame of another origin than the page around it (ads, widgets): its scripts get half the time budget and are never extended, so one cannot hold the shared script thread for long. */
     @JvmField var thirdParty = false
     /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
@@ -47,8 +64,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     internal fun scriptRunner(): ScriptRunner? = scripts
     /** True if the document has an `<iframe>` (its runner is kept even without scripts: windows are made on demand). */
     internal fun hasFrameElements(): Boolean = doc.documentElement?.descendants()?.any { it.isHtml("iframe") } == true
-    /** This page's window as a WindowProxy: what `window.frames` is (indexable by child frame). */
-    fun ownWindowProxy(): app.palladium.engine.js.JSObject = frameContext?.windowObject() ?: topWindowContext.windowObject()
+
     /** Called on the loading thread as soon as the document is parsed, before its scripts run (a frame announces itself as the shown document here). */
     @JvmField var onParsed: (() -> Unit)? = null
     /** A frame's window as [viewer] sees it, or this page's own global (the top-level window); see [FrameContext]. */
@@ -861,6 +877,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         const val RENDER_BLOCKING_WAIT_MS = 1000L
         /** Longest the load of a live page waits for its iframes (they go on loading and appear as they arrive). */
         const val FRAME_WAIT_MS = 3000L
+        /** How long after a tap a frame may still take the page somewhere else (as browsers' transient user activation). */
+        const val ACTIVATION_MS = 5000L
         /** Layouts outside a load at least this slow get a profile in the log (at most 3 per page). */
         const val PROFILE_LAYOUT_MS = 1000L
         /**

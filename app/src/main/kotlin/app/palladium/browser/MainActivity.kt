@@ -457,9 +457,10 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         var x = n
         while (x != null) { if (x is Element) { if (link == null && x.isHtml("a") && x.hasAttribute("href")) link = x; if (img == null && x.isHtml("img")) img = x }; x = x.parent }
         val t = current ?: return
+        val base = n?.document?.url ?: t.page.doc.url   // the document of the node: an iframe's own address, not the page's
         val items = ArrayList<Pair<String, () -> Unit>>()
         link?.let { l ->
-            val u = UrlUtil.resolve(t.page.doc.url, l.getAttribute("href")!!)
+            val u = UrlUtil.resolve(base, l.getAttribute("href")!!)
             items.add("Open in new tab" to { newTab(u, select = false); toast("Opened in background") })
             items.add("Open in private tab" to { newTab(u, private = true) })
             items.add("Copy link" to { copy(u) })
@@ -467,7 +468,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
             items.add("Download link" to { download(u, "", null) })
         }
         img?.let { i ->
-            val u = UrlUtil.resolve(t.page.doc.url, i.getAttribute("src") ?: return@let)
+            val u = UrlUtil.resolve(base, i.getAttribute("src") ?: return@let)
             items.add("Open image" to { newTab(u) })
             items.add("Download image" to { download(u, "", null) })
             items.add("Copy image link" to { copy(u) })
@@ -476,7 +477,7 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
         val textBlock = generateSequence(n) { it.parent }.firstOrNull { it is Element && it.isHtml("p", "li", "td", "h1", "h2", "h3", "h4", "pre", "blockquote", "div", "span", "a") } as? Element
         if (textBlock != null) items.add("Copy text" to { copy(textBlock.textContent.trim().replace(Regex("\\s+"), " ")) })
         if (items.isEmpty()) return
-        AlertDialog.Builder(this).setTitle(link?.let { UrlUtil.resolve(t.page.doc.url, it.getAttribute("href")!!) }?.take(120)).setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }.show()
+        AlertDialog.Builder(this).setTitle(link?.let { UrlUtil.resolve(base, it.getAttribute("href")!!) }?.take(120)).setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }.show()
     }
 
     private fun copy(s: String) { (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("text", s)); toast("Copied") }

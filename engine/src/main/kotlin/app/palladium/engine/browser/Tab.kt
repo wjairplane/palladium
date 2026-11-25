@@ -381,6 +381,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      */
     fun click(node: Node?, at: String = "", done: ((Boolean) -> Unit)? = null) {
         val p = pageOf(node)
+        p.markActivated()
         val v = p.doc.renderVersion
         val target = try { tapTarget(node) } catch (e: Exception) { "? ($e)" }
         val handlers = java.util.concurrent.atomic.AtomicReference("?")
@@ -441,6 +442,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                         val target = n.getAttribute("target")
                         if (n.hasAttribute("download")) { defaultNote = "download ${LogUrl.plain(abs)}"; listener?.onDownload(this, abs, "", "attachment"); return true }
                         val frame = if (target == "_blank") null else op.navigationTarget(target)
+                        if (frame == null && target != "_blank" && op.parentPage != null && !op.mayNavigateTop(true)) { defaultNote = "none (a sandboxed frame may not navigate the page)"; return true }
                         if (target == "_blank") { defaultNote = "open in new tab ${LogUrl.plain(abs)}"; listener?.onOpenInNewTab(this, abs) }
                         else if (frame != null) { defaultNote = "navigate frame ${LogUrl.plain(abs)}"; frame.navigate(abs) }
                         else {
