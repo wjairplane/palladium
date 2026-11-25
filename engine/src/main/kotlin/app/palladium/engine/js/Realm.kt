@@ -135,6 +135,36 @@ class Realm {
         if (e is JSError) e.trace = t
         e.defineData("stack", head + if (t.isEmpty()) "\n    at <anonymous>" else t.joinToString("") { "\n    at $it" }, PWC)
     }
+    /** How V8 names an object in an error: "#<Object>", "#<Foo>" (its constructor's name), "[object Array]". */
+    fun objectLabel(o: Any?): String = when {
+        o is JSArray -> "[object Array]"
+        o is JSFunctionBase -> "function"
+        o is JSObject -> {
+            var name = "Object"
+            try { val c = o.get("constructor", o); if (c is JSObject) { val n = c.get("name", c); if (n is String && n.isNotEmpty()) name = n } } catch (e: Throwable) {}
+            "#<$name>"
+        }
+        else -> JS.toStringSafe(o)
+    }
+    /** What V8 writes for a value that isn't callable when it has no source text for it: "number 1", `string "a"`, "object", "undefined". */
+    fun defaultCallSite(v: Any?): String = when (v) {
+        null, Undefined -> "undefined"
+        JSNull -> "object null"
+        is String -> "string \"$v\""
+        is Double, is Int, is Boolean -> JS.typeOf(v) + " " + JS.toStringSafe(v)
+        else -> JS.typeOf(v)
+    }
+    /** Why `o[key] = v` failed (strict mode): V8 has a message for each reason. */
+    fun setFailure(o: JSObject, key: Any): JSException {
+        val k = if (key is JSSymbol) JS.toStringSafe(key) else key.toString()
+        var h: JSObject? = o
+        while (h != null) {
+            val p = h.getOwnProperty(key)
+            if (p != null) return if (p.acc != null) typeError("Cannot set property $k of ${objectLabel(o)} which has only a getter") else typeError("Cannot assign to read only property '$k' of object '${objectLabel(o)}'")
+            h = h.getProto()
+        }
+        return typeError("Cannot add property $k, object is not extensible")
+    }
     fun makeException(proto: JSObject, msg: String) = JSException(makeError(proto, msg))
     fun typeError(msg: String) = makeException(typeErrorProto, msg)
     fun rangeError(msg: String) = makeException(rangeErrorProto, msg)
@@ -217,8 +247,10 @@ class Realm {
         }
         if (!global.set(name, v, global) && strict) throw typeError("Cannot assign to read only property '$name' of object")
     }
-    fun declareGlobalVar(name: String) {
-        if (!global.hasOwn(name)) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = false))
+    /** [configurable]: a var made by `eval` can be deleted, one of a script can't. A global `let` of the same name makes it a SyntaxError. */
+    fun declareGlobalVar(name: String, configurable: Boolean = false) {
+        if (globalLex.containsKey(name)) throw syntaxError("Identifier '$name' has already been declared")
+        if (!global.hasOwn(name)) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = configurable))
     }
     fun declareGlobalFunction(name: String, fn: Any?) {
         val gf = global.ownFlags(name)

@@ -76,15 +76,15 @@ class FunctionCode(
     fun lineAt(pc: Int): Int = posIndex(pc).let { if (it < 0) 0 else lines[it * 3 + 1] }
     fun colAt(pc: Int): Int = posIndex(pc).let { if (it < 0) 0 else lines[it * 3 + 2] }
     /** Source text of the callee of the call op ending at [pcAfter] ("el.replaceChildren"), shortened; null if unknown. */
-    fun calleeText(pcAfter: Int): String? {
+    fun calleeText(pcAfter: Int, stripNew: Boolean = false): String? {
         val src = script ?: return null
         var i = 0
         while (i + 2 < callSites.size) {
             if (callSites[i] == pcAfter) {
                 val a = callSites[i + 1]; val b = callSites[i + 2]
                 if (a < 0 || b > src.length || a >= b) return null
-                val t = app.palladium.engine.css.Scan.collapseWs(src.substring(a, b))
-                return if (t.length > 60) t.take(57) + "..." else t
+                val raw = src.substring(a, b).let { if (stripNew) it.removePrefix("new ") else it }
+                return CallPrinter.print(raw) ?: app.palladium.engine.css.Scan.collapseWs(raw).let { if (it.length > 60) it.take(57) + "..." else it }
             }
             i += 3
         }

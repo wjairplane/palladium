@@ -253,7 +253,7 @@ object JS {
     fun toUint32(v: Any?): Long = toInt32(v).toLong() and 0xFFFFFFFFL
     fun toUint16(v: Any?): Int = toInt32(v) and 0xFFFF
     fun toLength(v: Any?): Long { val d = toIntegerOrInfinity(v); if (d <= 0) return 0; return min(d, 9007199254740991.0).toLong() }
-    fun toIndex(v: Any?): Long { if (v === Undefined) return 0; val d = toIntegerOrInfinity(v); if (d < 0 || d > 9007199254740991.0) throw Realm.current().rangeError("Invalid index"); return d.toLong() }
+    fun toIndex(v: Any?, what: String = "Invalid index"): Long { if (v === Undefined) return 0; val d = toIntegerOrInfinity(v); if (d < 0 || d > 9007199254740991.0) throw Realm.current().rangeError(if (what.endsWith(": ")) what + toStringSafe(v) else what); return d.toLong() }
 
     fun num(d: Double): Any = d
 

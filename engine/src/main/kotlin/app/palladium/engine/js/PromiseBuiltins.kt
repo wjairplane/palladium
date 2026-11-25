@@ -229,7 +229,7 @@ object PromiseBuiltins {
         }
 
         method(proto, "then", 2) { t, a, _ ->
-            val p = t as? JSPromise ?: throw typeError("Method Promise.prototype.then called on incompatible receiver ${JS.toStringSafe(t)}")
+            val p = t as? JSPromise ?: throw typeError("Method Promise.prototype.then called on incompatible receiver ${objectLabel(t)}")
             val c = ops.speciesConstructor(p, P)
             val cap = if (c === P) ops.newCapability() else ops.newCapabilityFor(c)
             ops.performThen(p, PromiseOps.Reaction(cap, a.arg(0), a.arg(1)))

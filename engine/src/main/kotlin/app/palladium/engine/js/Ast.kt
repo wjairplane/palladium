@@ -38,7 +38,7 @@ class FuncNode(
 }
 class FuncExpr(val fn: FuncNode) : Node()
 class ClassMember(val kind: String, val key: Node, val computed: Boolean, val isStatic: Boolean, val value: Node?, val isPrivate: Boolean) : Node() // kind: method|get|set|field|static-block
-class ClassNode(val name: String?, val superClass: Node?, val members: List<ClassMember>) : Node() { var scope: ScopeInfo? = null; var ctor: FuncNode? = null; var ctorName: String? = null }
+class ClassNode(val name: String?, val superClass: Node?, val members: List<ClassMember>) : Node() { var scope: ScopeInfo? = null; var ctor: FuncNode? = null; var ctorName: String? = null; var srcStart = -1; var srcEnd = -1 }
 class ClassExpr(val cls: ClassNode) : Node()
 class Unary(val op: String, val arg: Node) : Node()
 class Update(val op: String, val prefix: Boolean, val arg: Node) : Node()

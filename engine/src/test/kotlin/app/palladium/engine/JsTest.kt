@@ -49,6 +49,12 @@ class JsTest {
     /** Every way an attribute, a property's kind or its presence can change under warm caches (attributes live in the shape) against Node 22 (attrs.expected). */
     @Test fun attributeTransitionsMatchNode() = matchesNode("attrs")
 
+    /** eval / Function scoping (var hoisting out of eval, closures made by nested eval, this/arguments/new.target in eval, indirect and strict eval, Annex B functions, shadowed eval) against Node 22 (eval.expected). */
+    @Test fun evalAndFunctionScopingMatchNode() = matchesNode("eval")
+
+    /** V8's error texts for TypeError / RangeError / SyntaxError / ReferenceError, JSON.parse and RegExp errors against Node 22 (errors.expected). */
+    @Test fun errorMessagesMatchNode() = matchesNode("errors")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()

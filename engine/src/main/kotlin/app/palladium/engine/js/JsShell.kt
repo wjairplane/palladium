@@ -20,6 +20,8 @@ object JsShell {
     }
 
     @JvmStatic fun main(args: Array<String>) {
+        if (System.getenv("JS_TRACE_CAUGHT") == "1") JsDebug.caught = { ex, f -> System.err.println("caught: " + JsDebug.describeCaught(ex, f)) }
+        if (System.getenv("JS_TRACE_EVAL") == "1") JsDebug.evalSource = { System.err.println("eval: len=" + it.length + " " + it.take(300).replace('\n', ' ')) }
         val r = Realm()
         installConsole(r) { println(it) }
         r.errorReporter = { println("Uncaught " + inspect(it, 0)) }

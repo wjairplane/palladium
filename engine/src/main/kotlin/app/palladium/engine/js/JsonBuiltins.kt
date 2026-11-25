@@ -27,42 +27,73 @@ object JsonBuiltins {
         return r.call(reviver, holder, arrayOf(key, v))
     }
 
+    /** JSON.parse with V8's error messages (12.x: "Expected ',' or '}' after property value in JSON at position 6 (line 1 column 7)"; pages match on them). */
     class JsonParser(val r: Realm, val s: String) {
         var i = 0
-        fun err(): Nothing = throw r.syntaxError(if (i >= s.length) "Unexpected end of JSON input" else "Unexpected token '${s[i]}', \"${s.take(30)}\" is not valid JSON")
+        /** "at position 6 (line 1 column 7)" */
+        private fun loc(pos: Int): String {
+            var line = 1; var lineStart = 0; var k = 0
+            while (k < pos && k < s.length) { val c = s[k]; if (c == '\n' || (c == '\r' && !(k + 1 < s.length && s[k + 1] == '\n'))) { line++; lineStart = k + 1 }; k++ }
+            return "at position $pos (line $line column ${pos - lineStart + 1})"
+        }
+        private fun fail(what: String, pos: Int, tail: String = "in JSON"): Nothing = throw r.syntaxError("$what $tail ${loc(pos)}")
+        /** The error for a token the grammar doesn't allow at [pos], worded by what kind of token it is (V8's LookUpErrorMessageForJsonToken). */
+        private fun unexpectedAt(pos: Int): Nothing {
+            if (pos >= s.length) throw r.syntaxError("Unexpected end of JSON input")
+            val c = s[pos]
+            if (c == '-' || c in '0'..'9') fail("Unexpected number", pos)
+            if (c == '"') fail("Unexpected string", pos)
+            if (s == "NaN" || s == "Infinity" || s == "undefined" || s == "[object Object]") throw r.syntaxError("\"$s\" is not valid JSON")
+            val tok = c.toString()
+            val max = 10
+            throw r.syntaxError(when {
+                s.length < max * 2 + 1 -> "Unexpected token '$tok', \"$s\" is not valid JSON"
+                pos < max -> "Unexpected token '$tok', \"${s.substring(0, pos + max)}\"... is not valid JSON"
+                pos < s.length - max -> "Unexpected token '$tok', ...\"${s.substring(pos - max, pos + max)}\"... is not valid JSON"
+                else -> "Unexpected token '$tok', ...\"${s.substring(pos - max)}\" is not valid JSON"
+            })
+        }
         fun ws() { while (i < s.length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++ }
-        fun parseTop(): Any? { ws(); val v = value(); ws(); if (i < s.length) err(); return v }
+        fun parseTop(): Any? { ws(); val v = value(); ws(); if (i < s.length) fail("Unexpected non-whitespace character", i, "after JSON"); return v }
         fun value(): Any? {
-            if (i >= s.length) err()
+            if (i >= s.length) unexpectedAt(i)
             return when (s[i]) {
                 '{' -> obj(); '[' -> arr(); '"' -> str()
                 't' -> lit("true", true); 'f' -> lit("false", false); 'n' -> lit("null", JSNull)
-                else -> num()
+                '-', in '0'..'9' -> num()
+                else -> unexpectedAt(i)
             }
         }
-        fun lit(w: String, v: Any?): Any? { if (!s.startsWith(w, i)) err(); i += w.length; return v }
+        fun lit(w: String, v: Any?): Any? {
+            for (k in w.indices) if (i + k >= s.length || s[i + k] != w[k]) { i += k; unexpectedAt(i) }
+            i += w.length; return v
+        }
         fun num(): Double {
             val st = i
-            if (i < s.length && s[i] == '-') i++
-            if (i < s.length && s[i] == '0') i++ else { if (i >= s.length || !s[i].isDigit()) err(); while (i < s.length && s[i].isDigit()) i++ }
-            if (i < s.length && s[i] == '.') { i++; if (i >= s.length || !s[i].isDigit()) err(); while (i < s.length && s[i].isDigit()) i++ }
-            if (i < s.length && (s[i] == 'e' || s[i] == 'E')) { i++; if (i < s.length && (s[i] == '+' || s[i] == '-')) i++; if (i >= s.length || !s[i].isDigit()) err(); while (i < s.length && s[i].isDigit()) i++ }
+            if (s[i] == '-') { i++; if (i >= s.length || !s[i].isDigit()) fail("No number after minus sign", i) }
+            if (s[i] == '0') { i++; if (i < s.length && s[i].isDigit()) unexpectedAt(i) } else while (i < s.length && s[i].isDigit()) i++
+            if (i < s.length && s[i] == '.') { i++; if (i >= s.length || !s[i].isDigit()) fail("Unterminated fractional number", i); while (i < s.length && s[i].isDigit()) i++ }
+            if (i < s.length && (s[i] == 'e' || s[i] == 'E')) { i++; if (i < s.length && (s[i] == '+' || s[i] == '-')) i++; if (i >= s.length || !s[i].isDigit()) fail("Exponent part is missing a number", i); while (i < s.length && s[i].isDigit()) i++ }
             return s.substring(st, i).toDouble()
         }
         fun str(): String {
             i++
             val sb = StringBuilder()
             while (true) {
-                if (i >= s.length) err()
+                if (i >= s.length) fail("Unterminated string", s.length)
                 val c = s[i]
                 if (c == '"') { i++; return sb.toString() }
-                if (c < ' ') err()
+                if (c < ' ') fail("Bad control character in string literal", i)
                 if (c == '\\') {
-                    i++; if (i >= s.length) err()
+                    i++; if (i >= s.length) fail("Unterminated string", s.length)
                     when (s[i]) {
                         '"' -> sb.append('"'); '\\' -> sb.append('\\'); '/' -> sb.append('/'); 'b' -> sb.append('\b'); 'f' -> sb.append('\u000c'); 'n' -> sb.append('\n'); 'r' -> sb.append('\r'); 't' -> sb.append('\t')
-                        'u' -> { if (i + 5 > s.length) err(); val h = s.substring(i + 1, i + 5).toIntOrNull(16) ?: err(); sb.append(h.toChar()); i += 4 }
-                        else -> err()
+                        'u' -> {
+                            var h = 0
+                            for (k in 1..4) { val d = if (i + k < s.length) Character.digit(s[i + k], 16) else -1; if (d < 0) { if (i + k >= s.length) fail("Unterminated string", s.length); fail("Bad Unicode escape", i + k) }; h = h * 16 + d }
+                            sb.append(h.toChar()); i += 4
+                        }
+                        else -> fail("Bad escaped character", i)
                     }
                     i++; continue
                 }
@@ -75,20 +106,25 @@ object JsonBuiltins {
         fun arr(): JSArray {
             i++; val a = r.newArray(); ws()
             if (i < s.length && s[i] == ']') { i++; return a }
-            while (true) { ws(); a.dense.add(value()); ws(); if (i >= s.length) err(); if (s[i] == ',') { i++; continue }; if (s[i] == ']') { i++; return a }; err() }
+            while (true) {
+                ws(); a.dense.add(value()); ws()
+                if (i < s.length && s[i] == ',') { i++; continue }
+                if (i < s.length && s[i] == ']') { i++; return a }
+                fail("Expected ',' or ']' after array element", i)
+            }
         }
         fun obj(): JSObject {
             i++; val o = JSObject(r.objectProto); ws()
             if (i < s.length && s[i] == '}') { i++; return o }
+            if (i >= s.length || s[i] != '"') fail("Expected property name or '}'", i)
             while (true) {
-                ws(); if (i >= s.length || s[i] != '"') err()
-                val k = str(); ws(); if (i >= s.length || s[i] != ':') err(); i++; ws()
+                val k = str(); ws(); if (i >= s.length || s[i] != ':') fail("Expected ':' after property name", i); i++; ws()
                 val v = value()
                 if (k == "__proto__") o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) else { if (o.rawFlags(k) >= 0) o.writeOwn(k, v) else o.defineOwnProperty(k, Desc(v, writable = true, enumerable = true, configurable = true)) }
-                ws(); if (i >= s.length) err()
-                if (s[i] == ',') { i++; continue }
-                if (s[i] == '}') { i++; return o }
-                err()
+                ws()
+                if (i < s.length && s[i] == ',') { i++; ws(); if (i >= s.length || s[i] != '"') fail("Expected double-quoted property name", i); continue }
+                if (i < s.length && s[i] == '}') { i++; return o }
+                fail("Expected ',' or '}' after property value", i)
             }
         }
     }

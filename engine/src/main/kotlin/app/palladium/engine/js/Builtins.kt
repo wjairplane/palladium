@@ -14,8 +14,8 @@ fun Realm.ctor(name: String, len: Int, proto: JSObject, impl: NativeImpl): Nativ
     global.defineData(name, c, PWC)
     return c
 }
-fun Realm.toObj(v: Any?, what: String): JSObject { if (JS.isNullish(v)) throw typeError("$what called on null or undefined"); return JS.toObject(v) }
-fun Realm.fnArg(v: Any?, what: String): JSObject { if (!JS.isCallable(v)) throw typeError("${JS.toStringSafe(v)} is not a function"); return v as JSObject }
+fun Realm.toObj(v: Any?, what: String): JSObject { if (JS.isNullish(v)) throw typeError("Cannot convert undefined or null to object"); return JS.toObject(v) }
+fun Realm.fnArg(v: Any?, what: String): JSObject { if (!JS.isCallable(v)) throw typeError("${defaultCallSite(v)} is not a function"); return v as JSObject }
 fun Realm.fromDescriptor(o: Any?): Desc {
     if (o !is JSObject) throw typeError("Property description must be an object: ${JS.toStringSafe(o)}")
     val d = Desc()
@@ -25,7 +25,7 @@ fun Realm.fromDescriptor(o: Any?): Desc {
     if (o.hasProperty("writable")) d.writable = JS.toBoolean(o.get("writable", o))
     if (o.hasProperty("get")) { val g = o.get("get", o); if (g !== Undefined && !JS.isCallable(g)) throw typeError("Getter must be a function: ${JS.toStringSafe(g)}"); d.get = g }
     if (o.hasProperty("set")) { val s = o.get("set", o); if (s !== Undefined && !JS.isCallable(s)) throw typeError("Setter must be a function: ${JS.toStringSafe(s)}"); d.set = s }
-    if ((d.get != null || d.set != null) && (d.value != null || d.writable != null)) throw typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    if ((d.get != null || d.set != null) && (d.value != null || d.writable != null)) throw typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>")
     return d
 }
 fun Realm.toDescriptorObject(p: Prop?): Any? {
@@ -117,7 +117,7 @@ object Builtins {
             val o = a.arg(0); val p = a.arg(1)
             if (JS.isNullish(o)) throw typeError("Object.setPrototypeOf called on null or undefined")
             if (p !is JSObject && p !== JSNull) throw typeError("Object prototype may only be an Object or null: ${JS.toStringSafe(p)}")
-            if (o is JSObject && !o.setProto(p as? JSObject)) throw typeError("Cyclic __proto__ value or object not extensible")
+            if (o is JSObject && !o.setProto(p as? JSObject)) throw typeError(if (o.extensible) "Cyclic __proto__ value" else "${objectLabel(o)} is not extensible")
             o
         }
         method(O, "freeze", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) { if (o is TypedArrayLike && lengthOf(o) > 0) throw typeError("Cannot freeze array buffer views with elements"); freeze(o) }; o }
@@ -183,7 +183,8 @@ object Builtins {
         method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS) }
         method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) NO_ARGS else createListFromArrayLike(args)) }
         method(fp, "bind", 1) { t, a, _ ->
-            val target = fnArg(t, "Bind")
+            if (!JS.isCallable(t)) throw typeError("Bind must be called on a function")
+            val target = t as JSObject
             val bf = BoundFunction(target.getProto(), target, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS)
             bf.realm = r
             var len = 0.0
@@ -196,7 +197,8 @@ object Builtins {
         method(fp, "toString", 0) { t, _, _ ->
             when (t) {
                 is Closure -> t.code.source.ifEmpty { "function ${t.debugName()}() { [native code] }" }
-                is JSFunctionBase -> "function ${t.debugName()}() { [native code] }"
+                is BoundFunction -> "function () { [native code] }"
+                is JSFunctionBase -> "function ${(t.getOwnData("name") as? String) ?: ""}() { [native code] }".replace("function () {", "function () {")
                 is JSObject -> if (t.isCallable) "function () { [native code] }" else throw typeError("Function.prototype.toString requires that 'this' be a Function")
                 else -> throw typeError("Function.prototype.toString requires that 'this' be a Function")
             }
@@ -223,9 +225,9 @@ object Builtins {
         val head = when (kind) { "generator" -> "function*"; "async" -> "async function"; "asyncgen" -> "async function*"; else -> "function" }
         val src = "($head anonymous($params\n) {\n$body\n})"
         JsDebug.evalSource?.invoke(src)
-        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.message ?: "Syntax error") }
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.text) }
         val an = Analyzer(prog); an.run()
-        val code = try { Compiler(an, "Function").compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
+        val code = try { Compiler(an, r.vm.evalOrigin()).compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
         val fn = r.vm.runProgram(code, r.global)
         if (fn is Closure) {
             fn.code.let { }
@@ -241,7 +243,7 @@ object Builtins {
             S.defineData(n, s, 0)
         method(S, "for", 1) { _, a, _ -> val k = JS.toString(a.arg(0)); symbolRegistry.getOrPut(k) { JSSymbol(k, k) } }
         method(S, "keyFor", 1) { _, a, _ -> val s = a.arg(0) as? JSSymbol ?: throw typeError("${JS.toStringSafe(a.arg(0))} is not a symbol"); s.registryKey ?: Undefined }
-        fun thisSym(t: Any?): JSSymbol = t as? JSSymbol ?: (t as? JSBoxed)?.value as? JSSymbol ?: throw typeError("Symbol.prototype method called on incompatible receiver")
+        fun thisSym(t: Any?): JSSymbol = t as? JSSymbol ?: (t as? JSBoxed)?.value as? JSSymbol ?: throw typeError("Symbol.prototype.toString requires that 'this' be a Symbol")
         method(proto, "toString", 0) { t, _, _ -> thisSym(t).toString() }
         method(proto, "valueOf", 0) { t, _, _ -> thisSym(t) }
         getter(proto, "description") { t, _, _ -> thisSym(t).description ?: Undefined }
@@ -297,12 +299,7 @@ object Builtins {
             // a Trusted Types TrustedScript (platform-prelude.js) is accepted as its text
             val src = a.arg(0).let { if (it is JSObject && ((it.get("constructor", it) as? JSObject)?.get("name", it) == "TrustedScript")) JS.toStringSafe(it) else it }
             if (src !is String) src
-            else {
-                JsDebug.evalSource?.invoke(src)
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
-                val an = Analyzer(prog); an.run()
-                vm.runProgram(try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }, global)
-            }
+            else vm.indirectEval(src)
         }
         method(g, "parseInt", 2) { _, a, _ -> parseInt(JS.toString(a.arg(0)), a.arg(1)) }
         method(g, "parseFloat", 1) { _, a, _ -> parseFloat(JS.toString(a.arg(0))) }

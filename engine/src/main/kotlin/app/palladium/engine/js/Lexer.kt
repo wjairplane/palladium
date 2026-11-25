@@ -1,10 +1,13 @@
 package app.palladium.engine.js
 
-class SyntaxErrorEx(msg: String, val line: Int, val col: Int) : RuntimeException("$msg ($line:$col)")
+/** [text] is what the page sees as the error's message (V8's wording); the exception's own message adds the position for our logs. */
+class SyntaxErrorEx(val text: String, val line: Int, val col: Int) : RuntimeException("$text ($line:$col)")
 
 enum class T { IDENT, KEYWORD, PUNCT, NUM, BIGINT, STRING, TEMPLATE, REGEX, PRIVATE, EOF }
 
 class Token(val type: T, val value: String, val start: Int, val end: Int, val line: Int, val col: Int, val nlBefore: Boolean) {
+    /** `010`: a number strict mode code may not write. */
+    var legacyOctal = false
     var num = 0.0
     var cooked: String? = null          // string / template cooked value (null = invalid escape in tagged template)
     var raw: String = ""                 // template raw
@@ -46,7 +49,7 @@ class Lexer(val src: String) {
                 c == ' ' || c == '\t' || c == '\u000b' || c == '\u000c' || c == ' ' || c == '﻿' || (c.code > 127 && Character.isSpaceChar(c)) -> pos++
                 c == '/' && pos + 1 < src.length && src[pos + 1] == '/' -> { while (pos < src.length && !isLineTerm(src[pos])) pos++ }
                 c == '/' && pos + 1 < src.length && src[pos + 1] == '*' -> {
-                    val e = src.indexOf("*/", pos + 2); if (e < 0) error("Unterminated comment")
+                    val e = src.indexOf("*/", pos + 2); if (e < 0) error("Invalid or unexpected token")
                     for (k in pos until e) if (isLineTerm(src[k])) { nl = true; line++; lineStart = k + 1 }
                     pos = e + 2
                 }
@@ -91,7 +94,7 @@ class Lexer(val src: String) {
                 return Token(T.PUNCT, p, start, pos, line, col, nl)
             }
         }
-        error("Unexpected character '${c}'")
+        error("Invalid or unexpected token")
     }
 
     private fun identName(): Pair<String, Boolean> {
@@ -123,14 +126,14 @@ class Lexer(val src: String) {
     private fun unicodeEscape(): Int {
         if (pos < src.length && src[pos] == '{') {
             pos++; var v = 0; var n = 0
-            while (pos < src.length && src[pos] != '}') { val h = hexVal(src[pos]); if (h < 0) error("Invalid Unicode escape"); v = v * 16 + h; if (v > 0x10FFFF) error("Invalid code point"); pos++; n++ }
-            if (n == 0 || pos >= src.length) error("Invalid Unicode escape")
+            while (pos < src.length && src[pos] != '}') { val h = hexVal(src[pos]); if (h < 0) error("Invalid Unicode escape sequence"); v = v * 16 + h; if (v > 0x10FFFF) error("Invalid code point"); pos++; n++ }
+            if (n == 0 || pos >= src.length) error("Invalid Unicode escape sequence")
             pos++
             return v
         }
-        if (pos + 4 > src.length) error("Invalid Unicode escape")
+        if (pos + 4 > src.length) error("Invalid Unicode escape sequence")
         var v = 0
-        for (k in 0 until 4) { val h = hexVal(src[pos + k]); if (h < 0) error("Invalid Unicode escape"); v = v * 16 + h }
+        for (k in 0 until 4) { val h = hexVal(src[pos + k]); if (h < 0) error("Invalid Unicode escape sequence"); v = v * 16 + h }
         pos += 4
         return v
     }
@@ -146,7 +149,7 @@ class Lexer(val src: String) {
             val radix = when (src[pos + 1].lowercaseChar()) { 'x' -> 16; 'o' -> 8; else -> 2 }
             pos += 2
             val d = digits { hexVal(it) in 0 until radix }
-            if (d.isEmpty()) error("Invalid number")
+            if (d.isEmpty()) error("Invalid or unexpected token")
             if (pos < src.length && src[pos] == 'n') { pos++; return Token(T.BIGINT, java.math.BigInteger(d, radix).toString(), start, pos, line, col, nl) }
             checkAfterNumber()
             return Token(T.NUM, src.substring(start, pos), start, pos, line, col, nl).also { it.num = java.math.BigInteger(d, radix).toDouble() }
@@ -155,7 +158,7 @@ class Lexer(val src: String) {
         if (c == '0' && pos + 1 < src.length && src[pos + 1] in '0'..'9') {
             var k = pos + 1; var octal = true
             while (k < src.length && src[k] in '0'..'9') { if (src[k] >= '8') octal = false; k++ }
-            if (octal) { val d = src.substring(pos + 1, k); pos = k; checkAfterNumber(); return Token(T.NUM, src.substring(start, pos), start, pos, line, col, nl).also { it.num = d.toLong(8).toDouble() } }
+            if (octal) { val d = src.substring(pos + 1, k); pos = k; checkAfterNumber(); return Token(T.NUM, src.substring(start, pos), start, pos, line, col, nl).also { it.num = d.toLong(8).toDouble(); it.legacyOctal = true } }
         }
         val intPart = digits { it in '0'..'9' }
         if (pos < src.length && src[pos] == 'n') { pos++; return Token(T.BIGINT, java.math.BigInteger(intPart.ifEmpty { "0" }).toString(), start, pos, line, col, nl) }
@@ -166,24 +169,24 @@ class Lexer(val src: String) {
             pos++; sb.append('e')
             if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) { sb.append(src[pos]); pos++ }
             val e = digits { it in '0'..'9' }
-            if (e.isEmpty()) { pos = save; error("Invalid number") }
+            if (e.isEmpty()) { pos = save; error("Invalid or unexpected token") }
             sb.append(e)
         }
         checkAfterNumber()
         val s = sb.toString().let { if (it.startsWith(".")) "0$it" else it }.let { if (it.endsWith(".")) it + "0" else it }.replace(".e", ".0e")
         return Token(T.NUM, src.substring(start, pos), start, pos, line, col, nl).also { it.num = s.toDouble() }
     }
-    private fun checkAfterNumber() { if (pos < src.length && (isIdStart(src.codePointAt(pos)) || src[pos] in '0'..'9')) error("Invalid or unexpected token after number") }
+    private fun checkAfterNumber() { if (pos < src.length && (isIdStart(src.codePointAt(pos)) || src[pos] in '0'..'9')) error("Invalid or unexpected token") }
 
     private fun string(q: Char): String {
         pos++
         val sb = StringBuilder()
         while (true) {
-            if (pos >= src.length) error("Unterminated string")
+            if (pos >= src.length) error("Invalid or unexpected token")
             val c = src[pos]
             if (c == q) { pos++; break }
-            if (c == '\\') { pos++; escape(sb, false) ?: error("Invalid escape"); continue }
-            if (c == '\n' || c == '\r') error("Unterminated string")
+            if (c == '\\') { pos++; escape(sb, false) ?: error("Invalid hexadecimal escape sequence"); continue }
+            if (c == '\n' || c == '\r') error("Invalid or unexpected token")
             sb.append(c); pos++
         }
         return app.palladium.engine.page.Intern.of(sb.toString())
@@ -191,14 +194,14 @@ class Lexer(val src: String) {
 
     /** Parse an escape after the backslash; returns null for invalid escapes (templates). */
     private fun escape(sb: StringBuilder, template: Boolean): Unit? {
-        if (pos >= src.length) error("Bad escape")
+        if (pos >= src.length) error("Invalid hexadecimal escape sequence")
         val c = src[pos]; pos++
         when (c) {
             'n' -> sb.append('\n'); 't' -> sb.append('\t'); 'r' -> sb.append('\r'); 'b' -> sb.append('\b'); 'f' -> sb.append('\u000c'); 'v' -> sb.append('\u000b')
             '0' -> { if (pos < src.length && src[pos] in '0'..'9') { if (template) return null; pos--; legacyOctal(sb) } else sb.append('\u0000') }
             in '1'..'7' -> { if (template) return null; pos--; legacyOctal(sb) }
             '8', '9' -> { if (template) return null; sb.append(c) }
-            'x' -> { if (pos + 2 > src.length) return if (template) null else error("Bad escape"); val a = hexVal(src[pos]); val b = hexVal(src[pos + 1]); if (a < 0 || b < 0) { if (template) return null; error("Invalid hexadecimal escape") }; sb.append((a * 16 + b).toChar()); pos += 2 }
+            'x' -> { if (pos + 2 > src.length) return if (template) null else error("Invalid hexadecimal escape sequence"); val a = hexVal(src[pos]); val b = hexVal(src[pos + 1]); if (a < 0 || b < 0) { if (template) return null; error("Invalid hexadecimal escape sequence") }; sb.append((a * 16 + b).toChar()); pos += 2 }
             'u' -> { val save = pos; try { sb.appendCodePoint(unicodeEscape()) } catch (e: SyntaxErrorEx) { if (template) { pos = save; return null }; throw e } }
             '\r' -> { if (pos < src.length && src[pos] == '\n') pos++; line++; lineStart = pos }
             '\n', ' ', ' ' -> { line++; lineStart = pos }
@@ -218,7 +221,7 @@ class Lexer(val src: String) {
         val cooked = StringBuilder(); val raw = StringBuilder()
         var valid = true
         while (true) {
-            if (pos >= src.length) error("Unterminated template")
+            if (pos >= src.length) error("Unexpected end of input")
             val c = src[pos]
             if (c == '`') { pos++; val t = Token(T.TEMPLATE, cooked.toString(), start, pos, line, col, nl); t.cooked = if (valid) cooked.toString() else null; t.raw = raw.toString(); t.templateTail = true; return t }
             if (c == '$' && pos + 1 < src.length && src[pos + 1] == '{') { pos += 2; val t = Token(T.TEMPLATE, cooked.toString(), start, pos, line, col, nl); t.cooked = if (valid) cooked.toString() else null; t.raw = raw.toString(); t.templateTail = false; return t }
@@ -243,9 +246,9 @@ class Lexer(val src: String) {
         var inClass = false
         val sb = StringBuilder()
         while (true) {
-            if (pos >= src.length || isLineTerm(src[pos])) error("Unterminated regular expression")
+            if (pos >= src.length || isLineTerm(src[pos])) error("Invalid regular expression: missing /")
             val c = src[pos]
-            if (c == '\\') { sb.append(c); pos++; if (pos >= src.length || isLineTerm(src[pos])) error("Unterminated regular expression"); sb.append(src[pos]); pos++; continue }
+            if (c == '\\') { sb.append(c); pos++; if (pos >= src.length || isLineTerm(src[pos])) error("Invalid regular expression: missing /"); sb.append(src[pos]); pos++; continue }
             if (c == '[') inClass = true else if (c == ']') inClass = false
             else if (c == '/' && !inClass) { pos++; break }
             sb.append(c); pos++

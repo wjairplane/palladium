@@ -131,11 +131,11 @@ object TypedArrays {
         val abProto = JSObject(objectProto)
         val AB = ctor("ArrayBuffer", 1, abProto) { _, a, nt ->
             if (nt == null) throw typeError("Constructor ArrayBuffer requires 'new'")
-            val len = JS.toIndex(a.arg(0)); if (len > Int.MAX_VALUE - 8) throw rangeError("Array buffer allocation failed")
+            val len = JS.toIndex(a.arg(0), "Invalid array buffer length"); if (len > Int.MAX_VALUE - 8) throw rangeError("Array buffer allocation failed")
             JSArrayBuffer(protoFromCtor(nt, abProto), ByteArray(len.toInt()))
         }
         AB.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
-        fun thisBuf(t: Any?, m: String) = t as? JSArrayBuffer ?: throw typeError("Method ArrayBuffer.prototype.$m called on incompatible receiver ${JS.toStringSafe(t)}")
+        fun thisBuf(t: Any?, m: String) = t as? JSArrayBuffer ?: throw typeError("Method ArrayBuffer.prototype.$m called on incompatible receiver ${objectLabel(t)}")
         method(AB, "isView", 1) { _, a, _ -> a.arg(0) is JSTypedArray || a.arg(0) is JSDataView }
         getter(abProto, "byteLength") { t, _, _ -> thisBuf(t, "byteLength").data.size.toDouble() }
         getter(abProto, "maxByteLength") { t, _, _ -> thisBuf(t, "maxByteLength").data.size.toDouble() }
@@ -357,7 +357,7 @@ object TypedArrays {
                 val first = a.arg(0)
                 when {
                     first !is JSObject -> {
-                        val len = JS.toIndex(first)
+                        val len = JS.toIndex(first, "Invalid typed array length: ")
                         if (len * kind.size > Int.MAX_VALUE - 8) throw rangeError("Invalid typed array length: $len")
                         allocate(kind, pr, len.toInt())
                     }

@@ -4,6 +4,8 @@ class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
     var captured = false
     var slot = -1
     var used = false
+    /** A `var` only because Annex B hoists a block-level function declaration into the function scope: a let/const/class of the same name wins and nothing is hoisted. */
+    var annexB = false
     /** The shared [Analyzer.Resolution] of each kind for this variable (a reference to it need not allocate one). */
     @JvmField var res0: Analyzer.Resolution? = null; @JvmField var res1: Analyzer.Resolution? = null; @JvmField var res2: Analyzer.Resolution? = null
     val lexical get() = kind == "let" || kind == "const" || kind == "class"
@@ -31,6 +33,8 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
     fun declare(name: String, kind: String): VarInfo {
         val ex = vars[name]
         if (ex != null) {
+            if (ex.annexB && (kind == "let" || kind == "const" || kind == "class")) { ex.kind = kind; ex.annexB = false; return ex }
+            if (ex.annexB && kind == "function") ex.annexB = false
             if (kind == "function" && (ex.kind == "var" || ex.kind == "function" || ex.kind == "param")) { ex.kind = if (ex.kind == "param") "param" else "function"; return ex }
             return ex
         }
@@ -92,7 +96,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             when (n) {
                 null -> {}
                 is VarDecl -> if (n.kind == "var") n.decls.forEach { d -> val names = ArrayList<String>(); boundNames(d.target, names); names.forEach { fnScope.declare(it, "var") } }
-                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null) fnScope.declare(n.fn.name!!, "var") // Annex B block function
+                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null) { val fresh = !fnScope.vars.containsKey(n.fn.name!!); fnScope.declare(n.fn.name!!, "var").also { if (fresh) it.annexB = true } } // Annex B block function
                 is If -> { walk(n.cons, false); walk(n.alt, false) }
                 is For -> { walk(n.init, false); walk(n.body, false) }
                 is ForIn -> { walk(n.left, false); walk(n.body, false) }
@@ -332,7 +336,14 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
     private fun markDirectEval(s: ScopeInfo) {
         var x: ScopeInfo? = s
         while (x != null) { x.dynamic = true; x = x.parent }
+        // the eval's code may name `arguments`, `this`, `new.target` and `super` of the nearest non-arrow function: bind them
+        x = s
+        while (x != null) {
+            if (x.kind == "function" && x.fn?.isArrow == false) { for (n in PSEUDO_NAMES) x.vars[n]?.used = true; break }
+            x = x.parent
+        }
     }
+    private val PSEUDO_NAMES = arrayOf("this", "new.target", "%home", "arguments")
     private fun markDynamic(s: ScopeInfo) {
         // variables of enclosing scopes must be addressable by name from within the with body
         var x: ScopeInfo? = s

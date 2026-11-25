@@ -52,7 +52,7 @@ object AsyncGenerators {
         fun enqueue(t: Any?, mode: Int, value: Any?): Any? {
             val cap = newPromiseCapability()
             val g = t as? JSAsyncGenerator
-            if (g == null) { cap.reject(makeError(typeErrorProto, "next method called on incompatible receiver ${JS.toStringSafe(t)}")); return cap.promise }
+            if (g == null) { cap.reject(makeError(typeErrorProto, "next method called on incompatible receiver ${objectLabel(t)}")); return cap.promise }
             g.queue.addLast(JSAsyncGenerator.Request(mode, value, cap))
             if (g.state != 2 && g.state != 3) drain(r, g)
             return cap.promise

@@ -91,7 +91,7 @@ object StringBuiltins {
             if (JS.isNullish(t)) throw typeError("String.prototype.replaceAll called on null or undefined")
             val pat = a.arg(0)
             if (!JS.isNullish(pat)) {
-                if (pat is JSObject && (pat.get(symMatch, pat).let { if (it !== Undefined) JS.toBoolean(it) else pat is JSRegExp })) { val fl = JS.toString(pat.get("flags", pat)); if ('g' !in fl) throw typeError("replaceAll must be called with a global RegExp") }
+                if (pat is JSObject && (pat.get(symMatch, pat).let { if (it !== Undefined) JS.toBoolean(it) else pat is JSRegExp })) { val fl = JS.toString(pat.get("flags", pat)); if ('g' !in fl) throw typeError("String.prototype.replaceAll called with a non-global RegExp argument") }
                 val rp = vm.getMethod(pat, symReplace); if (rp != null) return@method call(rp, pat, arrayOf(t, a.arg(1)))
             }
             val s = JS.toString(t); val p = JS.toString(pat); val rep = a.arg(1); val fn = JS.isCallable(rep); val repStr = if (fn) "" else JS.toString(rep)

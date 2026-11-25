@@ -53,8 +53,8 @@ object ArrayBuiltins {
         fun dense(o: JSObject): JSArray? = if (o is JSArray && o.sparseLength < 0 && o.proto === arrayProto && !arrayProtoHasIndices) o else null
         fun get(o: JSObject, i: Long): Any? { poll(); val d = dense(o); if (d != null && i < d.dense.size) { val v = d.dense[i.toInt()]; if (v !== Hole) return v }; return o.get(i.toString(), o) }
         fun has(o: JSObject, i: Long): Boolean { poll(); val d = dense(o); if (d != null) return i < d.dense.size && d.dense[i.toInt()] !== Hole; return o.hasProperty(i.toString()) }
-        fun set(o: JSObject, i: Long, v: Any?) { poll(); val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw typeError("Cannot assign to read only property '$i' of object") }
-        fun del(o: JSObject, i: Long) { if (!o.delete(i.toString())) throw typeError("Cannot delete property '$i'") }
+        fun set(o: JSObject, i: Long, v: Any?) { poll(); val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw setFailure(o, i.toString()) }
+        fun del(o: JSObject, i: Long) { if (!o.delete(i.toString())) throw typeError("Cannot delete property '$i' of ${objectLabel(o)}") }
         fun relIndex(v: Any?, len: Long, def: Long): Long { if (v === Undefined) return def; val d = JS.toIntegerOrInfinity(v); return if (d < 0) maxOf(0.0, len + d).toLong() else minOf(d, len.toDouble()).toLong() }
 
         method(P, "at", 1) { t, a, _ -> val o = obj(t, "at"); val len = lengthOf(o); val k0 = JS.toIntegerOrInfinity(a.arg(0)); val k = if (k0 >= 0) k0 else len + k0; if (k < 0 || k >= len) Undefined else get(o, k.toLong()) }
@@ -222,7 +222,7 @@ object ArrayBuiltins {
             o
         }
         method(P, "sort", 1) { t, a, _ ->
-            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined")
+            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined: " + JS.toStringSafe(cmp))
             val o = obj(t, "sort"); val len = lengthOf(o)
             val items = ArrayList<Any?>(); var holes = 0L
             for (k in 0 until len) if (has(o, k)) items.add(get(o, k)) else holes++
@@ -231,7 +231,7 @@ object ArrayBuiltins {
             for (k in sorted.size.toLong() until len) del(o, k)
             o
         }
-        method(P, "toSorted", 1) { t, a, _ -> val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined"); val o = obj(t, "toSorted"); val len = lengthOf(o); newArray(sortList(r, (0 until len).map { get(o, it) }, cmp)) }
+        method(P, "toSorted", 1) { t, a, _ -> val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined: " + JS.toStringSafe(cmp)); val o = obj(t, "toSorted"); val len = lengthOf(o); newArray(sortList(r, (0 until len).map { get(o, it) }, cmp)) }
         method(P, "toReversed", 0) { t, _, _ -> val o = obj(t, "toReversed"); val len = lengthOf(o); newArray((len - 1 downTo 0).map { get(o, it) }) }
         method(P, "with", 2) { t, a, _ -> val o = obj(t, "with"); val len = lengthOf(o); val rel = JS.toIntegerOrInfinity(a.arg(0)); val idx = if (rel >= 0) rel else len + rel; if (idx >= len || idx < 0) throw rangeError("Invalid index"); newArray((0 until len).map { if (it == idx.toLong()) a.arg(1) else get(o, it) }) }
         method(P, "toSpliced", 2) { t, a, _ ->

@@ -1,14 +1,14 @@
 package app.palladium.engine.js
 
 /** Recursive-descent ECMAScript parser (ES2023 syntax, sloppy and strict, scripts and modules). */
-class Parser(private val src: String, private val isModule: Boolean = false) {
+class Parser(private val src: String, private val isModule: Boolean = false, strictCode: Boolean = false) {
     private val lx = Lexer(src)
     private var cur: Token = lx.next(true)
     private var prev: Token? = null
     private var peeked: Token? = null
 
     // context
-    private var strict = isModule
+    private var strict = isModule || strictCode
     private var inFunction = false
     private var inGenerator = false
     private var inAsync = isModule
@@ -21,6 +21,17 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private var funcStack = ArrayList<FuncNode?>()
 
     private fun error(msg: String, t: Token = cur): Nothing = throw SyntaxErrorEx(msg, t.line, t.col)
+    /** The SyntaxError V8 throws at a token the grammar doesn't allow there. */
+    private fun unexpected(t: Token = cur): Nothing = error(when (t.type) {
+        T.EOF -> "Unexpected end of input"
+        T.IDENT -> if (strict && t.value in STRICT_RESERVED) "Unexpected strict mode reserved word" else "Unexpected identifier '${t.value}'"
+        T.NUM, T.BIGINT -> "Unexpected number"
+        T.STRING -> "Unexpected string"
+        T.TEMPLATE -> "Unexpected template string"
+        T.REGEX -> "Unexpected regular expression"
+        T.PUNCT -> if (t.value == "@" || t.value == "\\" || t.value == "`") "Invalid or unexpected token" else "Unexpected token '${t.value}'"
+        else -> "Unexpected token '${t.value}'"
+    }, t)
 
     private fun advance(): Token {
         prev = cur
@@ -39,12 +50,13 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private fun isK(v: String) = cur.type == T.KEYWORD && cur.value == v
     private fun isId(v: String) = cur.type == T.IDENT && cur.value == v && !cur.escaped
     private fun eat(v: String): Boolean { if ((cur.type == T.PUNCT || cur.type == T.KEYWORD) && cur.value == v) { advance(); return true }; return false }
-    private fun expect(v: String): Token { if ((cur.type == T.PUNCT || cur.type == T.KEYWORD) && cur.value == v) return advance(); error("Unexpected token '${cur.value.ifEmpty { "end of input" }}', expected '$v'") }
+    private fun expect(v: String): Token { if ((cur.type == T.PUNCT || cur.type == T.KEYWORD) && cur.value == v) return advance(); unexpected() }
     private fun expectId(v: String) { if (isId(v)) advance() else error("Expected '$v'") }
     private fun semi() {
         if (eat(";")) return
         if (isP("}") || cur.type == T.EOF || cur.nlBefore) return
-        error("Unexpected token '${cur.value}'")
+        if (!inAsync && prev?.type == T.IDENT && prev?.value == "await") error("await is only valid in async functions and the top level bodies of modules")
+        unexpected()
     }
     private fun <N : Node> at(n: N, t: Token): N { n.line = t.line; n.col = t.col; n.start = t.start; n.end = prev?.end ?: t.end; return n }
 
@@ -79,7 +91,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             return s
         }
         if (cur.type == T.IDENT || cur.type == T.KEYWORD) return advance().value
-        error("Unexpected token '${cur.value}'")
+        unexpected()
     }
 
     /** A binding introduced by an import: an identifier that isn't reserved. */
@@ -105,7 +117,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
                 if (!eat(",")) break
             }
             expect("}")
-        } else error("Unexpected token '${cur.value.ifEmpty { "end of input" }}'")
+        } else unexpected()
         expectId("from")
         val s = expectString(); val ty = importAttributes(); semi()
         return at(ImportDecl(s, specs, ty), t)
@@ -117,7 +129,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         var type: String? = null
         val seen = HashSet<String>()
         while (!isP("}")) {
-            val key = if (cur.type == T.STRING) advance().cooked!! else if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else error("Unexpected token '${cur.value}'")
+            val key = if (cur.type == T.STRING) advance().cooked!! else if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else unexpected()
             if (!seen.add(key)) error("Import attribute has duplicate key '$key'", prev!!)
             expect(":")
             val v = expectString()
@@ -127,7 +139,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         expect("}")
         return type
     }
-    private fun expectString(): String { if (cur.type != T.STRING) error("Unexpected token '${cur.value.ifEmpty { "end of input" }}', expected a string"); return advance().cooked!! }
+    private fun expectString(): String { if (cur.type != T.STRING) unexpected(); return advance().cooked!! }
 
     private fun exportDecl(): Node {
         val t = expect("export")
@@ -161,7 +173,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             semi()
             return at(ExportNamed(null, specs, source, type), t)
         }
-        if (!(isK("var") || isK("const") || isK("function") || isK("class") || isId("let") || (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore))) error("Unexpected token '${cur.value.ifEmpty { "end of input" }}'")
+        if (!(isK("var") || isK("const") || isK("function") || isK("class") || isId("let") || (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore))) unexpected()
         val decl = statementListItem()
         return at(ExportNamed(decl, emptyList(), null, null), t)
     }
@@ -195,7 +207,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
                 "for" -> return forStatement()
                 "while" -> { advance(); expect("("); val test = expression(); expect(")"); val body = loopBody(); return at(While(test, body), t) }
                 "do" -> { advance(); val body = loopBody(); expect("while"); expect("("); val test = expression(); expect(")"); eat(";"); return at(DoWhile(body, test), t) }
-                "return" -> { advance(); val arg = if (isP(";") || isP("}") || cur.type == T.EOF || cur.nlBefore) null else expression(); semi(); return at(Return(arg), t) }
+                "return" -> { if (!inFunction) error("Illegal return statement"); advance(); val arg = if (isP(";") || isP("}") || cur.type == T.EOF || cur.nlBefore) null else expression(); semi(); return at(Return(arg), t) }
                 "break", "continue" -> {
                     val isBreak = cur.value == "break"; advance()
                     val label = if (cur.type == T.IDENT && !cur.nlBefore) advance().value else null
@@ -208,6 +220,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
                 "debugger" -> { advance(); semi(); return at(Debugger(), t) }
                 "with" -> { if (strict) error("Strict mode code may not include a with statement"); advance(); expect("("); val o = expression(); expect(")"); val b = statement(); return at(With(o, b), t) }
                 "function" -> return functionDecl()
+                "import" -> if (!(peek().type == T.PUNCT && (peek().value == "(" || peek().value == "."))) error("Cannot use import statement outside a module")
                 "class" -> return classDecl()
                 "const" -> { val d = varDecl("const", true); semi(); return d }
             }
@@ -246,6 +259,10 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val dt = cur
             val target = bindingTarget()
             val init = if (eat("=")) assignment(allowIn) else null
+            if (init == null && allowIn) {
+                if (kind == "const") error("Missing initializer in const declaration")
+                if (target is ArrayPattern || target is ObjectPattern) error("Missing initializer in destructuring declaration")
+            }
             decls.add(at(Declarator(target, init), dt))
         } while (eat(","))
         return at(VarDecl(kind, decls), t)
@@ -254,14 +271,18 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private fun identName(): String {
         if (cur.type == T.IDENT) return advance().value
         if (cur.type == T.KEYWORD && (cur.value == "yield" || cur.value == "await")) return advance().value
-        error("Unexpected token '${cur.value}'")
+        unexpected()
     }
 
     private fun bindingIdent(): Ident {
         val t = cur
-        if (cur.type == T.IDENT) { val n = advance().value; if (strict && (n == "eval" || n == "arguments")) {} ; return at(Ident(n), t) }
+        if (cur.type == T.IDENT) {
+            if (strict && (cur.value == "eval" || cur.value == "arguments")) error("Unexpected eval or arguments in strict mode")
+            if (strict && cur.value in STRICT_RESERVED) error("Unexpected strict mode reserved word")
+            val n = advance().value; return at(Ident(n), t)
+        }
         if (cur.type == T.KEYWORD && cur.value in SET_PARSER_1 ) return at(Ident(advance().value), t)
-        error("Unexpected token '${cur.value}'")
+        unexpected()
     }
 
     private fun bindingTarget(): Node {
@@ -271,7 +292,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val els = ArrayList<Node?>(); var rest: Node? = null
             while (!isP("]")) {
                 if (isP(",")) { advance(); els.add(null); continue }
-                if (eat("...")) { rest = bindingTarget(); eat(","); break }
+                if (eat("...")) { rest = bindingTarget(); if (isP(",")) error("Rest element must be last element"); break }
                 els.add(bindingElement())
                 if (!isP("]")) expect(",")
             }
@@ -308,7 +329,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             T.BIGINT -> at(StrLit(advance().value), t) to false
             T.IDENT, T.KEYWORD -> at(StrLit(advance().value), t) to false
             T.PRIVATE -> at(PrivateName(advance().value), t) to false
-            T.PUNCT -> if (isP("[")) { advance(); val e = assignment(); expect("]"); e to true } else error("Unexpected token '${cur.value}'")
+            T.PUNCT -> if (isP("[")) { advance(); val e = assignment(); expect("]"); e to true } else unexpected()
             else -> error("Unexpected token")
         }
     }
@@ -345,6 +366,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val e = expressionNoIn()
             if (isK("in") || (isId("of") && !(startTok.type == T.IDENT && startTok.value == "async" && e is Ident))) {
                 val of = isId("of"); advance()
+                if (!(e is Ident || e is Member || e is ArrayLit || e is ObjectLit)) error("Invalid left-hand side in for-loop", startTok)
                 val left = toPattern(e, assign = true)
                 val right = if (of) assignment() else expression()
                 expect(")")
@@ -397,6 +419,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         val isAsync = if (isId("async")) { advance(); true } else false
         expect("function")
         val gen = eat("*")
+        if (strict && cur.type == T.IDENT && (cur.value == "eval" || cur.value == "arguments")) error("Unexpected eval or arguments in strict mode")
         val name = if (cur.type == T.IDENT || (cur.type == T.KEYWORD && cur.value in SET_PARSER_1)) advance().value else if (allowAnonymous) null else error("Function name expected")
         val fn = functionRest(t, name, isAsync, gen, false, "normal")
         return at(FuncDecl(fn), t)
@@ -408,6 +431,10 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         expect("(")
         val params = formalParams()
         val (body, st) = functionBody()
+        if ((st || strict) || kind != "normal") {
+            val seen = HashSet<String>()
+            for (p in params) if (p is Ident && !seen.add(p.name)) error("Duplicate parameter name not allowed in this context", t)
+        }
         val fn = FuncNode(name, params, body, null, isArrow, isAsync, isGen, st || strict, kind)
         fn.srcStart = t.start; fn.srcEnd = prev!!.end
         inGenerator = savedGen; inAsync = savedAsync; inFunction = savedFn; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); inClassField = savedField; atTop = savedTop
@@ -417,7 +444,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private fun formalParams(): List<Node> {
         val ps = ArrayList<Node>()
         while (!isP(")")) {
-            if (eat("...")) { val pt = prev!!; ps.add(at(Spread(bindingTarget()), pt)); eat(","); break }
+            if (eat("...")) { val pt = prev!!; ps.add(at(Spread(bindingTarget()), pt)); if (!isP(")")) error("Rest parameter must be last formal parameter"); break }
             ps.add(bindingElement())
             if (!isP(")")) expect(",")
         }
@@ -459,11 +486,14 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         val members = ArrayList<ClassMember>()
         while (!isP("}")) {
             if (eat(";")) continue
-            members.add(classMember(sup != null))
+            val m = classMember(sup != null)
+            if (m.kind == "constructor" && members.any { it.kind == "constructor" }) error("A class may only have one constructor", t)
+            members.add(m)
         }
         advance()
         strict = savedStrict
         val c = at(ClassNode(name, sup, members), t)
+        c.srcStart = t.start; c.srcEnd = prev!!.end
         return c
     }
 
@@ -484,6 +514,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             }
         }
         var kind = "method"; var isAsync = false; var isGen = false
+        val modTok = cur
         if (isId("async") && !peek().nlBefore && !(peek().type == T.PUNCT && peek().value in setOf("(", "=", ";", "}"))) { advance(); isAsync = true }
         if (eat("*")) isGen = true
         if ((isId("get") || isId("set")) && !(peek().type == T.PUNCT && peek().value in setOf("(", "=", ";", "}"))) { kind = advance().value }
@@ -494,6 +525,9 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val isCtor = !isStatic && !computed && key is StrLit && key.value == "constructor" && kind == "method"
             val fkind = when { isCtor -> if (derived) "derivedConstructor" else "constructor"; kind == "get" -> "getter"; kind == "set" -> "setter"; else -> "method" }
             val fn = functionRest(keyTok, (key as? StrLit)?.value ?: (key as? PrivateName)?.let { "#" + it.name }, isAsync, isGen, false, fkind)
+            fn.srcStart = modTok.start
+            if (kind == "get" && fn.params.isNotEmpty()) error("Getter must not have any formal parameters.", keyTok)
+            if (kind == "set" && (fn.params.size != 1 || fn.params[0] is Spread)) error("Setter must have exactly one formal parameter.", keyTok)
             return at(ClassMember(if (isCtor) "constructor" else kind, key, computed, isStatic, at(FuncExpr(fn), keyTok), isPrivate), t)
         }
         // field
@@ -559,7 +593,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         }
         val left = conditional()
         if (left is CoverParens) {
-            if (isP("=>")) return arrowRest(t, left.items.map { toParam(it) }, left.async)
+            if (isP("=>")) { if (cur.nlBefore) unexpected(); return arrowRest(t, left.items.map { toParam(it) }, left.async) }
             if (left.async) {
                 // it was a call to a function named async
                 return finishCover(left)
@@ -568,7 +602,9 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         }
         if (cur.type == T.PUNCT && isAssignOp(cur.value)) {
             val op = advance().value
-            val target = if (op == "=") toPattern(left, assign = true) else { if (!(left is Ident || left is Member)) error("Invalid left-hand side in assignment"); left }
+            if (!(left is Ident || left is Member || (op == "=" && (left is ArrayLit || left is ObjectLit))) || (left is Member && left.optional)) error("Invalid left-hand side in assignment", prev!!)
+            val target = if (op == "=") toPattern(left, assign = true) else left
+            if (strict && target is Ident && (target.name == "eval" || target.name == "arguments")) error("Unexpected eval or arguments in strict mode", prev!!)
             val value = assignment(!noIn)
             if (value is FuncExpr && value.fn.name == null && target is Ident) { value.fn.name = target.name; value.fn.nameInferred = true }
             if (value is ClassExpr && value.cls.name == null && target is Ident) value.cls.ctorName = target.name
@@ -690,7 +726,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         if (cur.type == T.PUNCT && cur.value in SET_PARSER_3) {
             val op = advance().value
             val arg = unary()
-            if (op == "++" || op == "--") { if (!(arg is Ident || arg is Member)) error("Invalid left-hand side expression in prefix operation"); return at(Update(op, true, arg), t) }
+            if (op == "++" || op == "--") { if (!(arg is Ident || arg is Member)) error("Invalid left-hand side expression in prefix operation"); if (strict && arg is Ident && (arg.name == "eval" || arg.name == "arguments")) error("Unexpected eval or arguments in strict mode"); return at(Update(op, true, arg), t) }
             if (isP("**")) error("Unary operator used immediately before exponentiation expression")
             return at(Unary(op, arg), t)
         }
@@ -698,6 +734,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             val op = advance().value
             val arg = unary()
             if (isP("**")) error("Unary operator used immediately before exponentiation expression")
+            if (op == "delete" && strict && arg is Ident) error("Delete of an unqualified identifier in strict mode.", t)
             return at(Unary(op, arg), t)
         }
         if (inAsync && (isId("await") || isK("await"))) {
@@ -715,7 +752,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         val e = lhsExpression()
         if (e is CoverParens) return e
         if (cur.type == T.PUNCT && (cur.value == "++" || cur.value == "--") && !cur.nlBefore) {
-            if (!(e is Ident || e is Member)) error("Invalid left-hand side expression in postfix operation")
+            if (!(e is Ident || e is Member)) error("Invalid left-hand side expression in postfix operation"); if (strict && e is Ident && (e.name == "eval" || e.name == "arguments")) error("Unexpected eval or arguments in strict mode")
             val op = advance().value
             return at(Update(op, false, e), t)
         }
@@ -748,7 +785,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             if (isP(".")) {
                 advance()
                 if (cur.type == T.PRIVATE) { val pt = cur; e = at(Member(e, at(PrivateName(advance().value), pt), false, false), t) }
-                else { val pt = cur; val name = if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else error("Unexpected token '${cur.value}'"); e = at(Member(e, at(Ident(name), pt), false, false), t) }
+                else { val pt = cur; val name = if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else unexpected(); e = at(Member(e, at(Ident(name), pt), false, false), t) }
             } else if (isP("?.")) {
                 advance(); chain = true
                 if (isP("(")) { advance(); val args = arguments(); e = at(Call(e, args, true), t) }
@@ -789,7 +826,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
         while (!isP(")")) {
             val st = cur
             if (eat("...")) args.add(at(Spread(assignment()), st)) else args.add(assignment())
-            if (!isP(")")) expect(",")
+            if (!isP(")")) { if (!isP(",")) error("missing ) after argument list"); advance() }
         }
         expect(")")
         return args
@@ -801,7 +838,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
     private fun primary(): Node {
         val t = cur
         when (cur.type) {
-            T.NUM -> { advance(); return at(NumLit(t.num), t) }
+            T.NUM -> { if (strict && t.legacyOctal) error("Octal literals are not allowed in strict mode."); advance(); return at(NumLit(t.num), t) }
             T.BIGINT -> { advance(); return at(BigIntLit(java.math.BigInteger(t.value)), t) }
             T.STRING -> { advance(); return at(StrLit(t.cooked!!), t) }
             T.TEMPLATE -> return template(false)
@@ -897,6 +934,9 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
             if (isP("(")) {
                 val fkind = when (kind) { "get" -> "getter"; "set" -> "setter"; else -> "method" }
                 val fn = functionRest(keyTok, (key as? StrLit)?.value, isAsync, isGen, false, fkind)
+                fn.srcStart = pt.start   // V8: a method's text starts at its async / * / get / set
+                if (kind == "get" && fn.params.isNotEmpty()) error("Getter must not have any formal parameters.", keyTok)
+                if (kind == "set" && (fn.params.size != 1 || fn.params[0] is Spread)) error("Setter must have exactly one formal parameter.", keyTok)
                 props.add(at(PropNode(if (kind == "init") "method" else kind, key, computed, at(FuncExpr(fn), keyTok)), pt))
             } else if (kind != "init" || isAsync || isGen) error("Unexpected token")
             else if (eat(":")) {
@@ -949,6 +989,7 @@ class Parser(private val src: String, private val isModule: Boolean = false) {
 
 // sets the hot paths test against, built once
 private val SET_PARSER_1 = setOf("yield", "await")
+private val STRICT_RESERVED = setOf("implements", "interface", "let", "package", "private", "protected", "public", "static", "yield")
 private val SET_PARSER_2 = setOf("=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=")
 private val SET_PARSER_3 = setOf("!", "~", "+", "-", "++", "--")
 private val SET_PARSER_4 = setOf("typeof", "void", "delete")

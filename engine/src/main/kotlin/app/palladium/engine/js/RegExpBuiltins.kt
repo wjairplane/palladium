@@ -199,14 +199,32 @@ private class InterruptibleChars(private val s: String, private val r: Realm) : 
 }
 
 object RegExpBuiltins {
+    /** V8's wording for what java.util.regex complained about ("Unclosed group near index 1" -> "Unterminated group"). */
+    private fun v8Reason(j: String): String = when {
+        j.startsWith("Unclosed character class") -> "Unterminated character class"
+        j.startsWith("Unclosed group") -> "Unterminated group"
+        j.startsWith("Dangling meta character") -> "Nothing to repeat"
+        j.startsWith("Illegal character range") -> "Range out of order in character class"
+        j.startsWith("Unmatched closing ')'") -> "Unmatched ')'"
+        j.startsWith("Illegal repetition range") -> "numbers out of order in {} quantifier"
+        j.startsWith("Unknown character property") || j.startsWith("Unknown Unicode property") || j.startsWith("Unknown character script") -> "Invalid property name"
+        j.startsWith("Hexadecimal codepoint is too big") -> "Invalid Unicode escape"
+        j.startsWith("Named capturing group") && j.contains("already defined") -> "Duplicate capture group name"
+        j.startsWith("named capturing group is missing trailing") -> "Invalid capture group name"
+        j.startsWith("Look-behind group does not have an obvious maximum length") -> "Invalid regular expression"
+        else -> j.substringBefore(" near index").ifEmpty { "Invalid regular expression" }
+    }
     private val cache = object : LinkedHashMap<String, Pair<Pattern, List<String?>>>(256, 0.75f, true) { override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<Pattern, List<String?>>>?) = size > 512 }
 
     fun compile(r: Realm, source: String, flags: String): Pair<Pattern, List<String?>> {
-        for (f in flags) if (f !in "dgimsuyv" || flags.count { it == f } > 1) throw r.syntaxError("Invalid regular expression flags '$flags'")
+        for (f in flags) if (f !in "dgimsuyv" || flags.count { it == f } > 1) throw r.syntaxError("Invalid flags supplied to RegExp constructor '$flags'")
         val key = "$flags/$source"
         synchronized(cache) { cache[key]?.let { return it } }
+        fun bad(why: String): Nothing = throw r.syntaxError("Invalid regular expression: /$source/${flags.filter { it == 'u' || it == 'v' }}: $why")
+        if (source.takeLastWhile { it == '\\' }.length % 2 == 1) bad("\\ at end of pattern")
+        Regex("\\(\\?<([^>]*)>").findAll(source).forEach { m -> val nm = m.groupValues[1]; if (!m.value.startsWith("(?<=") && !m.value.startsWith("(?<!") && !Regex("[\\p{L}_$][\\p{L}\\p{N}_$]*").matches(nm)) bad("Invalid capture group name") }
         val t = RegexTranslator.translate(source, flags)
-        val p = try { Pattern.compile(t.pattern, t.flags) } catch (e: Exception) { throw r.syntaxError("Invalid regular expression: /$source/: ${e.message?.lineSequence()?.firstOrNull()}") }
+        val p = try { Pattern.compile(t.pattern, t.flags) } catch (e: Exception) { bad(v8Reason(e.message?.lineSequence()?.firstOrNull() ?: "")) }
         val res = p to t.groupNames
         synchronized(cache) { cache[key] = res }
         return res
@@ -231,7 +249,7 @@ object RegExpBuiltins {
             create(src.ifEmpty { "(?:)" }, flags, if (nt != null) protoFromCtor(nt, regexpProto) else regexpProto)
         }
         R.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
-        fun re(t: Any?): JSRegExp = t as? JSRegExp ?: throw typeError("RegExp method called on incompatible receiver ${JS.toStringSafe(t)}")
+        fun re(t: Any?): JSRegExp = t as? JSRegExp ?: throw typeError("RegExp method called on incompatible receiver ${objectLabel(t)}")
         for ((n, ch) in listOf("global" to 'g', "ignoreCase" to 'i', "multiline" to 'm', "dotAll" to 's', "unicode" to 'u', "sticky" to 'y', "hasIndices" to 'd', "unicodeSets" to 'v'))
             getter(P, n) { t, _, _ -> if (t === regexpProto) Undefined else ch in re(t).flags }
         getter(P, "source") { t, _, _ -> if (t === regexpProto) "(?:)" else re(t).source.replace("/", "\\/").replace("\n", "\\n") }

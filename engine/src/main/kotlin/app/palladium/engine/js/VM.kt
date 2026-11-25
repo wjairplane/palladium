@@ -75,8 +75,14 @@ object JsDebug {
 
 /** One line of a JS stack trace. */
 class StackLine(val fn: String, val file: String, val line: Int, val col: Int) {
-    val where get() = "$file:$line:$col"
-    override fun toString() = if (fn.isEmpty()) where else "$fn ($where)"
+    /** Code made by eval/Function has a [file] "eval at caller (where it was called)": V8 writes it as "eval at f (url:1:2), <anonymous>:line:col". */
+    val isEval get() = file.startsWith("eval at ")
+    val where get() = if (isEval) "$file, <anonymous>:$line:$col" else "$file:$line:$col"
+    override fun toString() = when {
+        isEval -> (if (fn.isEmpty() || fn == "<anonymous>") "eval" else fn) + " ($where)"
+        fn.isEmpty() || fn == "<anonymous>" -> where
+        else -> "$fn ($where)"
+    }
 }
 
 /** A Kotlin exception (an engine bug) that escaped from running script, with the JS stack where it happened. Never catchable by script. */
@@ -471,7 +477,7 @@ class VM(val realm: Realm) {
                     val c = consts[code[pc++]] as FunctionCode
                     f.push(realm.makeClosure(c, f.scope))
                 }
-                Op.GET_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getIterator(o) }
+                Op.GET_ITER -> { val o = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = getIterator(o, f) }
                 Op.ITER_STEP -> {
                     val t = code[pc++]
                     val rec = f.stack[f.sp - 1] as IterRecord
@@ -665,7 +671,7 @@ class VM(val realm: Realm) {
         return f.thisVal
     }
 
-    private fun tdzError(name: Any?) = realm.referenceError("Cannot access '${name}' before initialization")
+    private fun tdzError(name: Any?) = if (name == "this") realm.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor") else realm.referenceError("Cannot access '${name}' before initialization")
 
     /** Rarely-executed opcodes, kept out of [loop] so the hot interpreter method stays small enough for the JIT. Returns the new pc. */
     private fun coldOp(op: Int, f: Frame, pc0: Int): Int {
@@ -731,7 +737,7 @@ class VM(val realm: Realm) {
                 Op.MOD, Op.EXP, Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.pc = pc; f.stack[f.sp - 1] = Ops.arith(op, a, b) }
                 Op.BNOT -> { val a = f.stack[f.sp - 1]; f.pc = pc; val n = JS.toNumeric(a); f.stack[f.sp - 1] = if (n is BigInteger) n.not() else JS.toInt32(n as Double).inv().toDouble() }
                 Op.ARRAY_HOLE -> (f.stack[f.sp - 1] as JSArray).dense.add(Hole)
-                Op.ARRAY_SPREAD -> { val it = f.stack[--f.sp]; f.pc = pc; val arr = f.stack[f.sp - 1] as JSArray; iterate(it) { v -> arr.dense.add(v); true } }
+                Op.ARRAY_SPREAD -> { val it = f.stack[--f.sp]; f.pc = pc; val arr = f.stack[f.sp - 1] as JSArray; iterate(it, f) { v -> arr.dense.add(v); true } }
                 Op.DEFINE_ELEM -> { val v = f.stack[--f.sp]; val k = f.stack[--f.sp]; f.pc = pc; val o = f.stack[f.sp - 1] as JSObject; if (v is Closure && v.code.name.isEmpty() && (v.getOwnData("name") as? String).isNullOrEmpty()) setFnName(v, k!!); o.defineOwnProperty(JS.toPropertyKey(k), Desc(v, writable = true, enumerable = true, configurable = true)) }
                 Op.DEFINE_GETTER, Op.DEFINE_SETTER, Op.DEFINE_METHOD -> {
                     val enumerable = code[pc++] == 1
@@ -828,7 +834,7 @@ class VM(val realm: Realm) {
                 Op.LOAD_FUNC -> f.push(f.fn ?: Undefined)
                 Op.LOAD_HOME_RAW -> f.push(f.homeOverride ?: f.fn?.homeObject ?: Undefined)
                 Op.TO_STRING -> { val v = f.stack[f.sp - 1]; if (v !is String) { f.pc = pc; if (v is JSSymbol) throw realm.typeError("Cannot convert a Symbol value to a string"); f.stack[f.sp - 1] = JS.toString(v) } }
-                Op.REQUIRE_OBJECT_COERCIBLE -> { val v = f.stack[f.sp - 1]; if (JS.isNullish(v)) { f.pc = pc; throw realm.typeError("Cannot destructure '${JS.toStringSafe(v)}' as it is ${if (v === JSNull) "null" else "undefined"}.") } }
+                Op.REQUIRE_OBJECT_COERCIBLE -> { val key = code[pc++]; val v = f.stack[f.sp - 1]; if (JS.isNullish(v)) { f.pc = pc; throw cannotDestructure(f, v, if (key >= 0) consts[key] as String else null) } }
                 Op.TO_OBJECT -> { f.pc = pc; f.stack[f.sp - 1] = JS.toObject(f.stack[f.sp - 1]) }
                 Op.COPY_DATA_PROPS -> {
                     val n = code[pc++]
@@ -847,8 +853,17 @@ class VM(val realm: Realm) {
     }
 
     /** "el.replaceChildren is not a function": names the callee from the source when the call op at [f]'s pc has one. */
+    /** "Cannot destructure property 'a' of 'init' as it is undefined." (V8 names the first property and the source text of what was destructured). */
+    private fun cannotDestructure(f: Frame, v: Any?, key: String?): JSException {
+        val what = if (v === JSNull) "null" else "undefined"
+        val src = f.code.calleeText(f.pc) ?: what
+        return realm.typeError(if (key != null) "Cannot destructure property '$key' of '$src' as it is $what." else "Cannot destructure '$src' as it is $what.")
+    }
+    /** `o` isn't iterable at the iteration whose source is at the frame's pc: "o.f is not iterable". */
+    private fun notIterable(f: Frame, v: Any?): JSException = realm.typeError(f.code.calleeText(f.pc)?.let { "$it is not iterable" } ?: iterableText(v))
+
     private fun notCallable(f: Frame, v: Any?, what: String): JSException {
-        val name = f.code.calleeText(f.pc)?.removePrefix("new ")   // a `new` callee's node starts at the keyword
+        val name = f.code.calleeText(f.pc, stripNew = what == "a constructor")   // a `new` callee's node starts at the keyword
         return realm.typeError(if (name != null) "$name is not $what" else "${describeCallee(v)} is not $what")
     }
 
@@ -863,6 +878,15 @@ class VM(val realm: Realm) {
             f = f.caller ?: f.outer
         }
         return out
+    }
+
+    /** The name V8 gives code made by `eval`/`Function` called from the running frame: "eval at caller (script:line:col)", nested for eval inside eval. */
+    fun evalOrigin(f: Frame? = currentFrame): String {
+        if (f == null) return "eval at <anonymous> (<anonymous>)"
+        val c = f.code; val pc = maxOf(f.pc - 1, 0)
+        val name = f.fn?.let { fn -> (fn.getOwnData("name") as? String)?.ifEmpty { null } ?: c.name.ifEmpty { null } } ?: "<anonymous>"
+        val where = if (c.fileName.startsWith("eval at ")) c.fileName else "${c.fileName}:${c.lineAt(pc)}:${c.colAt(pc)}"
+        return "eval at $name ($where)"
     }
 
     fun describeCallee(v: Any?): String = when (v) { is String -> "\"$v\""; is JSObject -> if (v.isCallable) "function" else "object"; else -> JS.toStringSafe(v) }
@@ -1019,9 +1043,12 @@ class VM(val realm: Realm) {
         is Boolean -> realm.booleanProto.get(key, o)
         is JSSymbol -> realm.symbolProto.get(key, o)
         is BigInteger -> realm.bigintProto.get(key, o)
-        Undefined, JSNull, null -> throw realm.typeError("Cannot read properties of ${JS.toStringSafe(o)} (reading '${JS.toStringSafe(key)}')")
+        Undefined, JSNull, null -> throw cannotRead(o, key)
         else -> Undefined
     }
+    private fun cannotRead(o: Any?, key: Any?): JSException =
+        if (key === realm.symIterator) realm.typeError("${JS.toStringSafe(o)} is not iterable (cannot read property Symbol(Symbol.iterator))")
+        else realm.typeError("Cannot read properties of ${JS.toStringSafe(o)} (reading '${JS.toStringSafe(key)}')")
 
     fun getElem(o: Any?, k: Any?): Any? {
         if (k is Double) {
@@ -1032,15 +1059,15 @@ class VM(val realm: Realm) {
                 else if (o is TypedArrayLike) return o.getIndexed(i)
             }
         }
-        if (JS.isNullish(o)) throw realm.typeError("Cannot read properties of ${JS.toStringSafe(o)} (reading '${JS.toStringSafe(k)}')")
+        if (JS.isNullish(o)) throw cannotRead(o, k)
         return getProp(o, JS.toPropertyKey(k))
     }
 
     fun setProp(o: Any?, key: Any, v: Any?, strict: Boolean) {
         when (o) {
-            is JSObject -> { if (!o.set(key, v, o) && strict) throw realm.typeError("Cannot assign to read only property '${JS.toStringSafe(key)}' of object") }
+            is JSObject -> { if (!o.set(key, v, o) && strict) throw realm.setFailure(o, key) }
             Undefined, JSNull, null -> throw realm.typeError("Cannot set properties of ${JS.toStringSafe(o)} (setting '${JS.toStringSafe(key)}')")
-            else -> { val proto = JS.toObject(o); val ok = proto.set(key, v, o); if (!ok && strict) throw realm.typeError("Cannot create property '${JS.toStringSafe(key)}' on ${JS.typeOf(o)} '${JS.toStringSafe(o)}'") }
+            else -> { val proto = JS.toObject(o); val ok = proto.set(key, v, o); if (!ok && strict) throw (if (o is String && JS.arrayIndex(key) >= 0 && JS.arrayIndex(key) < o.length) realm.typeError("Cannot assign to read only property '${JS.toStringSafe(key)}' of string '$o'") else realm.typeError("Cannot create property '${JS.toStringSafe(key)}' on ${JS.typeOf(o)} '${JS.toStringSafe(o)}'")) }
         }
     }
 
@@ -1061,7 +1088,7 @@ class VM(val realm: Realm) {
         if (JS.isNullish(o)) throw realm.typeError("Cannot convert undefined or null to object")
         val obj = JS.toObject(o)
         val ok = obj.delete(key)
-        if (!ok && strict) throw realm.typeError("Cannot delete property '${JS.toStringSafe(key)}' of ${JS.toStringSafe(o)}")
+        if (!ok && strict) throw realm.typeError("Cannot delete property '${JS.toStringSafe(key)}' of ${realm.objectLabel(o)}")
         return ok
     }
 
@@ -1159,7 +1186,20 @@ class VM(val realm: Realm) {
             }
             s = s.parent
         }
+        if (name == "this") return realm.global   // pseudo-variables of an arrow made by a global eval: nothing around it binds them
+        if (name == "new.target") return Undefined
         return realm.getGlobal(name, typeofMode)
+    }
+    private class Box(val v: Any?)
+    /** The value of the pseudo-variable [name] ("this", "new.target", "%home") that the nearest enclosing function scope holds, or null. */
+    private fun pseudoOf(scope: Scope?, name: String): Box? {
+        var s = scope
+        while (s != null) {
+            val v = s.info?.vars?.get(name)
+            if (v != null && v.captured && v.slot >= 0 && v.slot < s.slots.size) return Box(s.slots[v.slot])
+            s = s.parent
+        }
+        return null
     }
     private fun unscopable(o: JSObject, name: String): Boolean {
         val u = o.get(realm.symUnscopables, o)
@@ -1202,6 +1242,8 @@ class VM(val realm: Realm) {
         var s = scope
         while (s != null) {
             val info = s.info
+            // a `var` made by eval may not redeclare a let/const/class between the eval and the variable environment it declares into
+            if (s !is WithScope && info != null && info.kind != "catch") { val l = info.vars[name]; if (l != null && l.lexical) throw realm.syntaxError("Identifier '$name' has already been declared") }
             if (s !is WithScope && info != null && (info.kind == "function" || info.kind == "module")) {
                 if (info.vars[name]?.captured == true) return
                 val m = s.extra ?: HashMap<String, Any?>().also { s.extra = it }
@@ -1210,37 +1252,61 @@ class VM(val realm: Realm) {
             }
             s = s.parent
         }
-        realm.declareGlobalVar(name)
+        realm.declareGlobalVar(name, configurable = true)
     }
+
+    /** Indirect eval (`(0, eval)(src)`, `eval?.(src)`, `window.eval(src)`): global scope, its own lexical environment; strict code keeps its `var`s too. */
+    fun indirectEval(src: String): Any? {
+        JsDebug.evalSource?.invoke(src)
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.text) }
+        val an = Analyzer(prog, GLOBAL_EVAL_PARENT, prog.strict)
+        an.run()
+        val code = try { Compiler(an, evalOrigin()).compileProgram(prog) } catch (e: IllegalStateException) { throw realm.syntaxError(e.message ?: "Syntax error") }
+        return runProgram(code, realm.global)
+    }
+    private val GLOBAL_EVAL_PARENT = ScopeInfo("global", null, null).also { it.dynamic = true }
 
     private fun directEval(src: String, f: Frame, info: ScopeInfo, strict: Boolean): Any? {
         JsDebug.evalSource?.invoke(src)
-        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.message ?: "Syntax error") }
+        val prog = try { Parser(src, strictCode = strict).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.text) }
         val evalStrict = strict || prog.strict
         val an = Analyzer(prog, info, evalStrict)
         an.run()
-        val code = try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw realm.syntaxError(e.message ?: "Syntax error") }
+        val code = try { Compiler(an, evalOrigin(f)).compileProgram(prog) } catch (e: IllegalStateException) { throw realm.syntaxError(e.message ?: "Syntax error") }
         val nf = Frame(f.fn, code)
         nf.thisVal = f.thisVal; nf.newTarget = f.newTarget
         nf.homeOverride = f.homeOverride ?: f.fn?.homeObject
+        if (f.code.isArrow) {
+            // an arrow has no `this`, `new.target` or home object of its own: they are those of the function around it
+            pseudoOf(f.scope, "this")?.let { nf.thisVal = it.v }
+            pseudoOf(f.scope, "new.target")?.let { nf.newTarget = it.v }
+            pseudoOf(f.scope, "%home")?.let { nf.homeOverride = it.v as? JSObject }
+        }
         nf.scope = f.scope
         nf.args = f.args; nf.argc = f.argc
         return execute(nf)
     }
 
     // ---- iteration
-    fun getIterator(o: Any?): IterRecord {
+    /** What a builtin's "is not iterable" says when there is no source text to show: "number 1", "object", "undefined" (plus V8's explanation). */
+    private fun iterableText(o: Any?): String = when (o) {
+        null, Undefined -> "undefined"
+        JSNull -> "object null"
+        is JSObject -> "object"
+        else -> JS.typeOf(o) + " " + JS.toStringSafe(o).take(40)
+    } + " is not iterable (cannot read property Symbol(Symbol.iterator))"
+    fun getIterator(o: Any?, at: Frame? = null): IterRecord {
         if (o is JSArray && realm.arrayIterIntact() && o.proto === realm.arrayProto && !o.hasOwn(realm.symIterator)) {
             val r = IterRecord(o, null); r.array = o; return r
         }
-        val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
+        val m = (if (JS.isNullish(o)) null else getMethod(o, realm.symIterator)) ?: throw (if (at != null) notIterable(at, o) else realm.typeError(iterableText(o)))
         val it = callValue(m, o, NO_ARGS)
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
         return IterRecord(it, it.get("next", it))
     }
     /** Like [getIterator] but never uses the array fast path (the record always has a real iterator object). */
     fun getIteratorObject(o: Any?): IterRecord {
-        val m = getMethod(o, realm.symIterator) ?: throw realm.typeError("${JS.toStringSafe(o).take(40)} is not iterable")
+        val m = (if (JS.isNullish(o)) null else getMethod(o, realm.symIterator)) ?: throw realm.typeError(iterableText(o))
         val it = callValue(m, o, NO_ARGS)
         if (it !is JSObject) throw realm.typeError("Result of the Symbol.iterator method is not an object")
         return IterRecord(it, it.get("next", it))
@@ -1289,8 +1355,8 @@ class VM(val realm: Realm) {
     }
 
     /** Iterate any iterable; [f] returns false to stop (closing the iterator). */
-    fun iterate(o: Any?, f: (Any?) -> Boolean) {
-        val rec = getIterator(o)
+    fun iterate(o: Any?, at: Frame? = null, f: (Any?) -> Boolean) {
+        val rec = getIterator(o, at)
         while (true) {
             val v = iterStep(rec)
             if (v === Hole) return

@@ -245,6 +245,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun loadThis(node: Node) {
         val r = pseudo(node)
+        if (r != null && r.v != null && r.kind == 2 && c.fn?.isArrow == true) { c.emit(Op.LOAD_NAME, c.const("this")); return }   // an arrow made by eval: the `this` of the function that called eval
         if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) (if (isModule) Op.PUSH_UNDEF else Op.LOAD_GLOBAL_THIS) else Op.LOAD_THIS_RAW); return }
         loadRes("this", r)
     }
@@ -319,9 +320,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     // ================================================================== statements
+    private var inSub: Node? = null
     private fun statement(s: Node, resultReg: Int) {
         c.line(s)
-        an.subBlocks[s]?.let { b -> blockStatement(b, resultReg); return }
+        an.subBlocks[s]?.let { b ->
+            // a declaration in single-statement position (`l: function f(){}`, `if (x) function f(){}`) has a block scope of its own, whose only statement it is
+            if (inSub !== s) { val prev = inSub; inSub = s; try { blockStatement(b, resultReg) } finally { inSub = prev }; return }
+        }
         when (s) {
             is ExprStmt -> { if (resultReg >= 0 || !tryAppendStmt(s.expr)) { expr(s.expr); if (resultReg >= 0) c.emit(Op.STORE_REG, resultReg) else c.emit(Op.POP) } }
             is VarDecl -> varDecl(s)
@@ -417,7 +422,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val sc = c.scope
         if (!sc.isFunctionScope && !sc.strict && s.fn.name != null) {
             val fnScope = sc.functionScope()
-            if (fnScope.vars[s.fn.name!!]?.kind == "var") {
+            if (fnScope.vars[s.fn.name!!]?.kind == "var" || (fnScope.kind == "eval" && s.fn.name!! in fnScope.evalVars)) {
                 load(Ident(s.fn.name!!).also { an.resolutions[it] = an.resolve(s.fn.name!!, sc, false) })
                 val r = an.resolve(s.fn.name!!, fnScope, false)
                 val v = r.v
@@ -445,7 +450,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             expr(dc.init)
             nameAnon(dc.init, (dc.target as? Ident)?.name)
+            if (dc.target is ObjectPattern || dc.target is ArrayPattern) destructSrc = dc.init
             bindPattern(dc.target, d.kind != "var")
+            destructSrc = null
         }
     }
 
@@ -475,7 +482,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun breakContinue(label: String?, isBreak: Boolean) {
         // an unlabeled break leaves the innermost loop or switch (a switch has no labels; a labeled block is not a target); continue the innermost loop
         val target = (if (label != null) c.loops.lastOrNull { label in it.labels } else if (isBreak) c.loops.lastOrNull { it.isLoop || it.labels.isEmpty() } else c.loops.lastOrNull { it.isLoop })
-            ?: throw IllegalStateException("Illegal ${if (isBreak) "break" else "continue"}")
+            ?: throw IllegalStateException(if (label != null) "Undefined label '$label'" else if (isBreak) "Illegal break statement" else "Illegal continue statement: no surrounding iteration statement")
         val wantHd = if (isBreak) target.breakHandlerDepth else target.handlerDepth
         val wantSt = if (isBreak) target.breakStackDepth else target.stackDepth
         if (c.handlerDepth > wantHd) {
@@ -542,6 +549,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         expr(s.right)
         exitScope(fs)
         c.emit(if (s.isAwait) Op.GET_ASYNC_ITER else Op.GET_ITER)
+        c.site(s.right)
         c.emit(Op.ITER_PUSH, 1); c.handlerDepth++; c.stackDepth++
         val loop = pushLoop(true)
         loop.breakHandlerDepth = c.handlerDepth - 1; loop.breakStackDepth = c.stackDepth - 1
@@ -678,6 +686,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun arrayDestructure(p: ArrayPattern, target: (Node) -> Unit) {
         c.emit(Op.GET_ITER)
+        destructSrc?.let { c.site(it) }; destructSrc = null
         c.emit(Op.ITER_PUSH, 1); c.handlerDepth++; c.stackDepth++
         for (el in p.elements) {
             // iterator on stack: ITER_VALUE pushes next value or undefined when done
@@ -689,8 +698,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c.emit(Op.ITER_CLOSE)
     }
 
+    /** The initializer being destructured (`var {a} = init`): its text goes into "Cannot destructure property 'a' of 'init' as it is undefined." */
+    private var destructSrc: Node? = null
     private fun objectDestructure(p: ObjectPattern, target: (Node) -> Unit) {
-        c.emit(Op.REQUIRE_OBJECT_COERCIBLE)
+        val firstKey = p.props.firstOrNull()?.takeIf { !it.computed }?.let { (it.key as? StrLit)?.value }
+        c.emit(Op.REQUIRE_OBJECT_COERCIBLE, if (firstKey != null) c.const(firstKey) else -1)
+        destructSrc?.let { c.site(it) }; destructSrc = null
         val src = c.temp()
         c.emit(Op.STORE_REG, src)
         val keyRegs = ArrayList<Int>()
@@ -785,7 +798,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             is Await -> { expr(e.arg); c.emit(Op.AWAIT) }
             is MetaProp -> {
-                if (e.meta == "new") { val r = pseudo(e); if (r == null || r.kind != 0) c.emit(Op.LOAD_NEW_TARGET_RAW) else loadRes("new.target", r) }
+                if (e.meta == "new") { val r = pseudo(e); if (r != null && r.v != null && r.kind == 2 && c.fn?.isArrow == true) c.emit(Op.LOAD_NAME, c.const("new.target")) else if (r == null || r.kind != 0) c.emit(Op.LOAD_NEW_TARGET_RAW) else loadRes("new.target", r) }
                 else c.emit(Op.IMPORT_META)
             }
             is ImportCall -> { expr(e.source); c.emit(Op.IMPORT_DYNAMIC) }
@@ -805,7 +818,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         for (el in e.elements) {
             when (el) {
                 null -> c.emit(Op.ARRAY_HOLE)
-                is Spread -> { expr(el.arg); c.emit(Op.ARRAY_SPREAD) }
+                is Spread -> { expr(el.arg); c.emit(Op.ARRAY_SPREAD); c.site(el.arg) }
                 else -> { expr(el); c.emit(Op.ARRAY_PUSH) }
             }
         }
@@ -813,7 +826,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun argsArray(args: List<Node>) {
         c.emit(Op.ARRAY, args.size)
-        for (a in args) { if (a is Spread) { expr(a.arg); c.emit(Op.ARRAY_SPREAD) } else { expr(a); c.emit(Op.ARRAY_PUSH) } }
+        for (a in args) { if (a is Spread) { expr(a.arg); c.emit(Op.ARRAY_SPREAD); c.site(a.arg) } else { expr(a); c.emit(Op.ARRAY_PUSH) } }
     }
 
     private fun objectLiteral(e: ObjectLit) {
@@ -1078,9 +1091,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             return
         }
         // direct eval
-        if (e.callee is Ident && (e.callee as Ident).name == "eval" && resolution(e.callee as Ident).let { it.kind != 0 || it.v == null }) {
+        if (!e.optional && e.callee is Ident && (e.callee as Ident).name == "eval" && resolution(e.callee as Ident).let { it.kind != 0 || it.v == null }) {
             calleeAndThis(e.callee)
             for (a in e.args) expr(a)
+            c.line(e.callee)
             c.emit(Op.CALL_EVAL, e.args.size, c.const(c.scope), if (strict()) 1 else 0)
             return
         }
@@ -1119,6 +1133,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val ctorCode = compileFunction(ctorFn)
         ctorCode.isClassConstructor = true
         ctorCode.derived = cls.superClass != null
+        if (cls.srcStart >= 0) { ctorCode.srcStart = cls.srcStart; ctorCode.srcEnd = cls.srcEnd }   // a class's text is the whole class
         c.emit(Op.CLOSURE, c.const(ctorCode))
         c.emit(Op.CLASS_INIT, c.const(cls.name ?: cls.ctorName ?: ""))       // [heritage, ctor] -> [ctor, proto]
         // methods & accessors, field keys
