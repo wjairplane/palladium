@@ -4,7 +4,9 @@ import app.palladium.engine.dom.Element
 import app.palladium.engine.layout.*
 import app.palladium.engine.net.HttpClient
 import app.palladium.engine.page.*
-import app.palladium.engine.paint.PaintOptions
+import app.palladium.engine.browser.Tab
+import app.palladium.engine.browser.TabListener
+import app.palladium.engine.paint.*
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
@@ -215,5 +217,152 @@ class IframeTest {
         assertEquals(FrameLimits.MAX_FRAMES, q.frames.allContexts().count { !it.blocked })
         assertEquals("null", eval(q, "out = String(document.getElementsByTagName('iframe')[39].contentWindow)"))
         assertEquals("object", eval(q, "out = typeof document.getElementsByTagName('iframe')[0].contentWindow"))
+    }
+
+    // ---- layout, painting, hit testing
+
+    /** Text drawn and clips made, in the coordinates of the page (transforms applied). */
+    private class Rec : Gfx by HitGfx(-1.0, -1.0) {
+        var tx = 0.0; var ty = 0.0
+        private val st = ArrayList<DoubleArray>()
+        val text = ArrayList<Triple<String, Double, Double>>()
+        val clips = ArrayList<DoubleArray>()
+        override fun save() { st.add(doubleArrayOf(tx, ty)) }
+        override fun saveLayer(alpha: Double, colorMatrix: FloatArray?, blur: Double) = save()
+        override fun restore() { if (st.isNotEmpty()) st.removeAt(st.size - 1).let { tx = it[0]; ty = it[1] } }
+        override fun translate(dx: Double, dy: Double) { tx += dx; ty += dy }
+        override fun clipRect(x: Double, y: Double, w: Double, h: Double) { clips.add(doubleArrayOf(tx + x, ty + y, w, h)) }
+        override fun drawText(text: String, x: Double, baselineY: Double, font: FontSpec, color: Int, letterSpacing: Double) { this.text.add(Triple(text, tx + x, ty + baselineY)) }
+    }
+    private fun paintOf(p: Page): Rec { val g = Rec(); p.paint(g, PaintOptions(0.0, 0.0, p.deviceWidth, p.deviceHeight)); return g }
+
+    @Test fun framesGetTheirBoxSizeFromAttributesAndCss() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><iframe id=a></iframe><iframe id=b width=200 height=80 style='border:0'></iframe><iframe id=c width=200 height=80 style='width:120px;height:40px;border:0'></iframe><script>1</script>"
+        val p = open("/main")
+        val t = p.tree!!
+        fun box(id: String) = t.boxes[p.doc.getElementById(id)!!] as ReplacedBox
+        assertEquals(300.0 to 150.0, box("a").contentW to box("a").contentH)   // the default, inside the 2px border
+        assertEquals(304.0, box("a").w)
+        assertEquals(200.0 to 80.0, box("b").contentW to box("b").contentH)
+        assertEquals(120.0 to 40.0, box("c").contentW to box("c").contentH)
+    }
+
+    @Test fun framesAreLaidOutAtTheirBoxSizeAndPaintedInsideIt() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><div style='height:40px'>top</div><iframe id=f src=/child width=200 height=100 style='border:0;display:block'></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0} p{margin:0}</style><body><p>framed text</p><script>window.w = innerWidth + 'x' + innerHeight; window.mq = matchMedia('(max-width: 250px)').matches</script>"
+        val p = open("/main", 400.0, 800.0)
+        assertEquals("200x100 true", eval(frame(p), "out = window.w + ' ' + window.mq"))
+        assertEquals(200.0, frame(p).layoutWidth)
+        val g = paintOf(p)
+        val framed = g.text.first { it.first == "framed" || it.first.startsWith("framed") }
+        assertTrue(framed.third in 40.0..60.0, "the frame's text is drawn inside the frame's box (y=${framed.third})")
+        assertTrue(g.clips.any { it[0] == 0.0 && it[1] == 40.0 && it[2] == 200.0 && it[3] == 100.0 }, "the frame is clipped to its content box: ${g.clips.map { it.toList() }}")
+    }
+
+    @Test fun aFrameScrollsItsOwnContent() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><iframe id=f src=/child width=200 height=100 style='border:0;display:block'></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0} div{height:300px}</style><body><div>tall</div><p id=end>end</p><script>1</script>"
+        val p = open("/main")
+        val ctx = p.frames[0]!!
+        assertTrue(ctx.page!!.contentHeight > 300)
+        val y0 = paintOf(p).text.first { it.first == "end" }.third
+        assertTrue(ctx.scrollBy(0.0, 120.0))
+        val y1 = paintOf(p).text.first { it.first == "end" }.third
+        assertEquals(120.0, y0 - y1, 0.5)
+        assertEquals(120.0, eval(ctx.page!!, "out = window.scrollY").toDouble(), 0.5)
+        assertTrue(ctx.scrollBy(0.0, 10_000.0))
+        assertFalse(ctx.scrollBy(0.0, 10.0), "it stops at the end of its content")
+        assertEquals(ctx.page!!.contentHeight - 100.0, ctx.page!!.scrollY, 0.5)
+    }
+
+    @Test fun hitTestsGoIntoTheFrameAtTheRightCoordinates() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><div id=top style='height:40px'>top</div><iframe id=f src=/child width=200 height=100 style='border:0;display:block'></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0}</style><body><button id=b style='position:absolute;left:20px;top:30px;width:50px;height:20px'>go</button><script>1</script>"
+        val p = open("/main", 400.0, 800.0)
+        val opts = PaintOptions(0.0, 0.0, 400.0, 800.0)
+        fun at(x: Double, y: Double) = (p.hitTest(x, y, opts) as? Element)?.let { it.getAttribute("id") ?: it.localName }
+        assertEquals("b", at(30.0, 40.0 + 40.0))      // 20..70 x 30..50 inside the frame, which starts at y=40
+        assertEquals("body", at(150.0, 40.0 + 90.0).let { if (it == "html") "body" else it })   // the frame's own body, not the page's
+        assertEquals("top", at(30.0, 10.0))
+        assertEquals("f", (p.hitTestTree(p.tree!!, 30.0, 80.0, opts, intoFrames = false) as Element).getAttribute("id"))
+        // a scrolled frame
+        pages["/child2"] = "<!doctype html><style>body{margin:0}</style><body><div style='height:200px'></div><button id=b2 style='display:block;width:50px;height:20px'>go</button>"
+        p.frames[0]!!.navigate("$base/child2"); waitUntil { p.frames[0]!!.page?.doc?.getElementById("b2") != null && !p.frames[0]!!.loading }
+        p.layout()
+        p.frames[0]!!.scrollBy(0.0, 150.0)   // the content is 220 tall in a 100 frame: it stops at 120
+        assertEquals("b2", at(10.0, 40.0 + 90.0))   // y 200..220 in the frame, scrolled by 120: 80..100
+    }
+
+    // ---- a tab: taps, typing, links
+    private val tabs = ArrayList<Tab>()
+    private fun openTab(path: String): Tab {
+        val t = Tab(platform, HttpClient().also { it.cacheEnabled = false }, object : TabListener {})
+        t.javascriptEnabled = true; t.deviceWidth = 400.0; t.deviceHeight = 800.0
+        tabs.add(t)
+        t.load("$base$path")
+        waitUntil { !t.loading && t.page.tree != null && t.page.frames.allContexts().all { !it.loading && it.page?.tree != null } }
+        return t
+    }
+    @AfterTest fun closeTabs() { tabs.forEach { it.close() } }
+    private fun el(page: Page, id: String) = page.doc.getElementById(id)!!
+    private fun evalLive(p: Page, code: String): String {
+        val key = "k" + System.nanoTime()
+        p.evalHarness("try { var out = ''; $code; document.documentElement.setAttribute('$key', String(out)); } catch (e) { document.documentElement.setAttribute('$key', 'ERR ' + e.message); }")
+        waitUntil { p.doc.documentElement!!.getAttribute(key) != null }
+        return p.doc.documentElement!!.getAttribute(key)!!
+    }
+
+    @Test fun aTapInsideAFrameReachesTheFramesHandlerAndLinksNavigateTheFrame() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><div style='height:40px'>top</div><iframe id=f src=/child width=300 height=200 style='border:0;display:block'></iframe><script>window.topClicks = 0; document.addEventListener('click', function () { window.topClicks++ })</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0} a,button{display:block;width:100px;height:30px}</style><body><button id=b onclick=\"window.clicked = (window.clicked || 0) + 1\">go</button><a id=l href=/next>next</a><a id=t href=/top target=_top>top</a><script>1</script>"
+        pages["/next"] = "<!doctype html><title>next</title><body><p id=n>next page</p><script>1</script>"
+        pages["/top"] = "<!doctype html><title>top page</title><body><p id=tp>top</p>"
+        val t = openTab("/main")
+        val p = t.page
+        val opts = PaintOptions(0.0, 0.0, 400.0, 800.0)
+        val node = p.hitTest(10.0, 40.0 + 15.0, opts)
+        assertEquals("b", (node as Element).getAttribute("id"))
+        val done = java.util.concurrent.CountDownLatch(1)
+        t.click(node, "test") { done.countDown() }
+        assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("1", evalLive(frame(p), "out = window.clicked"))
+        assertEquals("0", evalLive(p, "out = window.topClicks"))   // a click in a frame is the frame's event, not the page's
+        // a link without a target navigates the frame
+        val link = p.hitTest(10.0, 40.0 + 45.0, opts) as Element
+        assertEquals("l", link.getAttribute("id"))
+        t.click(link, "link")
+        waitUntil { p.frames[0]!!.page?.doc?.getElementById("n") != null && !p.frames[0]!!.loading }
+        assertEquals("$base/", t.url.substring(0, t.url.indexOf("/main")) + "/")   // the tab did not move
+        assertTrue(t.url.endsWith("/main"))
+    }
+
+    @Test fun targetTopNavigatesTheTab() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><iframe id=f src=/child width=300 height=200 style='border:0;display:block'></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0} a{display:block;width:100px;height:30px}</style><body><a id=t href=\"$base/top\" target=_top>top</a><script>1</script>"
+        pages["/top"] = "<!doctype html><title>top page</title><body><p id=tp>top</p>"
+        val t = openTab("/main")
+        val link = t.page.hitTest(10.0, 15.0, PaintOptions(0.0, 0.0, 400.0, 800.0)) as Element
+        assertEquals("t", link.getAttribute("id"))
+        t.click(link, "top link")
+        waitUntil { t.url.endsWith("/top") && !t.loading && t.page.doc.getElementById("tp") != null }
+    }
+
+    @Test fun typingIntoAFieldInsideAFrameFiresFocusAndInputEventsInTheFrame() {
+        pages["/main"] = "<!doctype html><style>body{margin:0}</style><body><iframe id=f src=/child width=300 height=200 style='border:0;display:block'></iframe><script>window.topEvents = []; document.addEventListener('focusin', function () { window.topEvents.push('focusin') })</script>"
+        pages["/child"] = "<!doctype html><style>body{margin:0}</style><body><input id=q style='display:block;width:200px;height:24px'><script>window.ev = []; var q = document.getElementById('q'); ['focus', 'input', 'keydown'].forEach(function (n) { q.addEventListener(n, function (e) { window.ev.push(n + ':' + q.value) }) });</script>"
+        val t = openTab("/main")
+        val p = t.page
+        val input = p.hitTest(10.0, 10.0, PaintOptions(0.0, 0.0, 400.0, 800.0)) as Element
+        assertEquals("q", input.getAttribute("id"))
+        t.focus(input)
+        assertSame(input, t.focused)
+        assertSame(p.frames[0]!!.element, p.doc.focusedElement)   // the frame is the page's active element
+        t.userInput(input, "hello")
+        t.pressKey(input, "a", "KeyA", 65) { }
+        waitUntil { evalLive(frame(p), "out = window.ev.join(',')").contains("keydown") }
+        assertEquals("focus,input,keydown", evalLive(frame(p), "out = window.ev.map(function (x) { return x.split(':')[0] }).join(',')"))
+        assertEquals("", evalLive(p, "out = window.topEvents.join(',')").replace("focusin", "").trim(), "the page itself saw no focus event of the field")
+        val r = p.absoluteRect(input)!!
+        assertEquals(0.0, r[0], 0.5); assertEquals(0.0, r[1], 0.5)
     }
 }
