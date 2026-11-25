@@ -383,7 +383,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     fun close(retire: Boolean = false) {
         markClosed()
         val p = page
-        if (p != null) { if (retire) p.retire() else p.release() }
+        if (p != null) { if (retire) p.retire() else { p.release(); page = null } }   // a window object a script still holds must not keep the document alive
         if (loading) { loading = false; host.frames.loadingChanged() }
     }
 

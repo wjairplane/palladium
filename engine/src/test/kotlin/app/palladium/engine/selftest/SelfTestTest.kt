@@ -380,7 +380,13 @@ class ShippedPlanTest {
         // the earlier steps stay in this order, the Google steps follow (typing, Enter, the first result, back, sign-in)
         val labels = p.steps.map { it.label }
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
-        assertTrue(labels[6].startsWith("MDN") && labels.drop(7).all { it.startsWith("Google") } && labels.size == 11)
+        assertTrue(labels[6].startsWith("MDN") && labels.subList(7, 11).all { it.startsWith("Google") })
+        // the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed is a shot
+        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(11))
+        val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
+        assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
+        assertEquals("iframe[title*=reCAPTCHA] >>> #recaptcha-anchor", captcha.actions.single().selectors().first())
+        assertTrue(p.steps.last().url.startsWith("https://www.youtube.com/embed/"))
         val typing = p.steps.first { it.label.startsWith("Google: type") }
         assertEquals(listOf("type", "key"), typing.actions.map { it.kind })
         assertEquals("textarea[name=q]", typing.actions.first().selectors().single())

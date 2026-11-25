@@ -136,6 +136,7 @@ class IframeTest {
 
     /** A deterministic page runs its timers after events: a message to itself is the nudge. */
     private fun pump(p: Page) { eval(p, "window.postMessage('pump', '*')") }
+    private fun weakRefsOfFrame(p: Page): Pair<java.lang.ref.WeakReference<Page>, java.lang.ref.WeakReference<Any>> = java.lang.ref.WeakReference(frame(p)) to java.lang.ref.WeakReference<Any>(frame(p).doc)
     private fun waitUntil(ms: Long = 8000, cond: () -> Boolean) { val end = System.currentTimeMillis() + ms; while (!cond() && System.currentTimeMillis() < end) Thread.sleep(20); assertTrue(cond(), "timed out; logs=${synchronized(logs) { logs.takeLast(8) }}") }
 
     @Test fun scriptMadeBlankFrameHasASynchronousDocumentAndLoadEvents() {
@@ -364,5 +365,23 @@ class IframeTest {
         assertEquals("", evalLive(p, "out = window.topEvents.join(',')").replace("focusin", "").trim(), "the page itself saw no focus event of the field")
         val r = p.absoluteRect(input)!!
         assertEquals(0.0, r[0], 0.5); assertEquals(0.0, r[1], 0.5)
+    }
+
+    @Test fun aRemovedFrameStopsItsTimersAndItsMemoryComesBack() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><body><script>window.big = new Array(200000).fill('x'); window.ticks = 0; setInterval(function () { window.ticks++; parent.__childTicks = window.ticks }, 5);</script>"
+        val p = open("/main")
+        val (ref, docRef) = weakRefsOfFrame(p)
+        eval(p, "window.keep = document.getElementById('f').contentWindow")   // the page itself holds the window object, as scripts do
+        waitUntil { eval(p, "out = window.__childTicks || 0").toInt() > 0 || (pump(frame(p)) == Unit && false) }
+        eval(p, "var f = document.getElementById('f'); f.parentNode.removeChild(f)")
+        p.layout()
+        val seen = eval(p, "out = window.__childTicks || 0").toInt()
+        Thread.sleep(150)
+        assertEquals(seen, eval(p, "out = window.__childTicks || 0").toInt(), "its timers stopped")
+        var tries = 0
+        while ((ref.get() != null || docRef.get() != null) && tries++ < 40) { System.gc(); Thread.sleep(50) }
+        assertNull(ref.get(), "the frame's page is collectable once the iframe is gone")
+        assertNull(docRef.get())
     }
 }

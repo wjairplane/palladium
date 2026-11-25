@@ -259,10 +259,9 @@ class SelfTestController(
     override fun scriptsLive(): String = "scripts " + (if (tab.scriptsBusy) "still live (timers or frames pending)" else "not busy (no timers or frames pending)") + ", tab visible " + tab.visible
 
     override fun tapSelector(selectors: List<String>): String {
-        val root = tab.page.doc.documentElement ?: return "no document"
-        val all = root.deepDescendants().toList()
+        if (tab.page.doc.documentElement == null) return "no document"
         for (sel in selectors) {
-            val el = find(all, sel) ?: continue
+            val el = findAcrossFrames(sel) ?: continue
             pageView.ensureVisible(el)
             val r = pageView.screenRectOf(el)
             val hitNode = if (r != null) pageView.hit(r[0] + r[2] / 2, r[1] + r[3] / 2, "self-test tap") else null
@@ -275,10 +274,9 @@ class SelfTestController(
     }
 
     override fun typeText(selectors: List<String>, text: String): String {
-        val root = tab.page.doc.documentElement ?: return "no document"
-        val all = root.deepDescendants().toList()
+        if (tab.page.doc.documentElement == null) return "no document"
         for (sel in selectors) {
-            val el = find(all, sel) ?: continue
+            val el = findAcrossFrames(sel) ?: continue
             pageView.ensureVisible(el)
             tab.typeInto(el, text)
             return "typed '$text' into <${el.localName}${el.getAttribute("name")?.let { " name=$it" } ?: ""}> matching '$sel'"
@@ -291,6 +289,22 @@ class SelfTestController(
         if (key != "Enter") return "skipped: only Enter is supported"
         tab.pressEnter(f)
         return "pressed Enter in <${f.localName}${f.getAttribute("name")?.let { " name=$it" } ?: ""}> (the key: and tap: lines follow in the log)"
+    }
+
+    /**
+     * A selector that may reach into iframes: `iframe[title*=reCAPTCHA] >>> #recaptcha-anchor`. Every part but the last finds an iframe in the document
+     * the parts before it led to; the last finds the element in that frame's document. Without `>>>` it is [find] in the page.
+     */
+    private fun findAcrossFrames(sel: String): Element? {
+        var page = tab.page
+        val parts = sel.split(">>>").map { it.trim() }
+        for ((i, part) in parts.withIndex()) {
+            val all = page.doc.documentElement?.deepDescendants()?.toList() ?: return null
+            val el = find(all, part) ?: return null
+            if (i == parts.size - 1) return el
+            page = page.frames.forElement(el)?.page ?: return null
+        }
+        return null
     }
 
     /** `text=Learn` (a button or link with exactly that text), `tag=name`, `part=name`, or a CSS selector matched against each element (shadow trees included). */
