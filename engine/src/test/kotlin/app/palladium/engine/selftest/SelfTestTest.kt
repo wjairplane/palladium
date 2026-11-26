@@ -381,8 +381,15 @@ class ShippedPlanTest {
         val labels = p.steps.map { it.label }
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
         assertTrue(labels[6].startsWith("MDN") && labels.subList(7, 11).all { it.startsWith("Google") })
-        // the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed is a shot
-        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(11))
+        // the media steps (a plain video, an audio clip, a video in an article) follow the Google steps; the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed taps its play button
+        assertEquals(listOf("media: W3C video events page", "media: Wikipedia audio clip", "media: Wikipedia video clip"), labels.subList(11, 14))
+        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(14))
+        val w3c = p.steps.first { it.label.startsWith("media: W3C") }
+        assertEquals("https://www.w3.org/2010/05/video/mediaevents.html", w3c.url)
+        assertEquals(listOf("tap-selector", "tap-selector", "tap-selector"), w3c.actions.map { it.kind })
+        assertEquals(0.06, p.steps.first { it.label.startsWith("media: Wikipedia audio") }.actions.single().num("fx"))
+        val yt = p.steps.last()
+        assertEquals("tap-selector", yt.actions.single().kind); assertTrue(yt.actions.single().selectors().first().contains("ytp-large-play-button")); assertTrue(yt.shotsAtSec.size >= 3)
         val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
         assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
         assertEquals("iframe[title*=reCAPTCHA] >>> #recaptcha-anchor", captcha.actions.single().selectors().first())

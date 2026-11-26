@@ -258,14 +258,16 @@ class SelfTestController(
     override fun scrollToFraction(fraction: Double): String { pageView.scrollToY(maxScroll() * fraction); return "scrolled to y=${pageView.scrollYc.toInt()} of ${maxScroll().toInt()}" }
     override fun scriptsLive(): String = "scripts " + (if (tab.scriptsBusy) "still live (timers or frames pending)" else "not busy (no timers or frames pending)") + ", tab visible " + tab.visible
 
-    override fun tapSelector(selectors: List<String>): String {
+    override fun tapSelector(selectors: List<String>): String = tapSelectorAt(selectors, 0.5, 0.5)
+
+    override fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String {
         if (tab.page.doc.documentElement == null) return "no document"
         for (sel in selectors) {
             val el = findAcrossFrames(sel) ?: continue
             pageView.ensureVisible(el)
             val r = pageView.screenRectOf(el)
-            val hitNode = if (r != null) pageView.hit(r[0] + r[2] / 2, r[1] + r[3] / 2, "self-test tap") else null
-            val at = if (r != null) "(${(r[0] + r[2] / 2).toInt()},${(r[1] + r[3] / 2).toInt()})" else "(no box)"
+            val hitNode = if (r != null) pageView.hit(r[0] + r[2] * fx, r[1] + r[3] * fy, "self-test tap") else null
+            val at = if (r != null) "(${(r[0] + r[2] * fx).toInt()},${(r[1] + r[3] * fy).toInt()})" else "(no box)"
             tab.click(hitNode ?: el, "$at y=${pageView.scrollYc.toInt()} [self-test tap-selector $sel]")
             val hitNote = if (hitNode == null) "nothing was hit there, tapped the element itself" else if (hitNode === el) "hit the element" else "hit <${(hitNode as? Element)?.localName ?: "text"}> inside or over it"
             return "tapped <${el.localName}${el.getAttribute("class")?.let { " class=" + it.take(40) } ?: ""}> matching '$sel' at $at, $hitNote (the tap: line follows in the log)"

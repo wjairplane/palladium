@@ -25,6 +25,8 @@ interface SelfTestHost {
     fun scrollToFraction(fraction: Double): String
     /** Tap the first element matching one of [selectors] (tried in order) the way a finger would. */
     fun tapSelector(selectors: List<String>): String
+    /** Like [tapSelector], at [fx], [fy] (0..1) of the element's box instead of its centre (the play button of a media control is at the left end). */
+    fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String = tapSelector(selectors)
     /** Type [text] into the first field matching one of [selectors] (focus and input events as a keyboard would cause, no editor shown). */
     fun typeText(selectors: List<String>, text: String): String = "skipped: this host cannot type"
     /** Press [key] ("Enter") in the focused field: the page's key handlers, then the default action (submit). */
@@ -235,7 +237,7 @@ class SelfTestRunner(
             val f = a.num("fraction"); val px = a.num("px")
             if (f != null) host.scrollToFraction(f) else if (px != null) host.scrollBy(px.toInt()) else "skipped: scroll needs \"px\" or \"to\": \"bottom\""
         }
-        "tap-selector" -> { val sel = a.selectors(); if (sel.isEmpty()) "skipped: tap-selector needs a \"selector\"" else host.tapSelector(sel) }
+        "tap-selector" -> { val sel = a.selectors(); if (sel.isEmpty()) "skipped: tap-selector needs a \"selector\"" else host.tapSelectorAt(sel, a.num("fx") ?: 0.5, a.num("fy") ?: 0.5) }
         "type" -> { val sel = a.selectors(); val text = a.str("text"); if (sel.isEmpty() || text == null) "skipped: type needs a \"selector\" and a \"text\"" else host.typeText(sel, text) }
         "key" -> host.pressKey(a.str("key") ?: "Enter")
         "wait" -> "waiting ${SelfTestTimeline.fmt(SelfTestTimeline.ms(a.num("seconds") ?: 1.0))} s"
