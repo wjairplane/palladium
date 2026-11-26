@@ -224,7 +224,8 @@ object TypedArrays {
         method(taProto, "copyWithin", 2) { t, a, _ ->
             val ta = validTA(t); val len = ta.length
             val to = relIdx(a.arg(0), len, 0); val from = relIdx(a.arg(1), len, 0); val fin = relIdx(a.arg(2), len, len)
-            val count = minOf(fin - from, len - to)
+            if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype.copyWithin on a detached ArrayBuffer")
+            val count = minOf(fin - from, len - to, ta.length - from, ta.length - to)
             if (count > 0) { val d = ta.buffer.data; val sz = ta.kind.size; System.arraycopy(d, ta.byteOffset + from * sz, d, ta.byteOffset + to * sz, count * sz) }
             ta
         }
@@ -258,7 +259,7 @@ object TypedArrays {
         method(taProto, "includes", 1) { t, a, _ ->
             val ta = validTA(t); val len = ta.length; if (len == 0) return@method false
             var k = relIdx(a.arg(1), len, 0); var found = false
-            while (k < len) { if (JS.sameValueZero(ta.read(k), a.arg(0))) { found = true; break }; k++ }
+            while (k < len) { if (JS.sameValueZero(if (k < ta.length) ta.read(k) else Undefined, a.arg(0))) { found = true; break }; k++ }
             found
         }
         method(taProto, "indexOf", 1) { t, a, _ ->
@@ -272,12 +273,12 @@ object TypedArrays {
             val n = if (a.size > 1) JS.toIntegerOrInfinity(a[1]) else (len - 1).toDouble()
             var k = if (n >= 0) minOf(n, (len - 1).toDouble()).toInt() else (len + n).toInt()
             var res = -1.0
-            while (k >= 0) { if (JS.strictEquals(ta.read(k), a.arg(0))) { res = k.toDouble(); break }; k-- }
+            while (k >= 0) { if (k < ta.length && JS.strictEquals(ta.read(k), a.arg(0))) { res = k.toDouble(); break }; k-- }
             res
         }
         method(taProto, "join", 1) { t, a, _ ->
-            val ta = validTA(t); val sep = if (a.arg(0) === Undefined) "," else JS.toString(a.arg(0))
-            (0 until ta.length).joinToString(sep) { val v = ta.getIndexed(it); if (v === Undefined) "" else JS.toString(v) }
+            val ta = validTA(t); val len = ta.length; val sep = if (a.arg(0) === Undefined) "," else JS.toString(a.arg(0))
+            (0 until len).joinToString(sep) { val v = ta.getIndexed(it); if (v === Undefined) "" else JS.toString(v) }
         }
         method(taProto, "map", 1) { t, a, _ ->
             val ta = validTA(t); val f = fnArg(a.arg(0), "map"); val len = ta.length
@@ -411,12 +412,13 @@ object TypedArrays {
         }
         fun thisDV(t: Any?) = t as? JSDataView ?: throw typeError("Receiver is not a DataView")
         getter(dvProto, "buffer") { t, _, _ -> thisDV(t).buffer }
-        getter(dvProto, "byteLength") { t, _, _ -> thisDV(t).byteLength.toDouble() }
-        getter(dvProto, "byteOffset") { t, _, _ -> thisDV(t).byteOffset.toDouble() }
+        getter(dvProto, "byteLength") { t, _, _ -> val dv = thisDV(t); if (dv.buffer.detached) throw typeError("Cannot perform DataView.prototype.byteLength on a detached ArrayBuffer"); dv.byteLength.toDouble() }
+        getter(dvProto, "byteOffset") { t, _, _ -> val dv = thisDV(t); if (dv.buffer.detached) throw typeError("Cannot perform DataView.prototype.byteOffset on a detached ArrayBuffer"); dv.byteOffset.toDouble() }
         dvProto.defineData(symToStringTag, "DataView", PC)
         fun dvAccess(name: String, size: Int, kind: TAKind) {
             method(dvProto, "get$name", 1) { t, a, _ ->
                 val dv = thisDV(t); val idx = JS.toIndex(a.arg(0)); val le = JS.toBoolean(a.arg(1))
+                if (dv.buffer.detached) throw typeError("Cannot perform DataView.prototype.get$name on a detached ArrayBuffer")
                 if (idx + size > dv.byteLength) throw rangeError("Offset is outside the bounds of the DataView")
                 val bb = ByteBuffer.wrap(dv.buffer.data).order(if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN); val p = dv.byteOffset + idx.toInt()
                 when (kind) {
@@ -432,6 +434,7 @@ object TypedArrays {
                 val dv = thisDV(t); val idx = JS.toIndex(a.arg(0))
                 val v: Any? = if (kind.isBig) NumberBuiltins.toBigInt(r, a.arg(1)) else JS.toNumber(a.arg(1))
                 val le = JS.toBoolean(a.arg(2))
+                if (dv.buffer.detached) throw typeError("Cannot perform DataView.prototype.set$name on a detached ArrayBuffer")
                 if (idx + size > dv.byteLength) throw rangeError("Offset is outside the bounds of the DataView")
                 val bb = ByteBuffer.wrap(dv.buffer.data).order(if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN); val p = dv.byteOffset + idx.toInt()
                 when (kind) {
