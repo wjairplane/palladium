@@ -94,6 +94,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         fun ic(): Int = icCount++
         fun jump(op: Int): Int { emit(op, -1); return pos - 1 }
         fun patch(at: Int) { code[at] = pos; barrier = pos }
+        /** Nothing emitted from here on merges with what came before (a register that holds the TDZ marker must really be written). */
+        fun noFuse() { barrier = pos }
         fun patchTo(at: Int, target: Int) { code[at] = target }
         /** Note [node]'s source position for the code emitted from here on (statements, and just before ops that can fail on a value). */
         fun line(node: Node) {
@@ -217,14 +219,16 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             r.kind == 1 || v == null -> c.emit(if (typeofMode) Op.LOAD_GLOBAL_TYPEOF else Op.LOAD_GLOBAL, c.const(name))
             v.kind == "import" -> c.emit(Op.LOAD_IMPORT, hops(v.scope), v.slot, c.const(name))
             v.captured -> {
-                if (v.lexical || v.kind == "this" && isDerivedThis(v)) c.emit(Op.LOAD_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name))
+                if (v.lexical || v.kind == "this" && isDerivedThis(v) || v in paramTdz) c.emit(Op.LOAD_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name))
                 else c.emit(Op.LOAD_SCOPE, hops(v.scope), v.slot)
             }
             else -> {
-                if (v.lexical || v.kind == "this" && isDerivedThis(v)) c.emit(Op.LOAD_REG_TDZ, v.slot, c.const(name)) else c.emit(Op.LOAD_REG, v.slot)
+                if (v.lexical || v.kind == "this" && isDerivedThis(v) || v in paramTdz) c.emit(Op.LOAD_REG_TDZ, v.slot, c.const(name)) else c.emit(Op.LOAD_REG, v.slot)
             }
         }
     }
+    /** Parameters whose default-value expressions are being compiled: reads of them check the temporal dead zone. */
+    private val paramTdz = HashSet<VarInfo>()
     private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fnKind == "derivedConstructor"
 
     /** Store value on top of stack into binding (pops). */
@@ -287,10 +291,17 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         if (fn.isExpression && fn.name != null && !fn.nameInferred) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
         // lexical TDZ
         initLexicals(fs)
-        // parameters
+        // parameters. With a non-simple list they are in their temporal dead zone until their own initializer ran: `function f(a = b, b) {}` throws
+        val tdzParams = ArrayList<VarInfo>()
+        if (!fn.hasSimpleParams) {
+            fun names(n: Node?, out: MutableList<String>) { when (n) { is Ident -> out.add(n.name); is AssignPattern -> names(n.target, out); is Spread -> names(n.arg, out); is ArrayPattern -> { n.elements.forEach { names(it, out) }; names(n.rest, out) }; is ObjectPattern -> { n.props.forEach { names(it.value, out) }; names(n.rest, out) }; else -> {} } }
+            val all = ArrayList<String>(); fn.params.forEach { names(it, all) }
+            for (nm in all) { val v = fs.vars[nm] ?: continue; if (v.kind != "param" || v in tdzParams) continue; tdzParams.add(v); c.emit(Op.PUSH_TDZ); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) }
+            paramTdz.addAll(tdzParams)
+        }
         for ((i, p) in fn.params.withIndex()) {
             when (p) {
-                is Ident -> { c.emit(Op.LOAD_ARG, i); storeParam(p) }
+                is Ident -> { c.emit(Op.LOAD_ARG, i); if (tdzParams.isNotEmpty()) c.noFuse(); storeParam(p) }
                 is Spread -> { c.emit(Op.LOAD_REST, i); bindPattern(p.arg, true) }
                 is AssignPattern -> {
                     c.emit(Op.LOAD_ARG, i)
@@ -304,6 +315,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 else -> { c.emit(Op.LOAD_ARG, i); bindPattern(p, true) }
             }
         }
+        paramTdz.removeAll(tdzParams.toSet())
         // hoisted functions (after params so defaults can't see them... per spec they are initialized before body)
         hoistFunctions(fs)
         if (fn.kind == "constructor") c.emit(Op.INIT_FIELDS)

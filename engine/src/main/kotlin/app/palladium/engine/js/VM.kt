@@ -54,6 +54,8 @@ class Frame(@JvmField var fn: Closure?, @JvmField var code: FunctionCode) {
     @JvmField var isConstruct = false
     @JvmField var homeOverride: JSObject? = null
     @JvmField var delegate: IterRecord? = null
+    /** An async generator's `yield*` is awaiting the inner iterator's result of a call made in this mode (0 next, 1 throw, 2 return); -1: not. */
+    @JvmField var delegAwait = -1
     var generator: Any? = null
     /** Made by the VM's call path for reuse after it returns (see [VM.release]); [next] links the free ones. */
     @JvmField var pooled = false
@@ -185,7 +187,7 @@ class VM(val realm: Realm) {
         if (f.handlers != null) f.handlers = null
         if (f.pending != null) f.pending = null
         if (f.homeOverride != null) f.homeOverride = null
-        if (f.delegate != null) f.delegate = null
+        if (f.delegate != null) { f.delegate = null; f.delegAwait = -1 }
         if (f.generator != null) f.generator = null
         if (f.isConstruct) f.isConstruct = false
         if (f.scopeDepth != 0) f.scopeDepth = 0
@@ -1523,7 +1525,13 @@ class VM(val realm: Realm) {
     /** Continue a suspended frame with a value/throw/return. */
     fun resumeFrame(f: Frame, mode: Int, value: Any?): Any? {
         if (f.delegate != null) {
-            val r = delegateStep(f, value, mode)
+            val aw = f.delegAwait
+            val r: Any?
+            if (aw >= 0) {
+                f.delegAwait = -1
+                if (mode == 1) { f.delegate = null; val nf = unwind(f, f, value) ?: throw JSException(value); return run(nf) }
+                r = handleDelegateResult(f, value, aw)
+            } else r = delegateStep(f, value, mode)
             if (r is Suspended) return r
             if (r is DelegateReturn) { return completeReturn(f, r.value) }
             f.push(r)
@@ -1570,9 +1578,9 @@ class VM(val realm: Realm) {
             }
         }
         if (asyncGen) {
-            // async generator delegation: await the result inside the driver
-            val awaited = realm.awaitSync(res)
-            return handleDelegateResult(f, awaited, mode)
+            // async generator delegation: the driver awaits the result and resumes the frame with it (see resumeFrame)
+            f.delegAwait = mode
+            return Suspended(res, true)
         }
         return handleDelegateResult(f, res, mode)
     }

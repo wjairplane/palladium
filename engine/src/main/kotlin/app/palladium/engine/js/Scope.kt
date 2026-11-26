@@ -94,21 +94,33 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 else -> {}
             }
         }
-        fun walk(n: Node?, topLevel: Boolean) {
+        /** let/const/class (and block function) names of the blocks around the statement being walked: Annex B.3.3 does not hoist a block function whose name one of them declares. */
+        val lexStack = ArrayList<Set<String>>()
+        fun lexNames(list: List<Node>): Set<String> {
+            val out = HashSet<String>()
+            for (st in list) { var x = st; while (x is Labeled) x = x.body
+                when (x) { is VarDecl -> if (x.kind != "var") x.decls.forEach { d -> val l = ArrayList<String>(); boundNames(d.target, l); out.addAll(l) }; is ClassDecl -> x.cls.name?.let { out.add(it) }; is FuncDecl -> x.fn.name?.let { out.add(it) }; else -> {} } }
+            return out
+        }
+        fun walk(n: Node?, topLevel: Boolean, direct: Boolean = false) {
             when (n) {
                 null -> {}
                 is VarDecl -> if (n.kind == "var") n.decls.forEach { d -> val names = ArrayList<String>(); boundNames(d.target, names); names.forEach { fnScope.declare(it, "var") } }
-                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null) { val fresh = !fnScope.vars.containsKey(n.fn.name!!); fnScope.declare(n.fn.name!!, "var").also { if (fresh) it.annexB = true } } // Annex B block function
+                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null && !n.fn.isAsync && !n.fn.isGenerator) {
+                    val nm = n.fn.name!!
+                    val outer = if (direct && lexStack.isNotEmpty()) lexStack.subList(0, lexStack.size - 1) else lexStack
+                    if (outer.none { nm in it }) { val fresh = !fnScope.vars.containsKey(nm); fnScope.declare(nm, "var").also { if (fresh) it.annexB = true } } // Annex B block function
+                }
                 is If -> { walk(n.cons, false); walk(n.alt, false) }
-                is For -> { walk(n.init, false); walk(n.body, false) }
-                is ForIn -> { walk(n.left, false); walk(n.body, false) }
-                is ForOf -> { walk(n.left, false); walk(n.body, false) }
+                is For -> { val ln = (n.init as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.init, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
+                is ForIn -> { val ln = (n.left as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.left, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
+                is ForOf -> { val ln = (n.left as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.left, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
                 is While -> walk(n.body, false)
                 is DoWhile -> walk(n.body, false)
-                is Block -> n.body.forEach { walk(it, false) }
-                is Try -> { walk(n.block, false); walk(n.handler, false); walk(n.finalizer, false) }
-                is Switch -> n.cases.forEach { c -> c.body.forEach { walk(it, false) } }
-                is Labeled -> walk(n.body, topLevel)
+                is Block -> { lexStack.add(lexNames(n.body)); n.body.forEach { walk(it, false, true) }; lexStack.removeAt(lexStack.size - 1) }
+                is Try -> { walk(n.block, false); val pn = n.param?.let { p -> val l = ArrayList<String>(); boundNames(p, l); if (p is Ident) emptySet() else l.toSet() }; if (pn != null) lexStack.add(pn); walk(n.handler, false); if (pn != null) lexStack.removeAt(lexStack.size - 1); walk(n.finalizer, false) }
+                is Switch -> { lexStack.add(lexNames(n.cases.flatMap { it.body })); n.cases.forEach { c -> c.body.forEach { walk(it, false, true) } }; lexStack.removeAt(lexStack.size - 1) }
+                is Labeled -> walk(n.body, topLevel, direct)
                 is With -> walk(n.body, false)
                 is ExportNamed -> walk(n.decl, topLevel)
                 else -> {}
