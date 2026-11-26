@@ -79,7 +79,7 @@ class MediaScriptTest {
     @Test fun eventsPromisesAndTimeRangesThroughAMutedPlay() {
         val p = page("""
             var v = document.createElement('video'); v.muted = true; document.body.appendChild(v);
-            ['loadstart','durationchange','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing','waiting','pause','ended','seeking','seeked','volumechange','ratechange','timeupdate'].forEach(function (t) { v.addEventListener(t, function () { if (t !== 'timeupdate') log(t); }); });
+            ['loadstart','durationchange','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing','waiting','pause','ended','seeking','seeked','volumechange','ratechange','resize','timeupdate'].forEach(function (t) { v.addEventListener(t, function () { if (t !== 'timeupdate') log(t); }); });
             v.src = '/a.mp4';
             v.play().then(function () { log('resolved'); }, function (e) { log('rejected ' + e.name); });
             window.v = v;
@@ -90,7 +90,7 @@ class MediaScriptTest {
         pl.metadata(MediaInfo(8.0, 640, 360, hasVideo = true, hasAudio = true, videoCodec = "avc1", decoder = "fake"))
         pl.firstFrame(); pl.buffer(0.0, 8.0)
         waitLog(p, "resolved")
-        assertEquals("volumechange,loadstart,play,waiting,durationchange,loadedmetadata,loadeddata,canplay,playing,resolved,canplaythrough".split(',').toSet(), log(p).split(',').toSet())
+        assertEquals("volumechange,loadstart,play,waiting,durationchange,loadedmetadata,resize,loadeddata,canplay,playing,resolved,canplaythrough".split(',').toSet(), log(p).split(',').toSet())
         val order = log(p).split(',')
         assertTrue(order.indexOf("loadstart") < order.indexOf("play") && order.indexOf("loadedmetadata") < order.indexOf("loadeddata") && order.indexOf("canplay") < order.indexOf("playing"), log(p))
         assertTrue(pl.playing)

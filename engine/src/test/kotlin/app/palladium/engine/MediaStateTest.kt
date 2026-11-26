@@ -58,7 +58,7 @@ class MediaStateTest {
         assertEquals(listOf("loadstart"), env.take())
         assertEquals("https://example.test/clip.mp4", s.currentSrc)
         player().metadata(info)
-        assertEquals(listOf("durationchange", "loadedmetadata"), env.take())
+        assertEquals(listOf("durationchange", "loadedmetadata", "resize"), env.take())
         assertEquals(10.0, s.duration); assertEquals(320, s.videoWidth); assertEquals(MediaElementState.HAVE_METADATA, s.readyState)
         player().firstFrame()
         assertEquals(listOf("loadeddata"), env.take()); assertEquals(MediaElementState.HAVE_CURRENT_DATA, s.readyState)

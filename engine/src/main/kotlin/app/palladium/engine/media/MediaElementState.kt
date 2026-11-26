@@ -227,8 +227,8 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         duration = if (d.isNaN() || d < 0) Double.POSITIVE_INFINITY else d
         readyState = HAVE_METADATA
         if (old.isNaN() || old != duration) fire("durationchange")
-        if (owner.isVideo) { /* the size is part of loadedmetadata */ }
         fire("loadedmetadata")
+        if (owner.isVideo && info.width > 0 && info.height > 0) fire("resize")
         env.log("media: $label metadata: ${info.videoCodec.ifEmpty { "-" }} / ${info.audioCodec.ifEmpty { "-" }} ${info.width}x${info.height} duration ${if (duration.isInfinite()) "unknown" else "%.2f".format(duration)} s, decoder ${info.decoder.ifEmpty { "?" }}")
         if (defaultStart > 0) { val t = defaultStart; defaultStart = -1.0; seekInternal(t) }
         env.repaint()

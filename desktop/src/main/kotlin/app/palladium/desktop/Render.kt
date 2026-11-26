@@ -30,6 +30,12 @@ object AwtPlatform : Platform {
         return ImageInfo(w.toDouble(), h.toDouble(), img)
     }
     override fun log(msg: String) { System.err.println(msg) }
+    /**
+     * Audio and video: none on the desktop (no decoders here); with PALLADIUM_MEDIA=fake the elements get [FakeMediaPlatform], which decodes nothing and
+     * reports what a test or tool tells it (see its players), so media pages can be loaded, laid out and painted with the control bars.
+     */
+    val fakeMedia = app.palladium.engine.media.FakeMediaPlatform()
+    override val media: app.palladium.engine.media.MediaPlatform? get() = if (System.getenv("PALLADIUM_MEDIA") == "fake") fakeMedia else null
 }
 
 /** The first layout asked for the fonts its text uses; wait for them (bounded) so the layouts that follow have them, as a browser's relayout does. */
