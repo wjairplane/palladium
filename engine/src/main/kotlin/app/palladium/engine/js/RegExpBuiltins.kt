@@ -67,6 +67,22 @@ object RegExpBuiltins {
             val ss = if (src === Undefined) "" else JS.toString(src); val ff = if (flg === Undefined) "" else JS.toString(flg)
             create(ss.ifEmpty { "(?:)" }, ff, proto)
         }
+        method(R, "escape", 1) { _, a, _ ->
+            val str = a.arg(0) as? String ?: throw typeError("RegExp.escape requires a string")
+            val sb = StringBuilder(); var i = 0
+            while (i < str.length) {
+                val cp = str.codePointAt(i); val n = Character.charCount(cp)
+                val c = cp
+                if (i == 0 && (c in '0'.code..'9'.code || c in 'a'.code..'z'.code || c in 'A'.code..'Z'.code)) sb.append("\\x").append(String.format("%02x", c))
+                else if (c < 128 && "^$\\.*+?()[]{}|/".indexOf(c.toChar()) >= 0) sb.append('\\').appendCodePoint(c)
+                else if (c == 9) sb.append("\\t") else if (c == 10) sb.append("\\n") else if (c == 11) sb.append("\\v") else if (c == 12) sb.append("\\f") else if (c == 13) sb.append("\\r")
+                else if (c < 128 && ",-=<>#&!%:;@~'`\"".indexOf(c.toChar()) >= 0 || c == 0x20 || c == 0xA0 || c == 0x1680 || c in 0x2000..0x200A || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF || c == 0x2028 || c == 0x2029 || (c in 0xD800..0xDFFF)) {
+                    if (c <= 0xFF) sb.append("\\x").append(String.format("%02x", c)) else sb.append("\\u").append(String.format("%04x", c))
+                } else sb.appendCodePoint(c)
+                i += n
+            }
+            sb.toString()
+        }
         R.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
         fun setLI(o: JSObject, v: Double) { if (!o.set("lastIndex", v, o)) throw typeError("Cannot assign to read only property 'lastIndex' of object '[object RegExp]'") }
         fun re(t: Any?): JSRegExp = t as? JSRegExp ?: throw typeError("RegExp method called on incompatible receiver ${objectLabel(t)}")

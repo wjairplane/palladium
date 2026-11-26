@@ -441,6 +441,118 @@ object TypedArrays {
             proto.defineData("BYTES_PER_ELEMENT", kind.size.toDouble(), 0)
         }
 
+        // ------------------------------------------------------------ Uint8Array base64 / hex (ES2026)
+        run {
+            val u8 = ctors[TAKind.Uint8]!!; val u8proto = protos[TAKind.Uint8]!!
+            val B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            fun optObj(o: Any?): JSObject? { if (o === Undefined) return null; if (o !is JSObject) throw typeError("options must be an object"); return o }
+            fun alphabetOf(o: JSObject?): String { val v = o?.get("alphabet", o) ?: Undefined; if (v === Undefined) return "base64"; if (v !is String || (v != "base64" && v != "base64url")) throw typeError("Invalid alphabet"); return v }
+            fun lastChunkOf(o: JSObject?): String { val v = o?.get("lastChunkHandling", o) ?: Undefined; if (v === Undefined) return "loose"; if (v !is String || (v != "loose" && v != "strict" && v != "stop-before-partial")) throw typeError("Invalid lastChunkHandling"); return v }
+            class Dec(val read: Int, val bytes: ArrayList<Int>, val error: String?)
+            fun isWs(c: Char) = c == ' ' || c == '\t' || c == '\n' || c == '\u000C' || c == '\r'
+            fun decodeChunk(chunk: IntArray, n: Int, strict: Boolean, out: ArrayList<Int>): Boolean {
+                val c0 = chunk[0]; val c1 = chunk[1]
+                if (n == 2) { if (strict && (c1 and 0xF) != 0) return false; out.add(((c0 shl 2) or (c1 shr 4)) and 0xFF); return true }
+                val c2 = chunk[2]
+                if (n == 3) { if (strict && (c2 and 0x3) != 0) return false; out.add(((c0 shl 2) or (c1 shr 4)) and 0xFF); out.add(((c1 shl 4) or (c2 shr 2)) and 0xFF); return true }
+                val c3 = chunk[3]
+                out.add(((c0 shl 2) or (c1 shr 4)) and 0xFF); out.add(((c1 shl 4) or (c2 shr 2)) and 0xFF); out.add(((c2 shl 6) or c3) and 0xFF); return true
+            }
+            fun fromBase64(str: String, alphabet: String, lastChunk: String, maxLength: Int): Dec {
+                val out = ArrayList<Int>()
+                if (maxLength == 0) return Dec(0, out, null)
+                var read = 0; var idx = 0; val chunk = IntArray(4); var cl = 0; val n = str.length
+                fun skip(i0: Int): Int { var i = i0; while (i < n && isWs(str[i])) i++; return i }
+                while (true) {
+                    idx = skip(idx)
+                    if (idx == n) {
+                        if (cl > 0) {
+                            if (lastChunk == "stop-before-partial") return Dec(read, out, null)
+                            if (lastChunk == "loose") { if (cl == 1) return Dec(read, out, "bad"); decodeChunk(chunk, cl, false, out) } else return Dec(read, out, "bad")
+                        }
+                        return Dec(n, out, null)
+                    }
+                    var ch = str[idx]; idx++
+                    if (ch == '=') {
+                        if (cl < 2) return Dec(read, out, "bad")
+                        idx = skip(idx)
+                        if (cl == 2) {
+                            if (idx == n) { return if (lastChunk == "stop-before-partial") Dec(read, out, null) else Dec(read, out, "bad") }
+                            if (str[idx] == '=') idx = skip(idx + 1)
+                        }
+                        if (idx < n) return Dec(read, out, "bad")
+                        if (!decodeChunk(chunk, cl, lastChunk == "strict", out)) return Dec(read, out, "bad")
+                        return Dec(n, out, null)
+                    }
+                    if (alphabet == "base64url") { if (ch == '+' || ch == '/') return Dec(read, out, "bad"); if (ch == '-') ch = '+' else if (ch == '_') ch = '/' }
+                    val v = B64.indexOf(ch); if (v < 0) return Dec(read, out, "bad")
+                    val remaining = maxLength - out.size
+                    if ((remaining == 1 && cl == 2) || (remaining == 2 && cl == 3)) return Dec(read, out, null)
+                    chunk[cl++] = v
+                    if (cl == 4) { decodeChunk(chunk, 4, false, out); cl = 0; read = idx; if (out.size == maxLength) return Dec(read, out, null) }
+                }
+            }
+            fun fromHex(str: String, maxLength: Int): Dec {
+                val out = ArrayList<Int>(); var read = 0
+                if (str.length % 2 != 0) return Dec(0, out, "bad")
+                while (read < str.length && out.size < maxLength) {
+                    val a = Character.digit(str[read], 16); val b = Character.digit(str[read + 1], 16)
+                    if (a < 0 || b < 0 || str[read] > 'f' || str[read + 1] > 'f') return Dec(read, out, "bad")
+                    out.add(a * 16 + b); read += 2
+                }
+                return Dec(read, out, null)
+            }
+            fun result(bytes: List<Int>, read: Int?): JSTypedArray {
+                val ta = allocate(TAKind.Uint8, u8proto, bytes.size); for ((i, b) in bytes.withIndex()) ta.write(i, b.toDouble()); return ta
+            }
+            method(u8, "fromBase64", 1) { _, a, _ ->
+                val str = a.arg(0) as? String ?: throw typeError("Uint8Array.fromBase64 requires a string")
+                val o = optObj(a.arg(1)); val alpha = alphabetOf(o); val lc = lastChunkOf(o)
+                val d = fromBase64(str, alpha, lc, Int.MAX_VALUE)
+                if (d.error != null) throw syntaxError("Invalid base64 string")
+                result(d.bytes, null)
+            }
+            method(u8, "fromHex", 1) { _, a, _ ->
+                val str = a.arg(0) as? String ?: throw typeError("Uint8Array.fromHex requires a string")
+                val d = fromHex(str, Int.MAX_VALUE)
+                if (d.error != null) throw syntaxError("Invalid hex string")
+                result(d.bytes, null)
+            }
+            fun thisU8(t: Any?): JSTypedArray { val ta = t as? JSTypedArray; if (ta == null || ta.kind != TAKind.Uint8) throw typeError("this is not a Uint8Array"); return ta }
+            fun setResult(ta: JSTypedArray, d: Dec, what: String): Any? {
+                if (ta.outOfBounds) throw typeError("Cannot perform on a detached ArrayBuffer")
+                for ((i, b) in d.bytes.withIndex()) ta.write(i, b.toDouble())
+                if (d.error != null) throw syntaxError("Invalid $what string")
+                val o = JSObject(objectProto); o.defineData("read", d.read.toDouble(), PWEC); o.defineData("written", d.bytes.size.toDouble(), PWEC); return o
+            }
+            method(u8proto, "setFromBase64", 1) { t, a, _ ->
+                val ta = thisU8(t); val str = a.arg(0) as? String ?: throw typeError("setFromBase64 requires a string")
+                val o = optObj(a.arg(1)); val alpha = alphabetOf(o); val lc = lastChunkOf(o)
+                if (ta.outOfBounds) throw typeError("Cannot perform on a detached ArrayBuffer")
+                setResult(ta, fromBase64(str, alpha, lc, ta.length), "base64")
+            }
+            method(u8proto, "setFromHex", 1) { t, a, _ ->
+                val ta = thisU8(t); val str = a.arg(0) as? String ?: throw typeError("setFromHex requires a string")
+                if (ta.outOfBounds) throw typeError("Cannot perform on a detached ArrayBuffer")
+                setResult(ta, fromHex(str, ta.length), "hex")
+            }
+            method(u8proto, "toBase64", 0) { t, a, _ ->
+                val ta = thisU8(t); val o = optObj(a.arg(0)); val alpha = alphabetOf(o)
+                val omit = JS.toBoolean(o?.get("omitPadding", o) ?: Undefined)
+                if (ta.outOfBounds) throw typeError("Cannot perform on a detached ArrayBuffer")
+                val bytes = ByteArray(ta.length) { (ta.read(it) as Double).toInt().toByte() }
+                var enc = java.util.Base64.getEncoder().encodeToString(bytes)
+                if (alpha == "base64url") enc = enc.replace('+', '-').replace('/', '_')
+                if (omit) enc = enc.trimEnd('=')
+                enc
+            }
+            method(u8proto, "toHex", 0) { t, _, _ ->
+                val ta = thisU8(t); if (ta.outOfBounds) throw typeError("Cannot perform on a detached ArrayBuffer")
+                val sb = StringBuilder(); for (i in 0 until ta.length) { val b = (ta.read(i) as Double).toInt(); sb.append("0123456789abcdef"[b shr 4]).append("0123456789abcdef"[b and 15]) }
+                sb.toString()
+            }
+        }
+
         // ------------------------------------------------------------ DataView
         val dvProto = JSObject(objectProto)
         ctor("DataView", 1, dvProto) { _, a, nt ->

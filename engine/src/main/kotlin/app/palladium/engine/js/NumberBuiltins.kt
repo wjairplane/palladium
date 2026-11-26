@@ -70,6 +70,20 @@ object NumberBuiltins {
         method(M, "imul", 2) { _, a, _ -> (JS.toInt32(a.arg(0)) * JS.toInt32(a.arg(1))).toDouble() }
         method(M, "max", 2) { _, a, _ -> var m = Double.NEGATIVE_INFINITY; var nan = false; for (v in a) { val d = JS.toNumber(v); if (d.isNaN()) nan = true else if (d > m || (d == 0.0 && m == 0.0 && 1 / m < 0)) m = d }; if (nan) Double.NaN else m }
         method(M, "min", 2) { _, a, _ -> var m = Double.POSITIVE_INFINITY; var nan = false; for (v in a) { val d = JS.toNumber(v); if (d.isNaN()) nan = true else if (d < m || (d == 0.0 && m == 0.0 && 1 / d < 0)) m = d }; if (nan) Double.NaN else m }
+        method(M, "sumPrecise", 1) { _, a, _ ->
+            val src = a.arg(0); if (JS.isNullish(src)) throw typeError("${JS.toStringSafe(src)} is not iterable")
+            var sum = java.math.BigDecimal.ZERO; var posInf = false; var negInf = false; var nan = false; var count = 0; var allNegZero = true
+            vm.iterate(src) { v ->
+                if (v !is Double) throw typeError("Math.sumPrecise: ${JS.toStringSafe(v)} is not a number")
+                count++
+                if (v.isNaN()) nan = true else if (v == Double.POSITIVE_INFINITY) posInf = true else if (v == Double.NEGATIVE_INFINITY) negInf = true
+                else { if (!(v == 0.0 && 1 / v < 0)) allNegZero = false; sum = sum.add(java.math.BigDecimal(v)) }
+                if (v != 0.0 || 1 / v > 0) allNegZero = allNegZero && (v.isNaN() || v.isInfinite()).not() && false
+                true
+            }
+            if (nan || (posInf && negInf)) Double.NaN else if (posInf) Double.POSITIVE_INFINITY else if (negInf) Double.NEGATIVE_INFINITY
+            else if (count == 0) -0.0 else if (sum.signum() == 0) (if (allNegZero) -0.0 else 0.0) else sum.toDouble()
+        }
         method(M, "hypot", 2) { _, a, _ -> var s = 0.0; var inf = false; var nan = false; for (v in a) { val d = JS.toNumber(v); if (d.isInfinite()) inf = true; if (d.isNaN()) nan = true; s += d * d }; if (inf) Double.POSITIVE_INFINITY else if (nan) Double.NaN else sqrt(s) }
         val rnd = java.util.Random()
         method(M, "random", 0) { _, _, _ -> rnd.nextDouble() }
