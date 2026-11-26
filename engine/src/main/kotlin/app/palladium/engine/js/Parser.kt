@@ -70,25 +70,31 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     }
     /** Redeclaration early errors of one statement list: duplicate lexical names, a lexical name that is also a var name. [funcTop]: a function or script body, where function declarations count as vars. */
     private fun checkStatementList(body: List<Node>, funcTop: Boolean, at: Node? = null) {
-        val lex = HashMap<String, Boolean>()   // name -> plain function declaration
-        val vars = ArrayList<String>()
+        var lex: HashMap<String, Boolean>? = null   // name -> plain function declaration; made when the list declares anything lexical
         fun dup(name: String, n: Node): Nothing = throw SyntaxErrorEx("Identifier '$name' has already been declared", n.line, n.col)
+        var topFuncs: ArrayList<String>? = null
         for (st in body) {
             var n = st; while (n is Labeled) n = n.body
             when (n) {
                 is VarDecl -> if (n.kind != "var") {
                     val names = ArrayList<String>(); n.decls.forEach { boundNames(it.target, names) }
-                    for (nm in names) { if (nm == "let") throw SyntaxErrorEx("let is disallowed as a lexically bound name", n.line, n.col); if (lex.containsKey(nm)) dup(nm, n); lex[nm] = false }
-                } else varNamesOf(n, vars)
-                is ClassDecl -> { val nm = n.cls.name; if (nm != null) { if (lex.containsKey(nm)) dup(nm, n); lex[nm] = false } }
-                is FuncDecl -> { val nm = n.fn.name; if (nm != null) { if (funcTop) vars.add(nm) else {
+                    val m = lex ?: HashMap<String, Boolean>().also { lex = it }
+                    for (nm in names) { if (nm == "let") throw SyntaxErrorEx("let is disallowed as a lexically bound name", n.line, n.col); if (m.containsKey(nm)) dup(nm, n); m[nm] = false }
+                }
+                is ClassDecl -> { val nm = n.cls.name; if (nm != null) { val m = lex ?: HashMap<String, Boolean>().also { lex = it }; if (m.containsKey(nm)) dup(nm, n); m[nm] = false } }
+                is FuncDecl -> { val nm = n.fn.name; if (nm != null) { if (funcTop) (topFuncs ?: ArrayList<String>().also { topFuncs = it }).add(nm) else {
+                    val m = lex ?: HashMap<String, Boolean>().also { lex = it }
                     val plain = !n.fn.isAsync && !n.fn.isGenerator
-                    if (lex.containsKey(nm) && !(lex[nm] == true && plain && !strict)) dup(nm, n)
-                    lex[nm] = plain } } }
-                else -> varNamesOf(n, vars)
+                    if (m.containsKey(nm) && !(m[nm] == true && plain && !strict)) dup(nm, n)
+                    m[nm] = plain } } }
+                else -> {}
             }
         }
-        for (v in vars) if (lex.containsKey(v)) dup(v, body.first())
+        val m = lex ?: return
+        // a lexical name that is also a var name (a `var` anywhere below, a function at the top of a function body)
+        val vars = ArrayList<String>(); topFuncs?.let { vars.addAll(it) }
+        for (st in body) { var n = st; while (n is Labeled) n = n.body; if (n !is FuncDecl && !(n is VarDecl && n.kind != "var") && n !is ClassDecl) varNamesOf(n, vars) }
+        for (v in vars) if (m.containsKey(v)) dup(v, body.first())
     }
     private fun boundNames(n: Node?, out: MutableList<String>) {
         when (n) {
