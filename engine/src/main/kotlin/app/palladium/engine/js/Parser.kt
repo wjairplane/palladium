@@ -17,6 +17,84 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     /** A module used top-level `await` (or `for await`): a loader that can't wait for modules must not run it. */
     var topLevelAwait = false; private set
     private var inClassField = false
+    private var inStaticBlock = false
+
+    /** Early errors for an identifier used as a reference or binding: reserved words (also written with escapes), `yield` and `await` where they are keywords. */
+    private fun checkIdent(t: Token) {
+        if (t.type != T.IDENT) return
+        val n = t.value
+        if (t.escaped && n in ESC_RESERVED) error("Keyword must not contain escaped characters", t)
+        if (n == "yield") { if (inGenerator || strict) error("Unexpected identifier 'yield'", t) }
+        else if (n == "await") { if (inAsync || inStaticBlock || isModule) error("Unexpected reserved word", t) }
+        else if (strict && n in STRICT_RESERVED) error("Unexpected strict mode reserved word", t)
+    }
+    private var loopDepth = 0
+    private var switchDepth = 0
+    private val loopLabels = HashSet<String>()
+
+    private fun varNamesOf(n: Node?, out: MutableList<String>, forOf: MutableList<String>? = null) {
+        when (n) {
+            is VarDecl -> if (n.kind == "var") n.decls.forEach { boundNames(it.target, out) }
+            is If -> { varNamesOf(n.cons, out, forOf); varNamesOf(n.alt, out, forOf) }
+            is For -> { varNamesOf(n.init, out, forOf); varNamesOf(n.body, out, forOf) }
+            is ForIn -> { varNamesOf(n.left, out, forOf); varNamesOf(n.body, out, forOf) }
+            is ForOf -> { val before = out.size; varNamesOf(n.left, out, forOf); if (forOf != null && n.left is VarDecl) forOf.addAll(out.subList(before, out.size)); varNamesOf(n.body, out, forOf) }
+            is While -> varNamesOf(n.body, out, forOf)
+            is DoWhile -> varNamesOf(n.body, out, forOf)
+            is Labeled -> varNamesOf(n.body, out, forOf)
+            is With -> varNamesOf(n.body, out, forOf)
+            is Try -> { varNamesOf(n.block, out, forOf); varNamesOf(n.handler, out, forOf); varNamesOf(n.finalizer, out, forOf) }
+            is Switch -> n.cases.forEach { c -> c.body.forEach { varNamesOf(it, out, forOf) } }
+            is Block -> n.body.forEach { varNamesOf(it, out, forOf) }
+            else -> {}
+        }
+    }
+    /** let/const/class names declared directly in a statement list. */
+    private fun lexicalNamesOf(body: List<Node>): List<String> {
+        val out = ArrayList<String>()
+        for (st in body) { var n = st; while (n is Labeled) n = n.body; if (n is VarDecl && n.kind != "var") n.decls.forEach { boundNames(it.target, out) } else if (n is ClassDecl) n.cls.name?.let { out.add(it) } }
+        return out
+    }
+    /** Redeclaration early errors of one statement list: duplicate lexical names, a lexical name that is also a var name. [funcTop]: a function or script body, where function declarations count as vars. */
+    private fun checkStatementList(body: List<Node>, funcTop: Boolean, at: Node? = null) {
+        val lex = HashMap<String, Boolean>()   // name -> plain function declaration
+        val vars = ArrayList<String>()
+        fun dup(name: String, n: Node): Nothing = throw SyntaxErrorEx("Identifier '$name' has already been declared", n.line, n.col)
+        for (st in body) {
+            var n = st; while (n is Labeled) n = n.body
+            when (n) {
+                is VarDecl -> if (n.kind != "var") {
+                    val names = ArrayList<String>(); n.decls.forEach { boundNames(it.target, names) }
+                    for (nm in names) { if (nm == "let") throw SyntaxErrorEx("let is disallowed as a lexically bound name", n.line, n.col); if (lex.containsKey(nm)) dup(nm, n); lex[nm] = false }
+                } else varNamesOf(n, vars)
+                is ClassDecl -> { val nm = n.cls.name; if (nm != null) { if (lex.containsKey(nm)) dup(nm, n); lex[nm] = false } }
+                is FuncDecl -> { val nm = n.fn.name; if (nm != null) { if (funcTop) vars.add(nm) else {
+                    val plain = !n.fn.isAsync && !n.fn.isGenerator
+                    if (lex.containsKey(nm) && !(lex[nm] == true && plain && !strict)) dup(nm, n)
+                    lex[nm] = plain } } }
+                else -> varNamesOf(n, vars)
+            }
+        }
+        for (v in vars) if (lex.containsKey(v)) dup(v, body.first())
+    }
+    private fun boundNames(n: Node?, out: MutableList<String>) {
+        when (n) {
+            is Ident -> out.add(n.name)
+            is AssignPattern -> boundNames(n.target, out)
+            is Spread -> boundNames(n.arg, out)
+            is ArrayPattern -> { n.elements.forEach { boundNames(it, out) }; boundNames(n.rest, out) }
+            is ObjectPattern -> { n.props.forEach { boundNames(it.value, out) }; boundNames(n.rest, out) }
+            else -> {}
+        }
+    }
+    /** Early errors of a parameter list once its body is known: duplicates, strict-only names, "use strict" with a non-simple list. */
+    private fun checkParams(params: List<Node>, bodyStrict: Boolean, isStrict: Boolean, noDuplicates: Boolean, at: Token) {
+        val simple = params.all { it is Ident }
+        if (bodyStrict && !simple) error("Illegal 'use strict' directive in function with non-simple parameter list", at)
+        val names = ArrayList<String>(); for (p in params) boundNames(p, names)
+        if (isStrict || !simple || noDuplicates) { val seen = HashSet<String>(); for (n in names) if (!seen.add(n)) error("Duplicate parameter name not allowed in this context", at) }
+        if (isStrict) for (n in names) if (n == "eval" || n == "arguments" || n in STRICT_RESERVED) error("Unexpected eval or arguments in strict mode", at)
+    }
     private val labels = ArrayList<String>()
     private var funcStack = ArrayList<FuncNode?>()
 
@@ -73,6 +151,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             } else directives = false
             body.add(if (isModule) moduleItem() else statementListItem())
         }
+        checkStatementList(body, !isModule)
         return at(Program(body, isModule, strict, src), t).also { if (isModule) { it.topLevelAwait = topLevelAwait } }
     }
     private fun peekIsDirectiveEnd() = true
@@ -211,6 +290,9 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                 "break", "continue" -> {
                     val isBreak = cur.value == "break"; advance()
                     val label = if (cur.type == T.IDENT && !cur.nlBefore) advance().value else null
+                    if (label != null) { if (label !in labels) error("Undefined label '$label'", prev!!); if (!isBreak && label !in loopLabels) error("Illegal continue statement: '$label' does not denote an iteration statement", prev!!) }
+                    else if (isBreak && loopDepth == 0 && switchDepth == 0) error("Illegal break statement", t)
+                    else if (!isBreak && loopDepth == 0) error("Illegal continue statement: no surrounding iteration statement", t)
                     semi()
                     return at(if (isBreak) Break(label) else Continue(label), t)
                 }
@@ -219,21 +301,26 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                 "switch" -> return switchStatement()
                 "debugger" -> { advance(); semi(); return at(Debugger(), t) }
                 "with" -> { if (strict) error("Strict mode code may not include a with statement"); advance(); expect("("); val o = expression(); expect(")"); val b = statement(); return at(With(o, b), t) }
-                "function" -> return functionDecl()
+                "function" -> error(if (strict) "In strict mode code, functions can only be declared at top level or inside a block." else "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.")
                 "import" -> if (!(peek().type == T.PUNCT && (peek().value == "(" || peek().value == "."))) error("Cannot use import statement outside a module")
-                "class" -> return classDecl()
-                "const" -> { val d = varDecl("const", true); semi(); return d }
+                "class" -> unexpected()
+                "const" -> unexpected()
             }
             T.IDENT -> {
                 if (peek().type == T.PUNCT && peek().value == ":" && !(cur.value == "yield" && inGenerator) && !(cur.value == "await" && inAsync)) {
+                    val labTok = cur
+                    checkIdent(cur)
                     val label = advance().value; advance()
+                    if (label in labels) error("Label '$label' has already been declared", labTok)
                     labels.add(label)
-                    val body = if (isK("function")) functionDecl() else statement()
-                    labels.removeAt(labels.size - 1)
+                    val loopy = isK("for") || isK("while") || isK("do") || (cur.type == T.IDENT && peek().type == T.PUNCT && peek().value == ":")
+                    val addedLoop = loopy && loopLabels.add(label)
+                    val body = if (isK("function")) { if (strict) error("In strict mode code, functions can only be declared at top level or inside a block."); if (peek().type == T.PUNCT && peek().value == "*") error("Generators can only be declared at the top level or inside a block."); functionDecl() } else statement()
+                    labels.removeAt(labels.size - 1); if (addedLoop) loopLabels.remove(label)
                     return at(Labeled(label, body), t)
                 }
-                if (isLetDecl()) { val d = varDecl("let", true); semi(); return d }
-                if (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore) return functionDecl()
+                if (isLetDecl() && (peek().value == "[" || !peek().nlBefore)) error("Lexical declaration cannot appear in a single-statement context")
+                if (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore) error("Async functions can only be declared at the top level or inside a block.")
             }
             else -> {}
         }
@@ -241,14 +328,15 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         semi()
         return at(ExprStmt(e), t)
     }
-    private fun subStatement(): Node = if (isK("function") && !strict) functionDecl() else statement()
-    private fun loopBody(): Node = statement()
+    private fun subStatement(): Node = if (isK("function") && !strict) { if (peek().type == T.PUNCT && peek().value == "*") error("Generators can only be declared at the top level or inside a block."); functionDecl() } else statement()
+    private fun loopBody(): Node { loopDepth++; try { return statement() } finally { loopDepth-- } }
 
     private fun block(): Block {
         val t = expect("{")
         val body = ArrayList<Node>()
         while (!isP("}")) { if (cur.type == T.EOF) error("Unexpected end of input"); body.add(statementListItem()) }
         advance()
+        checkStatementList(body, false)
         return at(Block(body), t)
     }
 
@@ -278,7 +366,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val t = cur
         if (cur.type == T.IDENT) {
             if (strict && (cur.value == "eval" || cur.value == "arguments")) error("Unexpected eval or arguments in strict mode")
-            if (strict && cur.value in STRICT_RESERVED) error("Unexpected strict mode reserved word")
+            checkIdent(cur)
             val n = advance().value; return at(Ident(n), t)
         }
         if (cur.type == T.KEYWORD && cur.value in SET_PARSER_1 ) return at(Ident(advance().value), t)
@@ -391,6 +479,12 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         if (eat("catch")) {
             if (eat("(")) { param = bindingTarget(); expect(")") }
             handler = block()
+            if (param != null) {
+                val ps = ArrayList<String>(); boundNames(param, ps)
+                for (l in lexicalNamesOf(handler.body)) if (l in ps) throw SyntaxErrorEx("Identifier '$l' has already been declared", handler.line, handler.col)
+                val vs = ArrayList<String>(); val fo = ArrayList<String>(); handler.body.forEach { varNamesOf(it, vs, fo) }
+                if (param !is Ident) { for (v in vs) if (v in ps) throw SyntaxErrorEx("Identifier '$v' has already been declared", handler.line, handler.col) }
+            }
         }
         if (eat("finally")) fin = block()
         if (handler == null && fin == null) error("Missing catch or finally after try")
@@ -401,15 +495,17 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val t = advance()
         expect("("); val d = expression(); expect(")"); expect("{")
         val cases = ArrayList<SwitchCase>()
-        while (!isP("}")) {
+        switchDepth++
+        try { while (!isP("}")) {
             val ct = cur
             val test = if (eat("default")) null else { expect("case"); expression() }
             expect(":")
             val body = ArrayList<Node>()
             while (!isP("}") && !isK("case") && !isK("default")) body.add(statementListItem())
             cases.add(at(SwitchCase(test, body), ct))
-        }
+        } } finally { switchDepth-- }
         advance()
+        checkStatementList(cases.flatMap { it.body }, false)
         return at(Switch(d, cases), t)
     }
 
@@ -428,13 +524,16 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     private fun functionRest(t: Token, name: String?, isAsync: Boolean, isGen: Boolean, isArrow: Boolean, kind: String): FuncNode {
         val savedGen = inGenerator; val savedAsync = inAsync; val savedFn = inFunction; val savedStrict = strict; val savedLabels = ArrayList(labels); val savedField = inClassField
         inGenerator = isGen; inAsync = isAsync; inFunction = true; labels.clear(); inClassField = false; val savedTop = atTop; atTop = false
+        val savedStatic = inStaticBlock; inStaticBlock = false
+        val savedLoop = loopDepth; val savedSw = switchDepth; val savedLL = HashSet(loopLabels); loopDepth = 0; switchDepth = 0; loopLabels.clear()
         expect("(")
         val params = formalParams()
         val (body, st) = functionBody()
-        if ((st || strict) || kind != "normal") {
-            val seen = HashSet<String>()
-            for (p in params) if (p is Ident && !seen.add(p.name)) error("Duplicate parameter name not allowed in this context", t)
-        }
+        checkParams(params, st, st || strict, kind != "normal", t)
+        run { val ps = ArrayList<String>(); for (pp in params) boundNames(pp, ps); if (ps.isNotEmpty()) for (l in lexicalNamesOf(body)) if (l in ps) throw SyntaxErrorEx("Identifier '$l' has already been declared", t.line, t.col) }
+        if ((st || strict) && kind == "normal" && (name == "eval" || name == "arguments")) error("Unexpected eval or arguments in strict mode", t)
+        inStaticBlock = savedStatic
+        loopDepth = savedLoop; switchDepth = savedSw; loopLabels.clear(); loopLabels.addAll(savedLL)
         val fn = FuncNode(name, params, body, null, isArrow, isAsync, isGen, st || strict, kind)
         fn.srcStart = t.start; fn.srcEnd = prev!!.end
         inGenerator = savedGen; inAsync = savedAsync; inFunction = savedFn; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); inClassField = savedField; atTop = savedTop
@@ -467,6 +566,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             body.add(statementListItem())
         }
         advance()
+        checkStatementList(body, true)
         return body to st
     }
 
@@ -505,10 +605,13 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             if (isP("{")) {
                 // static initialization block
                 val bt = cur
-                val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator
-                inFunction = true; inAsync = false; inGenerator = false; val savedTop = atTop; atTop = false
+                val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator; val savedStatic = inStaticBlock
+                inFunction = true; inAsync = false; inGenerator = false; inStaticBlock = true; val savedTop = atTop; atTop = false
+                val savedLabels = ArrayList(labels); labels.clear()
+                val savedLoop = loopDepth; val savedSw = switchDepth; val savedLL = HashSet(loopLabels); loopDepth = 0; switchDepth = 0; loopLabels.clear()
                 val (body, _) = functionBody()
-                inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop
+                labels.addAll(savedLabels); loopDepth = savedLoop; switchDepth = savedSw; loopLabels.addAll(savedLL)
+                inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop; inStaticBlock = savedStatic
                 val fn = at(FuncNode("static", emptyList(), body, null, false, false, false, true, "method"), bt)
                 return at(ClassMember("static-block", at(StrLit(""), bt), false, true, at(FuncExpr(fn), bt), false), t)
             }
@@ -658,20 +761,27 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
 
     private fun arrowRest(t: Token, params: List<Node>, isAsync: Boolean): Node {
         expect("=>")
+        val arrowTok = prev!!
         val savedGen = inGenerator; val savedAsync = inAsync; val savedStrict = strict; val savedLabels = ArrayList(labels)
         inGenerator = false; inAsync = isAsync; labels.clear(); val savedTop = atTop; atTop = false
+        val savedStatic = inStaticBlock; inStaticBlock = false
+        val savedLoop = loopDepth; val savedSw = switchDepth; val savedLL = HashSet(loopLabels); loopDepth = 0; switchDepth = 0; loopLabels.clear()
         val fn: FuncNode
         if (isP("{")) {
             val savedFn = inFunction; inFunction = true
             val (body, st) = functionBody()
             inFunction = savedFn
+            checkParams(params, st, st || strict, true, arrowTok)
+            run { val ps = ArrayList<String>(); for (pp in params) boundNames(pp, ps); if (ps.isNotEmpty()) for (l in lexicalNamesOf(body)) if (l in ps) throw SyntaxErrorEx("Identifier '$l' has already been declared", arrowTok.line, arrowTok.col) }
             fn = FuncNode(null, params, body, null, true, isAsync, false, st || strict, "normal")
         } else {
+            checkParams(params, false, strict, true, arrowTok)
             val e = assignment(!noIn)
             fn = FuncNode(null, params, listOf(at(Return(e), t)), e, true, isAsync, false, strict, "normal")
         }
         fn.srcStart = t.start; fn.srcEnd = prev!!.end
-        inGenerator = savedGen; inAsync = savedAsync; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); atTop = savedTop
+        inGenerator = savedGen; inAsync = savedAsync; strict = savedStrict; labels.clear(); labels.addAll(savedLabels); atTop = savedTop; inStaticBlock = savedStatic
+        loopDepth = savedLoop; switchDepth = savedSw; loopLabels.clear(); loopLabels.addAll(savedLL)
         return at(FuncExpr(at(fn, t)), t)
     }
 
@@ -735,6 +845,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             val arg = unary()
             if (isP("**")) error("Unary operator used immediately before exponentiation expression")
             if (op == "delete" && strict && arg is Ident) error("Delete of an unqualified identifier in strict mode.", t)
+            if (op == "delete") { val m = if (arg is OptChain) arg.expr else arg; if (m is Member && m.prop is PrivateName) error("Private fields can not be deleted", t) }
             return at(Unary(op, arg), t)
         }
         if (inAsync && (isId("await") || isK("await"))) {
@@ -860,6 +971,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                     expect(")")
                     return CoverParens(items, t, true, rest).also { it.line = t.line }
                 }
+                checkIdent(t)
                 advance()
                 if (t.value == "arguments") funcStack.lastOrNull()?.usesArguments = true
                 return at(Ident(t.value), t)
@@ -988,6 +1100,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
 }
 
 // sets the hot paths test against, built once
+private val ESC_RESERVED = setOf("break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "null", "true", "false", "enum")
 private val SET_PARSER_1 = setOf("yield", "await")
 private val STRICT_RESERVED = setOf("implements", "interface", "let", "package", "private", "protected", "public", "static", "yield")
 private val SET_PARSER_2 = setOf("=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??=")

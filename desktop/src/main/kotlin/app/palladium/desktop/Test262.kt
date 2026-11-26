@@ -240,12 +240,13 @@ object Test262 {
         } else "threw " + JS.toStringSafe(v)
     } catch (e: Throwable) { "threw (unprintable)" }
 
-    private class Env(val prints: ArrayList<String>, val timeoutMs: Long) {
+    private class Env(val prints: ArrayList<String>, val timeoutMs: Long, val baseUrl: String) {
         val errors = ArrayList<Any?>()
         fun newRealm(): Realm {
             val r = Realm()
             r.errorReporter = { errors.add(it) }
             r.setBudget(timeoutMs)
+            SyncModuleLoader(r) { u -> try { File(java.net.URI(u)).readText() } catch (e: Exception) { null } }
             r.method(r.global, "print", 1) { _, a, _ -> prints.add(a.joinToString(" ") { JS.toStringSafe(it) }); Undefined }
             install262(r)
             return r
@@ -255,7 +256,7 @@ object Test262 {
             r.global.defineData("\$262", o, PWC)
             o.defineData("global", r.global, PWC)
             r.method(o, "gc", 0) { _, _, _ -> Undefined }
-            r.method(o, "evalScript", 1) { _, a, _ -> r.evalScript(JS.toStringSafe(a.getOrNull(0)), "evalScript") }
+            r.method(o, "evalScript", 1) { _, a, _ -> r.evalScript(JS.toStringSafe(a.getOrNull(0)), baseUrl) }
             r.method(o, "detachArrayBuffer", 1) { _, a, _ ->
                 val b = a.getOrNull(0) as? JSArrayBuffer ?: throw r.typeError("not an ArrayBuffer")
                 b.data = ByteArray(0); b.detached = true; JSNull
@@ -284,7 +285,7 @@ object Test262 {
 
     private fun runOne(root: String, file: File, src: String, m: Meta, strict: Boolean, isModule: Boolean, timeoutMs: Long): String {
         val prints = ArrayList<String>()
-        val env = Env(prints, timeoutMs)
+        val env = Env(prints, timeoutMs, file.absoluteFile.toURI().toString())
         val raw = "raw" in m.flags
         val async = "async" in m.flags
         val negType = m.negType
@@ -304,14 +305,14 @@ object Test262 {
                     if (!isModule) {
                         // harness and test are one script, as the official harness builds them
                         val full = (if (strict) "\"use strict\";\n" else "") + text + "\n" + src
-                        if (negPhase == "parse") realm.checkScriptSyntax(full, file.path) else realm.evalScript(full, file.path)
+                        if (negPhase == "parse") realm.checkScriptSyntax(full, env.baseUrl) else realm.evalScript(full, env.baseUrl)
                     }
                 } else if (!isModule) {
                     val full = (if (strict) "\"use strict\";\n" else "") + src
-                    if (negPhase == "parse") realm.checkScriptSyntax(full, file.path) else realm.evalScript(full, file.path)
+                    if (negPhase == "parse") realm.checkScriptSyntax(full, env.baseUrl) else realm.evalScript(full, env.baseUrl)
                 }
                 if (isModule) {
-                    val loader = SyncModuleLoader(realm) { u -> try { File(java.net.URI(u)).readText() } catch (e: Exception) { null } }
+                    val loader = realm.modules.host as SyncModuleLoader
                     val rec = loader.load(file.absoluteFile.toURI().toString())
                     stage = 1
                     val p = realm.evaluateModule(rec)
