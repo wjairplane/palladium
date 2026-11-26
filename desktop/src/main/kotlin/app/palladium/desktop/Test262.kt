@@ -27,6 +27,8 @@ object Test262 {
         "Intl.DisplayNames", "Intl.ListFormat", "Intl.Segmenter", "Intl.RelativeTimeFormat", "Intl.PluralRules", "Intl.Locale",
         "Intl.DateTimeFormat-fractionalSecondDigits", "Intl.DateTimeFormat-quarter", "Intl.Era-monthcode", "immutable-arraybuffer",
         "canonical-tz", "legacy-regexp", "FinalizationRegistry.prototype.cleanupSome", "cleanupSome", "uncaught-exception-handling",
+        // proposals below stage 4 (not in ES2025/2026): not implemented on purpose
+        "await-dictionary", "joint-iteration", "iterator-chunking", "iterator-includes", "iterator-join", "Iterator.prototype.join", "error-stack-accessor",
     )
     val SKIP_FLAGS = setOf("CanBlockIsFalse", "CanBlockIsTrue")
     val SKIP_DIRS = listOf("intl402/", "staging/", "built-ins/Temporal/", "built-ins/ShadowRealm/", "built-ins/Atomics/", "built-ins/SharedArrayBuffer/",

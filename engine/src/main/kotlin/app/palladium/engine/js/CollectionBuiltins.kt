@@ -106,6 +106,13 @@ object CollectionBuiltins {
         }
         method(mapProto, "get", 1) { t, a, _ -> thisMap(t, "get").table.get(a.arg(0)) }
         method(mapProto, "set", 2) { t, a, _ -> thisMap(t, "set").table.put(a.arg(0), a.arg(1)); t }
+        method(mapProto, "getOrInsert", 2) { t, a, _ -> val m = thisMap(t, "getOrInsert"); val e = m.table.find(a.arg(0)); if (e != null) e.value else { m.table.put(a.arg(0), a.arg(1)); a.arg(1) } }
+        method(mapProto, "getOrInsertComputed", 2) { t, a, _ ->
+            val m = thisMap(t, "getOrInsertComputed"); if (!JS.isCallable(a.arg(1))) throw typeError("${JS.toStringSafe(a.arg(1))} is not a function")
+            val key = a.arg(0).let { if (it is Double && it == 0.0) 0.0 else it }
+            val e = m.table.find(key); if (e != null) return@method e.value
+            val v = call(a.arg(1), Undefined, arrayOf(key)); m.table.put(key, v); v
+        }
         method(mapProto, "has", 1) { t, a, _ -> thisMap(t, "has").table.has(a.arg(0)) }
         method(mapProto, "delete", 1) { t, a, _ -> thisMap(t, "delete").table.remove(a.arg(0)) }
         method(mapProto, "clear", 0) { t, _, _ -> thisMap(t, "clear").table.clear(); Undefined }
@@ -243,6 +250,13 @@ object CollectionBuiltins {
         }
         fun thisWM(t: Any?) = t as? JSWeakMap ?: throw typeError("Method WeakMap.prototype method called on incompatible receiver ${objectLabel(t)}")
         method(wmProto, "get", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (k == null || !canBeHeldWeakly(k)) Undefined else if (m.map.containsKey(k!!)) m.map[k] else Undefined }
+        method(wmProto, "getOrInsert", 2) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key"); if (m.map.containsKey(k!!)) m.map[k] else { m.map[k] = a.arg(1); a.arg(1) } }
+        method(wmProto, "getOrInsertComputed", 2) { t, a, _ ->
+            val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key")
+            if (!JS.isCallable(a.arg(1))) throw typeError("${JS.toStringSafe(a.arg(1))} is not a function")
+            if (m.map.containsKey(k!!)) return@method m.map[k]
+            val v = call(a.arg(1), Undefined, arrayOf(k)); m.map[k] = v; v
+        }
         method(wmProto, "set", 2) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key"); m.map[k!!] = a.arg(1); t }
         method(wmProto, "has", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); canBeHeldWeakly(k) && m.map.containsKey(k!!) }
         method(wmProto, "delete", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); canBeHeldWeakly(k) && m.map.containsKey(k!!).also { if (it) m.map.remove(k) } }

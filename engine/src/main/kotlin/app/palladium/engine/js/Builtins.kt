@@ -285,6 +285,7 @@ object Builtins {
             if (n.isEmpty()) m else if (m.isEmpty()) n else "$n: $m"
         }
         method(E, "captureStackTrace", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) setStack(o, JSException.describe(o)); Undefined }
+        method(E, "isError", 1) { _, a, _ -> a.arg(0) is JSError }
         E.defineData("stackTraceLimit", 10.0, PWEC)
         mk("TypeError", typeErrorProto, E); mk("RangeError", rangeErrorProto, E); mk("ReferenceError", referenceErrorProto, E)
         mk("SyntaxError", syntaxErrorProto, E); mk("EvalError", evalErrorProto, E); mk("URIError", uriErrorProto, E)
