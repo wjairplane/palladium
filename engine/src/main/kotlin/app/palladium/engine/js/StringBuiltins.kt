@@ -67,7 +67,7 @@ object StringBuiltins {
         method(P, "split", 2) { t, a, _ ->
             if (JS.isNullish(t)) throw typeError("String.prototype.split called on null or undefined")
             val sep = a.arg(0)
-            if (!JS.isNullish(sep)) { val sp = vm.getMethod(sep, symSplit); if (sp != null) return@method call(sp, sep, arrayOf(t, a.arg(1))) }
+            if (sep is JSObject) { val sp = vm.getMethod(sep, symSplit); if (sp != null) return@method call(sp, sep, arrayOf(t, a.arg(1))) }
             val s = JS.toString(t)
             val lim = if (a.arg(1) === Undefined) Long.MAX_VALUE else JS.toUint32(a.arg(1))
             val sepStr = JS.toString(sep)
@@ -81,17 +81,18 @@ object StringBuiltins {
         method(P, "replace", 2) { t, a, _ ->
             if (JS.isNullish(t)) throw typeError("String.prototype.replace called on null or undefined")
             val pat = a.arg(0)
-            if (!JS.isNullish(pat)) { val rp = vm.getMethod(pat, symReplace); if (rp != null) return@method call(rp, pat, arrayOf(t, a.arg(1))) }
+            if (pat is JSObject) { val rp = vm.getMethod(pat, symReplace); if (rp != null) return@method call(rp, pat, arrayOf(t, a.arg(1))) }
             val s = JS.toString(t); val p = JS.toString(pat); val rep = a.arg(1)
+            val repStr = if (JS.isCallable(rep)) "" else JS.toString(rep)
             val idx = s.indexOf(p); if (idx < 0) return@method s
-            val replacement = if (JS.isCallable(rep)) JS.toString(call(rep, Undefined, arrayOf(p, idx.toDouble(), s))) else substitution(p, s, idx, emptyList(), null, JS.toString(rep))
+            val replacement = if (JS.isCallable(rep)) JS.toString(call(rep, Undefined, arrayOf(p, idx.toDouble(), s))) else substitution(p, s, idx, emptyList(), null, repStr)
             s.substring(0, idx) + replacement + s.substring(idx + p.length)
         }
         method(P, "replaceAll", 2) { t, a, _ ->
             if (JS.isNullish(t)) throw typeError("String.prototype.replaceAll called on null or undefined")
             val pat = a.arg(0)
-            if (!JS.isNullish(pat)) {
-                if (pat is JSObject && (pat.get(symMatch, pat).let { if (it !== Undefined) JS.toBoolean(it) else pat is JSRegExp })) { val fl = JS.toString(pat.get("flags", pat)); if ('g' !in fl) throw typeError("String.prototype.replaceAll called with a non-global RegExp argument") }
+            if (pat is JSObject) {
+                if ((pat.get(symMatch, pat).let { if (it !== Undefined) JS.toBoolean(it) else pat is JSRegExp })) { val fl = JS.toString(pat.get("flags", pat)); if ('g' !in fl) throw typeError("String.prototype.replaceAll called with a non-global RegExp argument") }
                 val rp = vm.getMethod(pat, symReplace); if (rp != null) return@method call(rp, pat, arrayOf(t, a.arg(1)))
             }
             val s = JS.toString(t); val p = JS.toString(pat); val rep = a.arg(1); val fn = JS.isCallable(rep); val repStr = if (fn) "" else JS.toString(rep)
@@ -105,8 +106,8 @@ object StringBuiltins {
         fun regexCall(t: Any?, a: Array<Any?>, sym: JSSymbol, name: String, flags: String): Any? {
             if (JS.isNullish(t)) throw typeError("String.prototype.$name called on null or undefined")
             val rx = a.arg(0)
-            if (!JS.isNullish(rx)) {
-                if (name == "matchAll" && rx is JSObject && (rx.get(symMatch, rx).let { if (it !== Undefined) JS.toBoolean(it) else rx is JSRegExp })) { val fl = JS.toString(rx.get("flags", rx)); if ('g' !in fl) throw typeError("String.prototype.matchAll called with a non-global RegExp argument") }
+            if (rx is JSObject) {
+                if (name == "matchAll" && (rx.get(symMatch, rx).let { if (it !== Undefined) JS.toBoolean(it) else rx is JSRegExp })) { val fl = JS.toString(rx.get("flags", rx)); if ('g' !in fl) throw typeError("String.prototype.matchAll called with a non-global RegExp argument") }
                 val m = vm.getMethod(rx, sym); if (m != null) return call(m, rx, arrayOf(t))
             }
             val s = JS.toString(t)

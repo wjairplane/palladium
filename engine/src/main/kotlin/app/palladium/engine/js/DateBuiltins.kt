@@ -59,7 +59,7 @@ object DateBuiltins {
     private val days = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
     private val months = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
     private fun p2(v: Double) = v.toInt().toString().padStart(2, '0')
-    private fun yearStr(y: Double) = if (y >= 0) y.toInt().toString().padStart(4, '0') else "-" + (-y).toInt().toString().padStart(6, '0')
+    private fun yearStr(y: Double) = if (y >= 0) y.toInt().toString().padStart(4, '0') else "-" + (-y).toInt().toString().padStart(4, '0')
 
     fun dateString(t: Double): String { val l = localTime(t); return "${days[weekDay(l).toInt()]} ${months[monthFromTime(l).toInt()]} ${p2(dateFromTime(l))} ${yearStr(yearFromTime(l))}" }
     fun timeString(t: Double): String {
@@ -165,9 +165,9 @@ object DateBuiltins {
         method(P, "setTime", 1) { t, a, _ -> val d = dt(t); d.time = timeClip(JS.toNumber(a.arg(0))); d.time }
         fun setter(name: String, local: Boolean, len: Int, f: (Double, List<Double>) -> Double) = method(P, name, len) { t, a, _ ->
             val d = dt(t)
-            val args = a.map { JS.toNumber(it) }
             var tv = d.time
-            if (tv.isNaN() && !name.contains("FullYear")) { return@method Double.NaN }
+            val args = a.map { JS.toNumber(it) }
+            if (tv.isNaN() && !name.contains("FullYear") && name != "setYear") { return@method Double.NaN }
             if (tv.isNaN()) tv = 0.0
             val base = if (local) localTime(tv) else tv
             val nt = f(base, args)

@@ -198,7 +198,26 @@ class Realm {
     fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default), emptyShape)
     fun protoFromCtor(ctor: JSObject, default: JSObject): JSObject {
         val p = ctor.get("prototype", ctor)
-        return if (p is JSObject) p else default
+        if (p is JSObject) return p
+        val other = realmOfFunction(ctor)
+        return if (other != null && other !== this) crossRealmIntrinsic(other, default) else default
+    }
+    /** The realm a function object was made in (a bound function's target's, a proxy's target's); null if it has none. A revoked proxy throws. */
+    fun realmOfFunction(f: JSObject): Realm? = when (f) {
+        is BoundFunction -> realmOfFunction(f.target)
+        is JSProxy -> { val t = f.target ?: throw typeError("Cannot perform operation on a revoked proxy"); realmOfFunction(t) }
+        is JSFunctionBase -> f.realm
+        else -> null
+    }
+    /** What [default] (a prototype of this realm) is in [other]: found through the global constructors that own it. */
+    private fun crossRealmIntrinsic(other: Realm, default: JSObject): JSObject {
+        for (k in global.ownKeys()) {
+            val v = global.getOwnData(k) as? JSObject ?: continue
+            if (v.getOwnData("prototype") === default) return ((other.global.getOwnData(k) as? JSObject)?.getOwnData("prototype") as? JSObject) ?: default
+        }
+        val pairs = listOf(generatorFunctionProto to other.generatorFunctionProto, asyncFunctionProto to other.asyncFunctionProto, asyncGeneratorFunctionProto to other.asyncGeneratorFunctionProto)
+        for ((mine, theirs) in pairs) if (mine === default) return theirs
+        return default
     }
 
     fun wrapPrimitive(v: Any?): JSObject = when (v) {

@@ -84,7 +84,7 @@ object NumberBuiltins {
             }
         }
         fun big(t: Any?): BigInteger = t as? BigInteger ?: (t as? JSBoxed)?.value as? BigInteger ?: throw typeError("BigInt.prototype method requires that 'this' be a BigInt")
-        method(bigintProto, "toString", 0) { t, a, _ -> val radix = if (a.arg(0) === Undefined) 10 else JS.toIntegerOrInfinity(a.arg(0)).toInt(); if (radix < 2 || radix > 36) throw rangeError("toString() radix argument must be between 2 and 36"); big(t).toString(radix) }
+        method(bigintProto, "toString", 0) { t, a, _ -> val bv = big(t); val radix = if (a.arg(0) === Undefined) 10 else JS.toIntegerOrInfinity(a.arg(0)).toInt(); if (radix < 2 || radix > 36) throw rangeError("toString() radix argument must be between 2 and 36"); bv.toString(radix) }
         method(bigintProto, "valueOf", 0) { t, _, _ -> big(t) }
         method(bigintProto, "toLocaleString", 0) { t, _, _ -> java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(big(t)) }
         bigintProto.defineData(symToStringTag, "BigInt", PC)
