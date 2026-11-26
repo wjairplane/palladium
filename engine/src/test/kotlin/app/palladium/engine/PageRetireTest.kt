@@ -120,6 +120,7 @@ class PageRetireTest {
      */
     @Test fun leavingAPageCollectsItsGarbageWithoutHelp() {
         siteA(false); siteB(6000)
+        Memory.resetForTests(); Memory.gcCooldownMs = 0   // the tab's first blank page is retired too: no cooldown from its collection
         val saved = Memory.collectAfterRetireMb; Memory.collectAfterRetireMb = 0
         try {
             val loaded = java.util.concurrent.atomic.AtomicInteger()

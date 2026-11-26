@@ -16,10 +16,15 @@ object Memory {
      * first layout of the next page could run the check).
      */
     const val SOFT = 0.80
-    /** Fraction above which the first blocking collection since the last look also starts a relief (the runtime says it is struggling). */
-    const val BLOCKING_GC_FROM = 0.50
+    /**
+     * Fraction above which a blocking collection since the last look also starts a relief (the runtime says it is struggling). Measured after
+     * the collection, so it needs real pressure: a blocking GC in a heap that is mostly free is no reason to throw caches away.
+     */
+    const val BLOCKING_GC_FROM = 0.70
     const val WATCH_MS = 250L
     private const val MIN_GAP_MS = 5_000L
+    /** No explicit collection starts within this long of the end of the previous one (leaving a page, a relief). */
+    @JvmField @Volatile var gcCooldownMs = 3_000L
     /** Between two reliefs started by the watcher or a layout: if the last one did not help, the next may come sooner than [MIN_GAP_MS] only when nothing was freed. */
     @Volatile private var lastRelief = 0L
 
@@ -54,9 +59,24 @@ object Memory {
      */
     fun collectAfterRetire() {
         if (usedMb() < collectAfterRetireMb) return
-        collections++
-        System.gc()
+        if (collect(gcCooldownMs)) collections++
         note()
+    }
+
+    /** Explicit collections asked for by the engine so far (tests and the log: leaving a page asks for one at most). */
+    @JvmField @Volatile var explicitGcs = 0
+    @Volatile private var lastGcEnd = 0L
+    private val collecting = java.util.concurrent.atomic.AtomicBoolean()
+    /**
+     * The only place that calls `System.gc()`. One at a time and not within [cooldownMs] of the end of the last one: on ART an explicit
+     * collection is a blocking one (about 350 ms at 300 MB) and a page with ten frames used to ask for one per frame, twice (57 blocking GCs,
+     * 19 s). The runtime's blocking-GC counter is read again afterwards, so [watchOnce] doesn't take the engine's own collection for trouble.
+     */
+    private fun collect(cooldownMs: Long = 0L): Boolean {
+        if (cooldownMs > 0 && System.currentTimeMillis() - lastGcEnd < cooldownMs) return false
+        if (!collecting.compareAndSet(false, true)) return false
+        try { explicitGcs++; System.gc() } finally { lastBlocking = blockingGcs(); lastGcEnd = System.currentTimeMillis(); collecting.set(false) }
+        return true
     }
 
     /** Caches that belong to no page: the compiled scripts and the text-pieces cache shared by all pages. */
@@ -100,16 +120,16 @@ object Memory {
      */
     private fun relieveNow(page: Page, trigger: String, pages: List<Page> = listOf(page)): Boolean {
         val now = System.currentTimeMillis()
-        synchronized(this) { if (now - lastRelief < MIN_GAP_MS) return false; lastRelief = now }
+        synchronized(this) { if (now - lastRelief < MIN_GAP_MS || collecting.get()) return false; lastRelief = now }
         val before = heap()
         for (p in pages) p.dropCaches()
-        System.gc()
+        collect()
         note()
         if (underPressure()) {
             page.platform.log("memory: $before ($trigger), after dropping caches and collecting ${heap()}: this page's scripts are stopped")
             for (p in pages) { p.stopScripts(); p.dropCaches() }
-            System.gc()
         } else page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}")
+        lastRelief = System.currentTimeMillis()   // the cooldown counts from the end of the relief, not its start
         lastBlocking = blockingGcs()
         return true
     }
@@ -117,7 +137,7 @@ object Memory {
     /** Tests only: the watcher thread looks at nothing (a test calls [watchOnce] itself). */
     @Volatile internal var watchPaused = false
     /** Tests only: forget the relief time, the blocking-GC baseline and the overrides. */
-    internal fun resetForTests() { lastRelief = 0L; lastBlocking = -1L; usedOverrideMb = null; maxOverrideMb = null; watchPaused = false }
+    internal fun resetForTests() { lastRelief = 0L; lastGcEnd = 0L; gcCooldownMs = 3_000L; lastBlocking = -1L; usedOverrideMb = null; maxOverrideMb = null; watchPaused = false }
     @Volatile private var watcher: Thread? = null
     private fun ensureWatcher() {
         if (watcher?.isAlive == true) return

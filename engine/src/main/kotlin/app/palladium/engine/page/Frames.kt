@@ -282,7 +282,8 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
             if (!renderable || resp.header("content-disposition")?.lowercase()?.startsWith("attachment") == true) { host.platform.log("frames: ${resp.url.take(100)} is not shown in a frame (HTTP ${resp.status}, $mt)"); return }
             refusal(resp)?.let { host.platform.log("frames: ${resp.url.take(100)} refused to be framed ($it)"); return }
             val c = newChild(resp.url, inherit)
-            child = c
+            child = c; inFlight = c
+            if (closed) { c.shutdown() }
             c.onParsed = { if (g == gen.get() && !closed) install(c) }
             c.loadResponse(resp)
             if (g != gen.get() || closed) { if (page !== c) c.release(); child = null; return }
@@ -294,6 +295,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
             if (!host.isCancel(e)) host.platform.log("frames: load failed: ${e.javaClass.simpleName}: ${e.message}")
             child?.let { if (page !== it) it.release() }
         } finally {
+            inFlight = null
             if (g == gen.get()) { loading = false; host.frames.loadingChanged() }
         }
     }
@@ -392,7 +394,10 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     }
 
     // ---- lifetime
-    internal fun markClosed() { closed = true; gen.incrementAndGet() }
+    /** The document being fetched, parsed and scripted on a pool thread right now (not yet [page]). */
+    @Volatile private var inFlight: Page? = null
+    /** Closing stops a document that is still loading at once (its scripts run inside the load, which may take long): not when its load ends. */
+    internal fun markClosed() { closed = true; gen.incrementAndGet(); inFlight?.shutdown() }
     /** The iframe element left the document, or the host page goes: scripts, timers and downloads stop, memory is let go. [retire]: the picture stays (the host is still shown). */
     fun close(retire: Boolean = false) {
         markClosed()

@@ -57,13 +57,13 @@ class MemoryWatchTest {
     @Test fun theFirstBlockingCollectionOfAStrugglingRuntimeStartsARelief() {
         var blocking = 0L
         Profiler.gcStats = { longArrayOf(10, 100, blocking, blocking * 300) }
-        Memory.maxOverrideMb = 512; Memory.usedOverrideMb = 300   // 59%: under the soft limit
+        Memory.maxOverrideMb = 512; Memory.usedOverrideMb = 380   // 74%: over the blocking-GC floor, under the soft limit
         assertFalse(Memory.watchOnce(), "the first look only takes the baseline")
         assertFalse(Memory.watchOnce(), "no blocking collection since")
         blocking = 1
         assertTrue(Memory.watchOnce())
-        assertTrue(logs.any { it.contains("a blocking GC at 300 MB") && it.contains("caches dropped") }, logs.toString())
-        Memory.usedOverrideMb = 100   // a blocking collection in a nearly empty heap is not pressure
+        assertTrue(logs.any { it.contains("a blocking GC at 380 MB") && it.contains("caches dropped") }, logs.toString())
+        Memory.usedOverrideMb = 300   // a blocking collection at 59% is not pressure: nothing is thrown away for it
         blocking = 2
         assertFalse(Memory.watchOnce())
     }

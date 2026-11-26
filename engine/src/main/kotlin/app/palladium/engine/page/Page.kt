@@ -820,6 +820,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
      * and nothing else waits for it). What is left is the document, its render tree and its decoded images: a still picture.
      */
     fun retire() {
+        if (retired) return   // release() after retire(): everything below is done (and one collection per page left is enough)
+        retired = true
         val sr = scripts; scripts = null
         sr?.release("navigating away")
         http.blobs.dropOwner(this)
@@ -829,8 +831,9 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled()
         styleTexts.clear(); styleCache.clear()
         val d = doc
-        Memory.guard(Thread({ try { synchronized(monitor) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown(); ending?.awaitEnd(2000); ending = null; Memory.collectAfterRetire() }, "palladium-release")).also { it.isDaemon = true }.start()
+        Memory.guard(Thread({ try { synchronized(monitor) { d.detachScripts() } } catch (e: Throwable) {}; detached.countDown(); ending?.awaitEnd(2000); ending = null; if (frameContext == null) Memory.collectAfterRetire() }, "palladium-release")).also { it.isDaemon = true }.start()
     }
+    @Volatile private var retired = false
     /** Counts down once [retire]'s detaching walk is over (tests and measurements wait for it). */
     val detached = java.util.concurrent.CountDownLatch(1)
 
