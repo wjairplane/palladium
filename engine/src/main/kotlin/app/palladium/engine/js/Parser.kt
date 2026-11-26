@@ -684,7 +684,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         if (isP("(")) {
             val isCtor = !isStatic && !computed && key is StrLit && key.value == "constructor" && kind == "method"
             val fkind = when { isCtor -> if (derived) "derivedConstructor" else "constructor"; kind == "get" -> "getter"; kind == "set" -> "setter"; else -> "method" }
-            val fn = functionRest(keyTok, (key as? StrLit)?.value ?: (key as? PrivateName)?.let { "#" + it.name }, isAsync, isGen, false, fkind)
+            val fn = functionRest(keyTok, ((key as? StrLit)?.value ?: (key as? PrivateName)?.let { "#" + it.name })?.let { if (kind == "get" || kind == "set") "$kind $it" else it }, isAsync, isGen, false, fkind)
             fn.srcStart = modTok.start
             if (kind == "get" && fn.params.isNotEmpty()) error("Getter must not have any formal parameters.", keyTok)
             if (kind == "set" && (fn.params.size != 1 || fn.params[0] is Spread)) error("Setter must have exactly one formal parameter.", keyTok)
@@ -1117,7 +1117,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             val (key, computed) = propertyKey()
             if (isP("(")) {
                 val fkind = when (kind) { "get" -> "getter"; "set" -> "setter"; else -> "method" }
-                val fn = functionRest(keyTok, (key as? StrLit)?.value, isAsync, isGen, false, fkind)
+                val fn = functionRest(keyTok, (key as? StrLit)?.value?.let { if (kind == "get" || kind == "set") "$kind $it" else it }, isAsync, isGen, false, fkind)
                 fn.srcStart = pt.start   // V8: a method's text starts at its async / * / get / set
                 if (kind == "get" && fn.params.isNotEmpty()) error("Getter must not have any formal parameters.", keyTok)
                 if (kind == "set" && (fn.params.size != 1 || fn.params[0] is Spread)) error("Setter must have exactly one formal parameter.", keyTok)
