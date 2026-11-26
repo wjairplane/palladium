@@ -146,7 +146,9 @@ object Test262 {
         if (expect != null) {
             val exp = File(expect).readLines().filter { it.isNotBlank() }.toSet()
             val ran = all2.filter { it.status != "skip" }.map { it.path }.toSet()
-            val regress = failing.filter { it !in exp }
+            // results that depend on the JDK's Unicode tables (JDK 17 in CI has Unicode 13, JDK 21 has 15) are not compared
+            val unicodeDependent = Regex("property-escapes/generated|language/identifiers/(start|part)-unicode|unicode_full_case|Script_Extensions")
+            val regress = failing.filter { it !in exp && !unicodeDependent.containsMatchIn(it) }
             val fixed = exp.filter { it in ran && it !in failing }
             println("regressions: ${regress.size}, newly passing: ${fixed.size}")
             regress.take(50).forEach { println("  REGRESSION $it  " + all2.first { r -> r.path == it }.msg) }
