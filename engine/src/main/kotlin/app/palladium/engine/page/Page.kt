@@ -12,6 +12,8 @@ import java.util.concurrent.*
 /** Platform services the engine needs from its host (Android / desktop). */
 interface Platform {
     val measurer: TextMeasurer
+    /** Audio and video playback; null where the host cannot play media (the elements then behave as in a browser that decodes nothing). */
+    val media: app.palladium.engine.media.MediaPlatform? get() = null
     /** Decode image bytes; handle is passed back to Gfx.drawImage. */
     fun decodeImage(bytes: ByteArray, mime: String): ImageInfo?
     fun log(msg: String) {}
@@ -156,6 +158,21 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     val cssCache = ConcurrentHashMap<String, Stylesheet>()
     private val cssFetches = ConcurrentHashMap<String, Future<Stylesheet>>()   // in flight or done: a sheet still loading is waited for, not fetched again
     var onInvalidate: (() -> Unit)? = null
+    /** The picture changed but not the layout (a video frame, the controls): draw again without laying out. */
+    var onRepaint: (() -> Unit)? = null
+    /** Asks the host to draw this page again; a frame asks its parent (the frame is painted inside it). Any thread. */
+    fun requestRepaint() { val p = parentPage; if (p != null) p.requestRepaint() else (onRepaint ?: onInvalidate)?.invoke() }
+    private var mediaManager: app.palladium.engine.media.MediaManager? = null
+    /** This page's audio and video (made on first use), or null if the platform has none. */
+    fun media(): app.palladium.engine.media.MediaManager? {
+        mediaManager?.let { return it }
+        val mp = platform.media ?: return null
+        synchronized(this) { if (mediaManager == null && !retiredMedia) mediaManager = app.palladium.engine.media.MediaManager(this, mp); return mediaManager }
+    }
+    @Volatile private var retiredMedia = false
+    /** The media manager if one exists (never makes one). */
+    internal fun mediaIfAny(): app.palladium.engine.media.MediaManager? = mediaManager
+    private fun releaseMedia(why: String) { retiredMedia = true; mediaManager?.releaseAll(why); mediaManager = null }
     @Volatile var dirty = true
     /** Where the load spent its time (the `load:` log line). */
     val timing = LoadTiming()
@@ -576,6 +593,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         override fun svgImage(url: String): Element? = svgDocs[url] as? Element
         override fun canvas(e: Element): Any? = canvasProvider?.invoke(e)
         override fun paintFrame(e: Element, g: Gfx, w: Double, h: Double, opts: PaintOptions) { frames.paint(e, g, w, h, opts) }
+        override fun media(e: Element, create: Boolean): app.palladium.engine.media.MediaElementState? = if (create) media()?.stateFor(e) else mediaIfAny()?.stateFor(e, false)
     }
     var canvasProvider: ((Element) -> Any?)? = null
 
@@ -785,7 +803,14 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, measurer, paintHost, opts).paint(fontGfx(g)) }
     /** The node under (x, y) in [t]; a point inside an iframe gives a node of the frame's document ([intoFrames]; false stops at the `<iframe>` element). */
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames)
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? {
+        val n = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames)
+        // a tap on a media control: the tab reads which one (see Tab.activate)
+        HitTest.lastMedia?.let { m -> if (m.element === n) lastControlHit = m }
+        return n
+    }
+    /** The media control the last hit test found under the point: the click that follows acts on it once. */
+    @Volatile var lastControlHit: app.palladium.engine.media.MediaHit? = null
 
     fun hitTest(x: Double, y: Double, opts: PaintOptions): Node? {
         val t = ensureLayout()
@@ -822,6 +847,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun retire() {
         if (retired) return   // release() after retire(): everything below is done (and one collection per page left is enough)
         retired = true
+        releaseMedia("navigating away")
         val sr = scripts; scripts = null
         sr?.release("navigating away")
         http.blobs.dropOwner(this)
@@ -841,7 +867,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun release() { retire(); frames.releaseAll(); images.clear(); tree = null }
 
     /** Stops the page's scripts and downloads; a download waiting on a slow server is cut ([HttpClient.abort]) so that its thread doesn't keep the page alive until the read times out. */
-    fun shutdown() { scripts?.shutdown(); http.blobs.dropOwner(this); frames.shutdownAll(); pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
+    fun shutdown() { releaseMedia("page closed"); scripts?.shutdown(); http.blobs.dropOwner(this); frames.shutdownAll(); pool.shutdownNow(); fontSet.release(); synchronized(monitor) { fontTimerPool?.shutdownNow() }; for (t in poolThreads) http.abort(t); flushCancelled() }
 
     // ---- fetches cut short by closing or leaving the page: not errors, one summary line instead of one per download
     private val fetching = java.util.concurrent.atomic.AtomicInteger()

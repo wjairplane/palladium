@@ -10,6 +10,7 @@ import app.palladium.engine.js.dom.FrameBridge
 import app.palladium.engine.js.dom.StructuredClone
 import app.palladium.engine.js.dom.EventObj
 import app.palladium.engine.js.dom.FontApis
+import app.palladium.engine.js.dom.MediaApis
 import app.palladium.engine.js.dom.NetApis
 import app.palladium.engine.js.dom.WebApis
 import app.palladium.engine.layout.UrlUtil
@@ -566,6 +567,8 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         else NetApis.install(r, page.doc, h, page.http, page.referrer, { page.referrerPolicy }, blobOwner = page)
         WorkerApis.install(r, workers)
         installWindow(r)
+        // audio and video, where the platform can play them (else the stub of net-prelude.js stays); after the window: it adds to navigator
+        page.media()?.let { m -> m.eventPoster = { e, t -> postElementEvent(e, t) }; m.taskPoster = { runEvent(it) }; MediaApis.install(r, m) }
         setupMs = (System.nanoTime() - setup0) / 1_000_000
         page.onRealmCreated?.invoke(r)
         page.doc.insertionHook = hook
@@ -1019,10 +1022,13 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             page.frames.elementsInserted(nodes)
             for (n in nodes) if (n is Element) { if (n.isHtml("img", "picture", "source")) imageChanged(n, false); for (d in n.descendants()) if (d.isHtml("img")) imageChanged(d, false) }
             for (n in nodes) if (n is Element) { if (n.isHtml("link")) sheetWatcher.update(n); for (d in n.descendants()) if (d.isHtml("link")) sheetWatcher.update(d) }
+            for (n in nodes) if (n is Element) { if (n.isHtml("source") && (n.parent as? Element)?.isHtml("video", "audio") == true) page.media()?.sourceChanged(n, true) }
         }
         override fun attributeSet(e: Element, name: String) {
             if (Thread.currentThread() !== scriptThread || stopped) return
             if (e.isHtml("iframe")) page.frames.attributeChanged(e, name)
+            if (name == "src" && e.isHtml("video", "audio")) page.media()?.sourceChanged(e, false)
+            else if (name == "src" && e.isHtml("source") && (e.parent as? Element)?.isHtml("video", "audio") == true) page.media()?.sourceChanged(e, true)
             if (name == "src" && e.isHtml("script")) prepare(e)
             else if ((name == "href" || name == "rel") && e.isHtml("link")) sheetWatcher.update(e)
             else if (name == "src" || name == "srcset" || name == "sizes" || name == "media" || name == "type") { if (e.isHtml("img", "source")) imageChanged(e, e.isHtml("img") && (name == "src" || name == "srcset")) }

@@ -25,6 +25,8 @@ interface TabListener {
     fun onLoadFinished(tab: Tab) {}
     fun onLoadFailed(tab: Tab, url: String, error: String) {}
     fun onInvalidate(tab: Tab) {}
+    /** The picture changed but the layout did not (a video frame, media controls): draw again. Default: [onInvalidate]. */
+    fun onRepaint(tab: Tab) = onInvalidate(tab)
     fun onOpenInNewTab(tab: Tab, url: String) {}
     fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) {}
     fun onExternalUrl(tab: Tab, url: String) {}
@@ -102,6 +104,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.sessionStorage = sessionStorage
         p.liveScripts = true
         p.onInvalidate = { listener?.onInvalidate(this) }
+        p.onRepaint = { listener?.onRepaint(this) }
         p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts
         p.onNavigate = { u, replace -> fromScript(p) { scriptLoad(p, u, replace) } }
         p.onUrlChange = { u, replace, state, fragment -> fromScript(p) { urlChanged(p, u, replace, state, fragment) } }
@@ -431,6 +434,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** The default action of a tap on [node]; true if it did something (navigation, control interaction). */
     private fun activate(node: Node?): Boolean {
+        if (mediaTap(node)) return true
         var n: Node? = node
         var label: Element? = null
         while (n != null) {
@@ -484,6 +488,25 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
         if (focused != null) focus(null)
         return false
+    }
+
+    /** A tap on a `<video controls>` / `<audio controls>`: the control under the finger (the hit test noted which) or, on the picture, play and pause. */
+    private fun mediaTap(node: Node?): Boolean {
+        val e = node as? Element ?: return false
+        if (!e.isHtml("video", "audio") || !e.hasAttribute("controls")) return false
+        val p = pageOf(node)
+        val hit = p.lastControlHit?.takeIf { it.element === e && System.currentTimeMillis() - it.at < 3000 }
+        p.lastControlHit = null
+        val st = p.media()?.stateFor(e) ?: return false
+        val kind = hit?.kind ?: app.palladium.engine.media.MediaControls.Kind.SURFACE
+        defaultNote = "media control $kind"
+        when (kind) {
+            app.palladium.engine.media.MediaControls.Kind.PLAY, app.palladium.engine.media.MediaControls.Kind.SURFACE -> st.togglePlay()
+            app.palladium.engine.media.MediaControls.Kind.MUTE -> st.setMuted(!st.muted)
+            app.palladium.engine.media.MediaControls.Kind.SEEK -> { val d = st.duration; if (d.isFinite() && hit != null) st.setCurrentTime(hit.fraction * d) }
+        }
+        p.requestRepaint()
+        return true
     }
 
     private fun activateInput(e: Element): Boolean {
