@@ -229,7 +229,7 @@ class Lexer(val src: String) {
                 val s = pos; pos++
                 if (escape(cooked, true) == null) { valid = false; // skip the bad escape chars for raw
                     while (pos < src.length && src[pos] != '`' && src[pos] != '\\' && !(src[pos] == '$' && pos + 1 < src.length && src[pos + 1] == '{') && (src[pos].isLetterOrDigit() || src[pos] == '{' || src[pos] == '}')) { if (src[pos] == '}' ) { pos++; break }; pos++ } }
-                raw.append(src, s, pos)
+                raw.append(src.substring(s, pos).replace("\r\n", "\n").replace('\r', '\n'))
                 continue
             }
             if (c == '\r') { pos++; if (pos < src.length && src[pos] == '\n') pos++; cooked.append('\n'); raw.append('\n'); line++; lineStart = pos; continue }

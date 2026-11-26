@@ -428,15 +428,15 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     private fun bindingElement(): Node { val t = cur; val target = bindingTarget(); return if (eat("=")) at(AssignPattern(target, assignment()), t) else target }
 
     /** Returns key node (Ident for identifiers -> converted to StrLit for non-computed) and computed flag. */
-    private fun propertyKey(): Pair<Node, Boolean> {
+    private fun propertyKey(allowPrivate: Boolean = false): Pair<Node, Boolean> {
         val t = cur
         return when (cur.type) {
             T.STRING -> at(StrLit(advance().cooked!!), t) to false
             T.NUM -> at(StrLit(numberKey(advance().num)), t) to false
             T.BIGINT -> at(StrLit(advance().value), t) to false
             T.IDENT, T.KEYWORD -> at(StrLit(advance().value), t) to false
-            T.PRIVATE -> at(PrivateName(advance().value), t) to false
-            T.PUNCT -> if (isP("[")) { advance(); val e = assignment(); expect("]"); e to true } else unexpected()
+            T.PRIVATE -> if (allowPrivate) at(PrivateName(advance().value), t) to false else error("Unexpected private name")
+            T.PUNCT -> if (isP("[")) { advance(); val e = allowIn { assignment() }; expect("]"); e to true } else unexpected()
             else -> error("Unexpected token")
         }
     }
@@ -613,6 +613,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val t = expect("class")
         val savedStrict = strict
         strict = true
+        if (cur.type == T.IDENT && !isId("extends")) checkIdent(cur)
         val name = if (cur.type == T.IDENT && !isId("extends") || (cur.type == T.KEYWORD && cur.value in SET_PARSER_1)) advance().value else if (isDecl && !allowAnonymous) error("Class name expected") else null
         val sup = if (eat("extends")) lhsExpression() else null
         expect("{")
@@ -661,7 +662,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         if (eat("*")) isGen = true
         if ((isId("get") || isId("set")) && !(peek().type == T.PUNCT && peek().value in setOf("(", "=", ";", "}"))) { kind = advance().value }
         val keyTok = cur
-        val (key, computed) = propertyKey()
+        val (key, computed) = propertyKey(true)
         val isPrivate = key is PrivateName
         val keyName = if (!computed && key is StrLit && keyTok.type != T.PRIVATE) key.value else null
         if (key is PrivateName) {
@@ -961,7 +962,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         while (true) {
             if (isP(".")) {
                 advance()
-                if (cur.type == T.PRIVATE) { val pt = cur; privateRef(pt.value, pt); e = at(Member(e, at(PrivateName(advance().value), pt), false, false), t) }
+                if (cur.type == T.PRIVATE) { val pt = cur; if (e is SuperExpr) error("Unexpected private field", pt); privateRef(pt.value, pt); e = at(Member(e, at(PrivateName(advance().value), pt), false, false), t) }
                 else { val pt = cur; val name = if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else unexpected(); e = at(Member(e, at(Ident(name), pt), false, false), t) }
             } else if (isP("?.")) {
                 advance(); chain = true
@@ -1019,7 +1020,10 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             T.BIGINT -> { advance(); return at(BigIntLit(java.math.BigInteger(t.value)), t) }
             T.STRING -> { advance(); return at(StrLit(t.cooked!!), t) }
             T.TEMPLATE -> return template(false)
-            T.REGEX -> { advance(); return at(RegexLit(t.value, t.regexFlags), t) }
+            T.REGEX -> {
+                try { RegexEngine.validate(t.value, t.regexFlags) } catch (e: RegexSyntaxError) { error("Invalid regular expression: /${t.value}/${t.regexFlags}: ${e.message}", t) }
+                advance(); return at(RegexLit(t.value, t.regexFlags), t)
+            }
             T.PRIVATE -> error("Unexpected private name")
             T.IDENT -> {
                 if (isId("async") && peek().type == T.KEYWORD && peek().value == "function" && !peek().nlBefore) {

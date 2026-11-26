@@ -978,6 +978,13 @@ internal class RegexCompiler(private val flags: String, private val nameGroups: 
 }
 
 object RegexEngine {
+    /** Early error check of a regular expression literal (parse only); throws [RegexSyntaxError]. */
+    fun validate(source: String, flags: String) {
+        for (f in flags) if (f !in "dgimsuyv" || flags.count { it == f } > 1) throw RegexSyntaxError("Invalid regular expression flags")
+        if ('u' in flags && 'v' in flags) throw RegexSyntaxError("Invalid regular expression flags")
+        RegexParser(source, flags).parse()
+    }
+
     /** Compiles [source] with [flags]; throws [RegexSyntaxError] (message as V8 words it, without the "Invalid regular expression" prefix). */
     fun compile(source: String, flags: String): JsRegex {
         val p = RegexParser(source, flags)
