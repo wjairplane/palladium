@@ -111,7 +111,8 @@ class Realm {
     lateinit var objectCtor: JSObject
     lateinit var arrayValuesFn: JSObject
     lateinit var arrayIterNext: JSObject
-    var arrayProtoHasIndices = false
+    /** Array.prototype itself has indexed properties: holes of arrays then read through to it, so no dense-array shortcut may skip them. */
+    val arrayProtoHasIndices: Boolean get() = arrayProto.dense.isNotEmpty() || arrayProto.sparseLength >= 0
 
     // ---- job queue
     val microtasks = ArrayDeque<() -> Unit>()
@@ -306,6 +307,7 @@ class Realm {
         a.defineData("length", argc.toDouble(), PWC)
         a.defineData(symIterator, arrayValuesFn, PWC)
         if (!strict && fn != null) a.defineData("callee", fn, PWC)
+        else if (strict) { val t = slots["%ThrowTypeError%"]; a.defineAccessor("callee", t, t, 0) }
         return a
     }
 

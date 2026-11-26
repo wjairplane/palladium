@@ -180,6 +180,14 @@ object Builtins {
         val fp = functionProto
         fp.defineData("length", 0.0, PC); fp.defineData("name", "", PC)
         val F = ctor("Function", 1, fp) { _, a, nt -> createDynamicFunction(r, a, "normal", nt) }
+        // %ThrowTypeError%: the poison pill of strict functions' `caller`/`arguments` and strict arguments objects' `callee`
+        val tte = native("", 0) { _, _, _ -> throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        tte.defineData("length", 0.0, 0); tte.defineData("name", "", 0); tte.preventExtensions()
+        slots["%ThrowTypeError%"] = tte
+        // Function.prototype.caller / arguments: undefined for sloppy functions, a TypeError for strict ones, arrows, classes and builtins
+        val callerGet = native("get", 0) { t, _, _ -> if (t is Closure && !t.code.strict && !t.code.isArrow && !t.code.isGenerator && !t.code.isAsync) Undefined else throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        val callerSet = native("set", 1) { t, _, _ -> if (t is Closure && !t.code.strict && !t.code.isArrow && !t.code.isGenerator && !t.code.isAsync) Undefined else throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        fp.defineAccessor("caller", callerGet, callerSet, PC); fp.defineAccessor("arguments", callerGet, callerSet, PC)
         method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS) }
         method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) NO_ARGS else createListFromArrayLike(args)) }
         method(fp, "bind", 1) { t, a, _ ->

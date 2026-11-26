@@ -16,7 +16,9 @@ object ArrayBuiltins {
             arr
         }
         arrayCtor = A
-        A.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
+        val speciesGetter = native("get [Symbol.species]", 0) { t, _, _ -> t }
+        slots["Array.species"] = speciesGetter
+        A.defineAccessor(symSpecies, speciesGetter, Undefined, PC)
         method(A, "isArray", 1) { _, a, _ -> isArray(a.arg(0)) }
         method(A, "of", 0) { t, a, _ -> val res = constructArrayLike(r, t, a.size.toLong()); for ((i, v) in a.withIndex()) createProp(res, i.toLong(), v); setLen(r, res, a.size.toLong()); res }
         method(A, "from", 1) { t, a, _ ->
@@ -65,12 +67,12 @@ object ArrayBuiltins {
         }
         method(P, "pop", 0) { t, _, _ ->
             val o = obj(t, "pop")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(o.dense.size - 1); return@method if (v === Hole) Undefined else v }
+            if (dense(o) != null && (o as JSArray).lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(o.dense.size - 1); return@method if (v === Hole) Undefined else v }
             val len = lengthOf(o); if (len == 0L) { setLen(r, o, 0); Undefined } else { val v = get(o, len - 1); del(o, len - 1); setLen(r, o, len - 1); v }
         }
         method(P, "shift", 0) { t, _, _ ->
             val o = obj(t, "shift")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(0); return@method if (v === Hole) Undefined else v }
+            if (dense(o) != null && (o as JSArray).lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(0); return@method if (v === Hole) Undefined else v }
             val len = lengthOf(o); if (len == 0L) { setLen(r, o, 0); return@method Undefined }
             val first = get(o, 0)
             for (k in 1 until len) { if (has(o, k)) set(o, k - 1, get(o, k)) else del(o, k - 1) }
@@ -78,7 +80,7 @@ object ArrayBuiltins {
         }
         method(P, "unshift", 1) { t, a, _ ->
             val o = obj(t, "unshift")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { o.dense.addAll(0, a.toList()); return@method o.dense.size.toDouble() }
+            if (dense(o) != null && (o as JSArray).lengthWritable && o.extensible) { o.dense.addAll(0, a.toList()); return@method o.dense.size.toDouble() }
             val len = lengthOf(o); val n = a.size
             for (k in len - 1 downTo 0) { if (has(o, k)) set(o, k + n, get(o, k)) else del(o, k + n) }
             for ((i, v) in a.withIndex()) set(o, i.toLong(), v)
@@ -277,21 +279,19 @@ object ArrayBuiltins {
         if (o is JSArray && o.sparseLength < 0 && i == o.dense.size.toLong() && o.extensible) { o.dense.add(v); return }
         o.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true), true)
     }
-    fun setLen(r: Realm, o: JSObject, n: Long) { if (o is JSArray) { if (o.length != n) o.setLength(n) } else if (!o.set("length", n.toDouble(), o)) throw r.typeError("Cannot assign to read only property 'length'") }
+    fun setLen(r: Realm, o: JSObject, n: Long) { if (o is JSArray) { if (!o.lengthWritable) throw r.typeError("Cannot assign to read only property 'length' of object '[object Array]'"); if (o.length != n) o.setLength(n) } else if (!o.set("length", n.toDouble(), o)) throw r.typeError("Cannot assign to read only property 'length'") }
 
     fun speciesDefault(r: Realm, o: JSObject): Boolean {
         if (o !is JSArray) return false
-        if (o.proto !== r.arrayProto) return o.getOwnProperty("constructor") == null && false
-        val c = r.arrayProto.getOwnData("constructor")
-        return c === r.arrayCtor && r.arrayCtor.getOwnProperty(r.symSpecies)?.getter.let { true }
+        if (o.proto !== r.arrayProto) return false
+        if (o.getOwnProperty("constructor") != null) return false
+        return r.arrayProto.getOwnData("constructor") === r.arrayCtor && (r.arrayCtor.ownSlot(r.symSpecies) as? Accessor)?.get === r.slots["Array.species"]
     }
 
     fun arraySpeciesCreate(r: Realm, o: JSObject, len: Long): JSObject {
         if (!isArray(o)) return JSArray(r.arrayProto)
         var c = o.get("constructor", o)
-        if (c is JSObject && c.isConstructor && c !== r.arrayCtor) {
-            // cross-realm not supported
-        }
+        if (c is JSFunctionBase && c.isConstructor && c.realm != null && c.realm !== r && c === c.realm!!.arrayCtor) c = Undefined   // another realm's %Array%
         if (c is JSObject) { c = c.get(r.symSpecies, c); if (c === JSNull) c = Undefined }
         if (c === Undefined || c === r.arrayCtor) { val a = JSArray(r.arrayProto); return a }
         if (!JS.isConstructor(c)) throw r.typeError("object.constructor[Symbol.species] is not a constructor")
