@@ -914,12 +914,6 @@ internal object UnicodeProps {
             "ID_Start", "IDS" -> PredSet { Character.isUnicodeIdentifierStart(it) }
             "ID_Continue", "IDC" -> PredSet { Character.isUnicodeIdentifierPart(it) && !Character.isIdentifierIgnorable(it) }
             "Ideographic", "Ideo" -> PredSet { Character.isIdeographic(it) }
-            "Emoji" -> PredSet { Character.isEmoji(it) }
-            "Emoji_Presentation", "EPres" -> PredSet { Character.isEmojiPresentation(it) }
-            "Emoji_Modifier", "EMod" -> PredSet { Character.isEmojiModifier(it) }
-            "Emoji_Modifier_Base", "EBase" -> PredSet { Character.isEmojiModifierBase(it) }
-            "Emoji_Component", "EComp" -> PredSet { Character.isEmojiComponent(it) }
-            "Extended_Pictographic", "ExtPict" -> PredSet { Character.isExtendedPictographic(it) }
             else -> null
         }
     }

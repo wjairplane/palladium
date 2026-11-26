@@ -310,6 +310,9 @@ built-ins/RegExp/property-escapes/generated/Default_Ignorable_Code_Point.js
 built-ins/RegExp/property-escapes/generated/Deprecated.js
 built-ins/RegExp/property-escapes/generated/Diacritic.js
 built-ins/RegExp/property-escapes/generated/Emoji.js
+built-ins/RegExp/property-escapes/generated/Emoji_Component.js
+built-ins/RegExp/property-escapes/generated/Emoji_Modifier.js
+built-ins/RegExp/property-escapes/generated/Emoji_Modifier_Base.js
 built-ins/RegExp/property-escapes/generated/Emoji_Presentation.js
 built-ins/RegExp/property-escapes/generated/Extended_Pictographic.js
 built-ins/RegExp/property-escapes/generated/Extender.js
