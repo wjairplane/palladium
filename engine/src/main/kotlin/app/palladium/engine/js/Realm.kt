@@ -499,16 +499,21 @@ class Realm {
     }
 
     // ================================================================== script evaluation
+    private fun compileScript(src: String, fileName: String): FunctionCode = CompiledScripts.get(fileName, src, module = false) {
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
+        val an = Analyzer(prog); an.run()
+        try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+    }
+
+    /** Parse and compile [src] as a script without running it: a JS SyntaxError if it has an early error (test262 runner: negative parse tests). */
+    fun checkScriptSyntax(src: String, fileName: String = "script") {
+        val prev = enter(this)
+        try { compileScript(src, fileName) } finally { leave(prev) }
+    }
+
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
-        try {
-            val code = CompiledScripts.get(fileName, src, module = false) {
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
-                val an = Analyzer(prog); an.run()
-                try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
-            }
-            return vm.runProgram(code, global)
-        } finally { leave(prev) }
+        try { return vm.runProgram(compileScript(src, fileName), global) } finally { leave(prev) }
     }
 
     /** Compile and run, reporting uncaught exceptions instead of throwing. Runs microtasks after. */
