@@ -13,6 +13,10 @@ class JsRegex internal constructor(val source: String, val flags: String, intern
     val nameGroups: Map<String, List<Int>> by lazy { val m = LinkedHashMap<String, MutableList<Int>>(); names.forEachIndexed { i, n -> if (n != null) m.getOrPut(n) { ArrayList() }.add(i + 1) }; m }
     /** A literal first character the match must start with (no ignoreCase), -1 if unknown: lets the search skip ahead with indexOf. */
     internal var firstChar = -1
+    /** The match must start at index 0 (`^` without the m flag at the start of every alternative). */
+    internal var anchored = false
+    /** A class every match must start with (a test on the first character), null if unknown. */
+    internal var firstSet: RSet? = null
 
     class Match(@JvmField val caps: IntArray) {
         fun start(g: Int = 0) = caps[2 * g]
@@ -27,16 +31,26 @@ class JsRegex internal constructor(val source: String, val flags: String, intern
         if (unicode && i > 0 && i < text.length && Character.isLowSurrogate(text[i]) && Character.isHighSurrogate(text[i - 1])) i--
         val n = text.length
         val fc = firstChar
+        if (anchored && !sticky && i > 0) return null
+        val fs = firstSet
         while (i <= n) {
+            if (fs != null && !sticky) {
+                while (i < n) {
+                    var ch = text[i].code
+                    if (unicode && ch in 0xD800..0xDBFF && i + 1 < n && text[i + 1].code in 0xDC00..0xDFFF) ch = Character.toCodePoint(text[i], text[i + 1])
+                    if (fs.test(ch)) break
+                    i += if (ch > 0xFFFF) 2 else 1
+                }
+                if (i >= n) return null
+            }
             if (fc >= 0 && !sticky) {
                 val j = if (text is String) text.indexOf(fc.toChar(), i) else { var k = i; while (k < n && text[k].code != fc) k++; if (k < n) k else -1 }
                 if (j < 0) return null
                 i = j
             }
-            java.util.Arrays.fill(st.caps, -1)
             if ((i and 0xFF) == 0 && poll != null) poll()
             if (start.m(st, i)) { st.caps[0] = i; return Match(st.caps) }
-            if (sticky) return null
+            if (sticky || anchored) return null
             i = if (unicode && i + 1 < n && Character.isHighSurrogate(text[i]) && Character.isLowSurrogate(text[i + 1])) i + 2 else i + 1
         }
         return null
@@ -996,7 +1010,23 @@ object RegexEngine {
         val start = comp.compile(ast)
         val re = JsRegex(source, flags, start, p.groupCount, groupNames, comp.loopCount, 'i' in flags, 'u' in flags || 'v' in flags, 'd' in flags)
         re.firstChar = literalFirst(ast, 'i' in flags)
+        re.anchored = 'm' !in flags && startsAnchored(ast)
+        re.firstSet = firstClass(ast, 'i' in flags, 'u' in flags || 'v' in flags)
         return re
+    }
+    private fun startsAnchored(a: RAst): Boolean = when (a) {
+        is AAssert -> a.kind == '^'
+        is ASeq -> a.items.isNotEmpty() && startsAnchored(a.items[0])
+        is AGroup -> startsAnchored(a.body)
+        is AAlt -> a.alts.all { startsAnchored(it) }
+        else -> false
+    }
+    private fun firstClass(a: RAst, ic: Boolean, u: Boolean): RSet? = when {
+        a is ASet && !a.dot && a.set.strings.isEmpty() -> RSet(a.set, a.invert, ic, u, false)
+        a is ASeq -> if (a.items.isEmpty()) null else firstClass(a.items[0], ic, u)
+        a is AGroup -> firstClass(a.body, ic, u)
+        a is AQuant && a.min >= 1 -> firstClass(a.body, ic, u)
+        else -> null
     }
     private fun literalFirst(a: RAst, ic: Boolean): Int = when {
         ic -> -1
