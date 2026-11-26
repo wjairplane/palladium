@@ -275,8 +275,17 @@ class WebFontSet(private val host: Host) {
         if (closed) return
         // fonts that arrive close together (a page's whole set is requested by its first layout) cause one relayout
         if (pending.compareAndSet(false, true)) {
-            if (!host.later(BATCH_MS) { flush() }) pending.set(false)
+            firstSettleNanos = System.nanoTime()
+            if (!host.later(BATCH_MS) { tick() }) pending.set(false)
         }
+    }
+    @Volatile private var firstSettleNanos = 0L
+    /** Waits for every download that was in flight when the first one settled (their arrival order and gaps, which vary under load, then don't matter); a slow one is waited for at most [MAX_WAIT_MS]. */
+    private fun tick() {
+        if (!closed && loadingFaces.get() > 0 && (System.nanoTime() - firstSettleNanos) / 1_000_000 < MAX_WAIT_MS) {
+            if (host.later(BATCH_MS) { tick() }) return
+        }
+        flush()
     }
     private fun flush() {
         pending.set(false)
@@ -301,6 +310,7 @@ class WebFontSet(private val host: Host) {
     companion object {
         const val UNLOADED = 0; const val LOADING = 1; const val LOADED = 2; const val FAILED = 3
         const val BATCH_MS = 40L
+        const val MAX_WAIT_MS = 250L
         private val nextId = AtomicLong(0)
     }
 }
