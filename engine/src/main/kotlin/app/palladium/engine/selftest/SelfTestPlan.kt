@@ -16,6 +16,8 @@ class SelfTestAction(val atSec: Double, val kind: String, val params: Map<String
 class SelfTestStep(
     val label: String, val url: String, val waitSec: Double, val shotsAtSec: List<Double> = listOf(waitSec),
     val actions: List<SelfTestAction> = emptyList(), val check: String? = null, val group: String? = null,
+    /** Sent as the Referer of the step's load (a step that needs to look embedded in another page). */
+    val referrer: String? = null,
 )
 
 class SelfTestPlan(val name: String, val version: String, val buildNote: String, val steps: List<SelfTestStep>, val fallbackReason: String? = null) {
@@ -55,7 +57,7 @@ class SelfTestPlan(val name: String, val version: String, val buildNote: String,
                 val ao = a as? Map<*, *> ?: return@mapNotNull SelfTestAction(0.0, "(not an object)")
                 SelfTestAction((ao["at"] as? Double) ?: 0.0, (ao["do"] as? String) ?: "(missing)", ao.entries.associate { (k, v) -> k.toString() to v }, ao["shot"] as? Double)
             }
-            return SelfTestStep((o["label"] as? String) ?: url, url, wait, shots, actions, o["check"] as? String, o["group"] as? String)
+            return SelfTestStep((o["label"] as? String) ?: url, url, wait, shots, actions, o["check"] as? String, o["group"] as? String, o["referrer"] as? String)
         }
     }
 }

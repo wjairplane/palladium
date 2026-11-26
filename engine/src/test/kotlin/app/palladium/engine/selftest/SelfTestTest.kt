@@ -382,8 +382,9 @@ class ShippedPlanTest {
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
         assertTrue(labels[6].startsWith("MDN") && labels.subList(7, 11).all { it.startsWith("Google") })
         // the media steps (a plain video, an audio clip, a video in an article) follow the Google steps; the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed taps its play button
-        assertEquals(listOf("media: W3C video events page", "media: Wikipedia audio clip", "media: Wikipedia video clip"), labels.subList(11, 14))
-        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(14))
+        assertEquals(listOf("media: W3C video events page", "media: Wikipedia audio clip", "media: Wikipedia video clip", "media: YouTube embed with a referrer"), labels.subList(11, 15))
+        assertEquals("https://example.org/", p.steps[14].referrer)
+        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(15))
         val w3c = p.steps.first { it.label.startsWith("media: W3C") }
         assertEquals("https://www.w3.org/2010/05/video/mediaevents.html", w3c.url)
         assertEquals(listOf("tap-selector", "tap-selector", "tap-selector"), w3c.actions.map { it.kind })

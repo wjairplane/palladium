@@ -8,6 +8,8 @@ interface SelfTestHost {
     fun wallClockMs(): Long
     /** Start loading [url] in the tab under test. */
     fun startLoad(url: String)
+    /** Like [startLoad] with the address of the page that "embeds" this one as the Referer (a step that needs one: YouTube's embed player refuses a request without). */
+    fun startLoadFrom(url: String, referrer: String): Unit = startLoad(url)
     /** Save the visible page as [fileName] (a JPEG); false if it could not be done. */
     fun screenshot(fileName: String): Boolean
     fun heapUsedMb(): Long
@@ -204,7 +206,7 @@ class SelfTestRunner(
         cur = c; results.add(c)
         phase = Phase.LOADING; stepStart = host.uptimeMs(); timeline = null; nextEvent = 0
         host.saveReport(buildReport())   // before the load: a crash in it leaves the step named
-        try { host.startLoad(step.url) } catch (e: Throwable) { endLoad(LoadOutcome.FAILED, "could not start the load: $e") }
+        try { if (step.referrer != null) host.startLoadFrom(step.url, step.referrer) else host.startLoad(step.url) } catch (e: Throwable) { endLoad(LoadOutcome.FAILED, "could not start the load: $e") }
     }
 
     private fun endLoad(outcome: LoadOutcome, error: String?) {

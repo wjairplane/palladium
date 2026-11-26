@@ -218,6 +218,7 @@ class SelfTestController(
     override fun uptimeMs(): Long = SystemClock.uptimeMillis()
     override fun wallClockMs(): Long = System.currentTimeMillis()
     override fun startLoad(url: String) { tab.javascriptEnabled = true; tab.load(url) }
+    override fun startLoadFrom(url: String, referrer: String) { tab.javascriptEnabled = true; tab.load(url, referrer = referrer) }
     override fun heapUsedMb(): Long { val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
     override fun heapMaxMb(): Long = Runtime.getRuntime().maxMemory() shr 20
 
