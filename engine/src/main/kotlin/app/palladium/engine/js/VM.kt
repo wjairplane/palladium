@@ -1312,9 +1312,23 @@ class VM(val realm: Realm) {
     }
     private val GLOBAL_EVAL_PARENT = ScopeInfo("global", null, null).also { it.dynamic = true }
 
+    /** What the code of a direct eval may use (`super`, `new.target`, private names) given the scopes around the call. */
+    private fun evalContext(info: ScopeInfo): EvalCtx {
+        var fnScope: ScopeInfo? = null
+        val names = HashSet<String>()
+        var x: ScopeInfo? = info
+        while (x != null) {
+            if (x.kind == "class") for (k in x.vars.keys) if (k.startsWith("#")) names.add(k)
+            if (fnScope == null && x.kind == "function" && !x.fnIsArrow) fnScope = x
+            x = x.parent
+        }
+        val k = fnScope?.fnKind
+        return EvalCtx(superProp = k != null && k != "normal", superCall = k == "derivedConstructor", newTarget = fnScope != null, inField = k == "classField", privateNames = names)
+    }
+
     private fun directEval(src: String, f: Frame, info: ScopeInfo, strict: Boolean): Any? {
         JsDebug.evalSource?.invoke(src)
-        val prog = try { Parser(src, strictCode = strict).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.text) }
+        val prog = try { Parser(src, strictCode = strict, ctx = evalContext(info)).parseProgram() } catch (e: SyntaxErrorEx) { throw realm.syntaxError(e.text) }
         val evalStrict = strict || prog.strict
         val an = Analyzer(prog, info, evalStrict)
         an.run()

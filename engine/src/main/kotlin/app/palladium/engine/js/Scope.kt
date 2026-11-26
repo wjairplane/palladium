@@ -18,6 +18,8 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
     var fn: FuncNode? = fn; private set
     /** Kind of that function ("derivedConstructor", ...), kept for the runtime after the tree is dropped. */
     var fnKind: String? = fn?.kind
+    /** Whether that function is an arrow (a direct eval inside it takes `super`, `new.target` and `arguments` rules from the function around the arrow). */
+    var fnIsArrow = fn?.isArrow ?: false
     val vars = LinkedHashMap<String, VarInfo>()
     /** Name-based (dynamic) access required: direct eval or with in scope. */
     var dynamic = false

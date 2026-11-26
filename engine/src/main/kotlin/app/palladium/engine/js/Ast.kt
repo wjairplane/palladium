@@ -14,9 +14,9 @@ class SuperExpr : Node()
 class RegexLit(val pattern: String, val flags: String) : Node()
 class TemplateLit(val cooked: List<String?>, val raw: List<String>, val exprs: List<Node>) : Node()
 class TaggedTemplate(val tag: Node, val quasi: TemplateLit) : Node()
-class ArrayLit(val elements: List<Node?>) : Node()
+class ArrayLit(val elements: List<Node?>) : Node() { var commaAfterSpread = false }
 class PropNode(val kind: String, val key: Node, val computed: Boolean, val value: Node?, val shorthand: Boolean = false) : Node()  // kind: init|get|set|method|spread|proto
-class ObjectLit(val props: List<PropNode>) : Node()
+class ObjectLit(val props: List<PropNode>) : Node() { var commaAfterSpread = false }
 class FuncNode(
     var name: String?, val params: List<Node>, val body: List<Node>, val exprBody: Node?,
     val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean, var strict: Boolean,

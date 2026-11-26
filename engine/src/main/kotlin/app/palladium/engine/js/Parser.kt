@@ -1,7 +1,10 @@
 package app.palladium.engine.js
 
 /** Recursive-descent ECMAScript parser (ES2023 syntax, sloppy and strict, scripts and modules). */
-class Parser(private val src: String, private val isModule: Boolean = false, strictCode: Boolean = false) {
+/** What code run by a direct `eval` may use because of the function around the call (`super`, `new.target`, private names, a class field's ban on `arguments`). */
+class EvalCtx(val superProp: Boolean, val superCall: Boolean, val newTarget: Boolean, val inField: Boolean, val privateNames: Set<String>)
+
+class Parser(private val src: String, private val isModule: Boolean = false, strictCode: Boolean = false, private val ctx: EvalCtx? = null) {
     private val lx = Lexer(src)
     private var cur: Token = lx.next(true)
     private var prev: Token? = null
@@ -16,8 +19,18 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     private var atTop = true
     /** A module used top-level `await` (or `for await`): a loader that can't wait for modules must not run it. */
     var topLevelAwait = false; private set
-    private var inClassField = false
+    private var inClassField = ctx?.inField ?: false
     private var inStaticBlock = false
+    private var superPropOk = ctx?.superProp ?: false
+    private var superCallOk = ctx?.superCall ?: false
+    private var newTargetOk = ctx?.newTarget ?: false
+    private class PrivScope { val declared = HashMap<String, String>(); val refs = ArrayList<Pair<String, Token>>() }
+    private val privStack = ArrayList<PrivScope>()
+
+    private fun privateRef(name: String, t: Token) {
+        if (privStack.isNotEmpty()) privStack.last().refs.add(name to t)
+        else if (ctx == null || "#$name" !in ctx.privateNames) error("Private field '#$name' must be declared in an enclosing class", t)
+    }
 
     /** Early errors for an identifier used as a reference or binding: reserved words (also written with escapes), `yield` and `await` where they are keywords. */
     private fun checkIdent(t: Token) {
@@ -270,10 +283,10 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         isK("class") -> classDecl()
         isK("const") -> { val d = varDecl("const", true); semi(); d }
         isLetDecl() -> { val d = varDecl("let", true); semi(); d }
-        else -> statement()
+        else -> statement(true)
     }
 
-    private fun statement(): Node {
+    private fun statement(listItem: Boolean = false): Node {
         val t = cur
         when (cur.type) {
             T.PUNCT -> when (cur.value) {
@@ -315,7 +328,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                     labels.add(label)
                     val loopy = isK("for") || isK("while") || isK("do") || (cur.type == T.IDENT && peek().type == T.PUNCT && peek().value == ":")
                     val addedLoop = loopy && loopLabels.add(label)
-                    val body = if (isK("function")) { if (strict) error("In strict mode code, functions can only be declared at top level or inside a block."); if (peek().type == T.PUNCT && peek().value == "*") error("Generators can only be declared at the top level or inside a block."); functionDecl() } else statement()
+                    val body = if (isK("function")) { if (!listItem) error("Labelled function declarations are not allowed here"); if (strict) error("In strict mode code, functions can only be declared at top level or inside a block."); if (peek().type == T.PUNCT && peek().value == "*") error("Generators can only be declared at the top level or inside a block."); functionDecl() } else statement(listItem)
                     labels.removeAt(labels.size - 1); if (addedLoop) loopLabels.remove(label)
                     return at(Labeled(label, body), t)
                 }
@@ -423,11 +436,20 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     }
     private fun numberKey(d: Double): String = JSNumber.toString(d)
 
+    private fun checkForHead(kind: String, decls: List<Declarator>, body: Node, t: Token) {
+        if (kind == "var") return
+        val names = ArrayList<String>(); decls.forEach { boundNames(it.target, names) }
+        val seen = HashSet<String>()
+        for (n in names) { if (n == "let") error("let is disallowed as a lexically bound name", t); if (!seen.add(n)) error("Identifier '$n' has already been declared", t) }
+        val vs = ArrayList<String>(); varNamesOf(body, vs)
+        for (v in vs) if (v in seen) error("Identifier '$v' has already been declared", t)
+    }
+
     private fun forStatement(): Node {
         val t = advance()
         val isAwait = if (isId("await") || isK("await")) { advance(); if (atTop) topLevelAwait = true; true } else false
         expect("(")
-        var init: Node? = null
+        var init: Node? = null; var initKind = "var"; var initDecls: List<Declarator> = emptyList(); var initTok = cur
         if (isP(";")) {}
         else if (isK("var") || isK("const") || isLetDecl()) {
             val kind = cur.value
@@ -440,6 +462,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                 expect(")")
                 val decl = at(VarDecl(kind, listOf(at(Declarator(target, null), dt))), dt)
                 val body = loopBody()
+                checkForHead(kind, decl.decls, body, dt)
                 return at(if (of) ForOf(decl, right, body, isAwait) else ForIn(decl, right, body), t)
             }
             val decls = ArrayList<Declarator>()
@@ -449,6 +472,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             if (isK("in") && kind == "var" && firstInit != null && !strict) { advance(); val right = expression(); expect(")"); val body = loopBody(); return at(ForIn(at(VarDecl(kind, decls), dt), right, body), t) }
             while (eat(",")) { val d2 = cur; val tg = bindingTarget(); val ini = if (eat("=")) assignment(false) else null; decls.add(at(Declarator(tg, ini), d2)) }
             init = at(VarDecl(kind, decls), dt)
+            initKind = kind; initDecls = decls; initTok = dt
         } else {
             val startTok = cur
             val e = expressionNoIn()
@@ -469,6 +493,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val update = if (isP(")")) null else expression()
         expect(")")
         val body = loopBody()
+        checkForHead(initKind, initDecls, body, initTok)
         return at(For(init, test, update, body), t)
     }
 
@@ -525,6 +550,8 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val savedGen = inGenerator; val savedAsync = inAsync; val savedFn = inFunction; val savedStrict = strict; val savedLabels = ArrayList(labels); val savedField = inClassField
         inGenerator = isGen; inAsync = isAsync; inFunction = true; labels.clear(); inClassField = false; val savedTop = atTop; atTop = false
         val savedStatic = inStaticBlock; inStaticBlock = false
+        val savedSP = superPropOk; val savedSC = superCallOk; val savedNT = newTargetOk
+        superPropOk = kind != "normal" && kind != "classField"; superCallOk = kind == "derivedConstructor"; newTargetOk = true
         val savedLoop = loopDepth; val savedSw = switchDepth; val savedLL = HashSet(loopLabels); loopDepth = 0; switchDepth = 0; loopLabels.clear()
         expect("(")
         val params = formalParams()
@@ -532,7 +559,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         checkParams(params, st, st || strict, kind != "normal", t)
         run { val ps = ArrayList<String>(); for (pp in params) boundNames(pp, ps); if (ps.isNotEmpty()) for (l in lexicalNamesOf(body)) if (l in ps) throw SyntaxErrorEx("Identifier '$l' has already been declared", t.line, t.col) }
         if ((st || strict) && kind == "normal" && (name == "eval" || name == "arguments")) error("Unexpected eval or arguments in strict mode", t)
-        inStaticBlock = savedStatic
+        inStaticBlock = savedStatic; superPropOk = savedSP; superCallOk = savedSC; newTargetOk = savedNT
         loopDepth = savedLoop; switchDepth = savedSw; loopLabels.clear(); loopLabels.addAll(savedLL)
         val fn = FuncNode(name, params, body, null, isArrow, isAsync, isGen, st || strict, kind)
         fn.srcStart = t.start; fn.srcEnd = prev!!.end
@@ -584,20 +611,23 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val sup = if (eat("extends")) lhsExpression() else null
         expect("{")
         val members = ArrayList<ClassMember>()
+        val ps = PrivScope(); privStack.add(ps)
         while (!isP("}")) {
             if (eat(";")) continue
-            val m = classMember(sup != null)
+            val m = classMember(sup != null, ps)
             if (m.kind == "constructor" && members.any { it.kind == "constructor" }) error("A class may only have one constructor", t)
             members.add(m)
         }
         advance()
+        privStack.removeAt(privStack.size - 1)
+        for ((n, tk) in ps.refs) if (n !in ps.declared) { if (privStack.isNotEmpty()) privStack.last().refs.add(n to tk) else if (ctx == null || "#$n" !in ctx.privateNames) error("Private field '#$n' must be declared in an enclosing class", tk) }
         strict = savedStrict
         val c = at(ClassNode(name, sup, members), t)
         c.srcStart = t.start; c.srcEnd = prev!!.end
         return c
     }
 
-    private fun classMember(derived: Boolean): ClassMember {
+    private fun classMember(derived: Boolean, ps: PrivScope): ClassMember {
         val t = cur
         var isStatic = false
         if (isId("static") && !(peek().type == T.PUNCT && (peek().value == "(" || peek().value == "=" || peek().value == ";" || peek().value == "}"))) {
@@ -606,12 +636,15 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                 // static initialization block
                 val bt = cur
                 val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator; val savedStatic = inStaticBlock
+                val savedSP = superPropOk; val savedSC = superCallOk; val savedNT = newTargetOk; val savedField = inClassField
+                superPropOk = true; superCallOk = false; newTargetOk = true; inClassField = true
                 inFunction = true; inAsync = false; inGenerator = false; inStaticBlock = true; val savedTop = atTop; atTop = false
                 val savedLabels = ArrayList(labels); labels.clear()
                 val savedLoop = loopDepth; val savedSw = switchDepth; val savedLL = HashSet(loopLabels); loopDepth = 0; switchDepth = 0; loopLabels.clear()
                 val (body, _) = functionBody()
                 labels.addAll(savedLabels); loopDepth = savedLoop; switchDepth = savedSw; loopLabels.addAll(savedLL)
                 inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop; inStaticBlock = savedStatic
+                superPropOk = savedSP; superCallOk = savedSC; newTargetOk = savedNT; inClassField = savedField
                 val fn = at(FuncNode("static", emptyList(), body, null, false, false, false, true, "method"), bt)
                 return at(ClassMember("static-block", at(StrLit(""), bt), false, true, at(FuncExpr(fn), bt), false), t)
             }
@@ -624,6 +657,23 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         val keyTok = cur
         val (key, computed) = propertyKey()
         val isPrivate = key is PrivateName
+        val keyName = if (!computed && key is StrLit && keyTok.type != T.PRIVATE) key.value else null
+        if (key is PrivateName) {
+            if (key.name == "constructor") error("Classes may not have a private field named '#constructor'", keyTok)
+            val kindTag = (if (isStatic) "s" else "i") + (if (isP("(")) kind else "field")
+            val old = ps.declared[key.name]
+            if (old != null && !(old.drop(1) == "get" && kindTag.drop(1) == "set" && old[0] == kindTag[0]) && !(old.drop(1) == "set" && kindTag.drop(1) == "get" && old[0] == kindTag[0])) error("Identifier '#${key.name}' has already been declared", keyTok)
+            ps.declared[key.name] = if (old != null) "$old+$kindTag" else kindTag
+            if (old != null) ps.declared[key.name] = "done"
+        }
+        if (keyName == "constructor" && !isStatic) {
+            if (!isP("(")) error("Classes may not have a field named 'constructor'", keyTok)
+            if (kind != "method") error("Class constructor may not be an accessor", keyTok)
+            if (isGen) error("Class constructor may not be a generator", keyTok)
+            if (isAsync) error("Class constructor may not be an async method", keyTok)
+        }
+        if (isStatic && keyName == "prototype") error("Classes may not have a static property named 'prototype'", keyTok)
+        if (isStatic && keyName == "constructor" && !isP("(")) error("Classes may not have a static field named 'constructor'", keyTok)
         if (isP("(")) {
             val isCtor = !isStatic && !computed && key is StrLit && key.value == "constructor" && kind == "method"
             val fkind = when { isCtor -> if (derived) "derivedConstructor" else "constructor"; kind == "get" -> "getter"; kind == "set" -> "setter"; else -> "method" }
@@ -637,6 +687,8 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         var value: Node? = null
         if (eat("=")) {
             val savedField = inClassField; val savedFn = inFunction; val savedAsync = inAsync; val savedGen = inGenerator
+            val savedSP = superPropOk; val savedSC = superCallOk; val savedNT = newTargetOk
+            superPropOk = true; superCallOk = false; newTargetOk = true
             inClassField = true; inFunction = true; inAsync = false; inGenerator = false; val savedTop = atTop; atTop = false
             val vt = cur
             val e = assignment()
@@ -644,6 +696,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             fn.srcStart = vt.start; fn.srcEnd = prev!!.end
             value = at(FuncExpr(at(fn, vt)), vt)
             inClassField = savedField; inFunction = savedFn; inAsync = savedAsync; inGenerator = savedGen; atTop = savedTop
+            superPropOk = savedSP; superCallOk = savedSC; newTargetOk = savedNT
         }
         semi()
         return at(ClassMember("field", key, computed, isStatic, value, isPrivate), t)
@@ -732,21 +785,23 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
 
     /** Convert a parsed expression to a destructuring/assignment pattern. */
     private fun toPattern(n: Node, assign: Boolean): Node = when (n) {
-        is Ident -> n
+        is Ident -> { if (strict && (n.name == "eval" || n.name == "arguments")) error("Unexpected eval or arguments in strict mode"); n }
         is Member -> if (assign) n else error("Invalid destructuring target")
         is ArrayLit -> {
             val els = ArrayList<Node?>(); var rest: Node? = null
+            if (n.commaAfterSpread) error("Rest element must be last element")
             for ((i, e) in n.elements.withIndex()) {
-                if (e is Spread && i == n.elements.size - 1) rest = toPattern(e.arg, assign)
+                if (e is Spread && i == n.elements.size - 1) { if (e.arg is Assign || e.arg is AssignPattern) error("Invalid destructuring assignment target"); rest = toPattern(e.arg, assign) }
                 else els.add(e?.let { toPattern(it, assign) })
             }
             ArrayPattern(els, rest).also { it.line = n.line; it.col = n.col }
         }
         is ObjectLit -> {
             val props = ArrayList<PatProp>(); var rest: Node? = null
-            for (p in n.props) {
+            if (n.commaAfterSpread) error("Rest element must be last element")
+            for ((pi, p) in n.props.withIndex()) {
                 when (p.kind) {
-                    "spread" -> rest = toPattern(p.value!!, assign)
+                    "spread" -> { if (pi != n.props.size - 1) error("Rest element must be last element"); val a = p.value!!; if (a is ArrayLit || a is ObjectLit || a is Assign || (!assign && a !is Ident) || !(a is Ident || a is Member)) error("`...` must be followed by an assignable reference in assignment contexts"); rest = toPattern(a, assign) }
                     "init", "proto" -> props.add(PatProp(p.key, p.computed, toPattern(p.value!!, assign)))
                     else -> error("Invalid destructuring assignment target")
                 }
@@ -817,6 +872,8 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         var left: Node
         // private name `#x in obj`
         if (cur.type == T.PRIVATE && peek().type == T.KEYWORD && peek().value == "in") {
+            if (minPrec > 7) unexpected()
+            privateRef(cur.value, cur)
             val name = advance().value; advance()
             left = at(PrivateIn(name, binary(8)), t)
         } else left = unary()
@@ -878,6 +935,9 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         if (isK("new")) e = newExpression()
         else if (isK("super")) {
             advance()
+            if (isP("(")) { if (!superCallOk) error("'super' keyword unexpected here", t) }
+            else if (isP(".") || isP("[")) { if (!superPropOk) error("'super' keyword unexpected here", t) }
+            else error("'super' keyword unexpected here", t)
             e = at(SuperExpr(), t)
             funcStack.lastOrNull()?.usesSuper = true
         } else if (isK("import")) {
@@ -895,13 +955,13 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         while (true) {
             if (isP(".")) {
                 advance()
-                if (cur.type == T.PRIVATE) { val pt = cur; e = at(Member(e, at(PrivateName(advance().value), pt), false, false), t) }
+                if (cur.type == T.PRIVATE) { val pt = cur; privateRef(pt.value, pt); e = at(Member(e, at(PrivateName(advance().value), pt), false, false), t) }
                 else { val pt = cur; val name = if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else unexpected(); e = at(Member(e, at(Ident(name), pt), false, false), t) }
             } else if (isP("?.")) {
                 advance(); chain = true
                 if (isP("(")) { advance(); val args = arguments(); e = at(Call(e, args, true), t) }
                 else if (eat("[")) { val p = expression(); expect("]"); e = at(Member(e, p, true, true), t) }
-                else if (cur.type == T.PRIVATE) { val pt = cur; e = at(Member(e, at(PrivateName(advance().value), pt), false, true), t) }
+                else if (cur.type == T.PRIVATE) { val pt = cur; privateRef(pt.value, pt); e = at(Member(e, at(PrivateName(advance().value), pt), false, true), t) }
                 else { val pt = cur; val name = if (cur.type == T.IDENT || cur.type == T.KEYWORD) advance().value else error("Unexpected token"); e = at(Member(e, at(Ident(name), pt), false, true), t) }
             } else if (isP("[")) {
                 advance(); val p = expression(); expect("]"); e = at(Member(e, p, true, false), t)
@@ -918,11 +978,11 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
 
     private fun newExpression(): Node {
         val t = expect("new")
-        if (eat(".")) { expectId("target"); return at(MetaProp("new", "target"), t) }
-        var callee: Node = if (isK("new")) newExpression() else if (isK("import")) error("Cannot use new with import") else if (isK("super")) { advance(); at(SuperExpr(), t) } else primary()
+        if (eat(".")) { expectId("target"); if (!newTargetOk) error("new.target expression is not allowed here", t); return at(MetaProp("new", "target"), t) }
+        var callee: Node = if (isK("new")) newExpression() else if (isK("import")) error("Cannot use new with import") else if (isK("super")) { advance(); if (!(isP(".") || isP("[")) || !superPropOk) error("'super' keyword unexpected here", t); at(SuperExpr(), t) } else primary()
         if (callee is CoverParens) callee = finishCover(callee)
         while (true) {
-            if (isP(".")) { advance(); val pt = cur; if (cur.type == T.PRIVATE) callee = at(Member(callee, at(PrivateName(advance().value), pt), false, false), t) else { val name = advance().value; callee = at(Member(callee, at(Ident(name), pt), false, false), t) } }
+            if (isP(".")) { advance(); val pt = cur; if (cur.type == T.PRIVATE) { privateRef(pt.value, pt); callee = at(Member(callee, at(PrivateName(advance().value), pt), false, false), t) } else { val name = advance().value; callee = at(Member(callee, at(Ident(name), pt), false, false), t) } }
             else if (isP("[")) { advance(); val p = expression(); expect("]"); callee = at(Member(callee, p, true, false), t) }
             else if (cur.type == T.TEMPLATE) { val q = template(true); callee = at(TaggedTemplate(callee, q), t) }
             else break
@@ -972,6 +1032,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
                     return CoverParens(items, t, true, rest).also { it.line = t.line }
                 }
                 checkIdent(t)
+                if (inClassField && t.value == "arguments") error("'arguments' is not allowed in class field initializer or static initialization block", t)
                 advance()
                 if (t.value == "arguments") funcStack.lastOrNull()?.usesArguments = true
                 return at(Ident(t.value), t)
@@ -1019,24 +1080,25 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
     private fun arrayLiteral(): Node = allowIn { arrayLiteralInner() }
     private fun arrayLiteralInner(): Node {
         val t = expect("[")
-        val els = ArrayList<Node?>()
+        val els = ArrayList<Node?>(); var commaAfter = false
         while (!isP("]")) {
             if (isP(",")) { advance(); els.add(null); continue }
             val st = cur
             if (eat("...")) els.add(at(Spread(assignment()), st)) else els.add(assignment())
-            if (!isP("]")) expect(",")
+            if (!isP("]")) expect(",") else break
+            if (isP("]") && els.lastOrNull() is Spread) commaAfter = true
         }
         expect("]")
-        return at(ArrayLit(els), t)
+        return at(ArrayLit(els), t).also { it.commaAfterSpread = commaAfter }
     }
 
     private fun objectLiteral(): Node = allowIn { objectLiteralInner() }
     private fun objectLiteralInner(): Node {
         val t = expect("{")
-        val props = ArrayList<PropNode>()
+        val props = ArrayList<PropNode>(); var commaAfterSpread = false
         while (!isP("}")) {
             val pt = cur
-            if (eat("...")) { props.add(at(PropNode("spread", at(StrLit(""), pt), false, assignment()), pt)); if (!isP("}")) expect(","); continue }
+            if (eat("...")) { props.add(at(PropNode("spread", at(StrLit(""), pt), false, assignment()), pt)); if (!isP("}")) { expect(","); if (isP("}")) commaAfterSpread = true }; continue }
             var isAsync = false; var isGen = false; var kind = "init"
             if (isId("async") && !(peek().type == T.PUNCT && peek().value in setOf(",", ":", "(", "}", "=")) && !peek().nlBefore) { advance(); isAsync = true }
             if (eat("*")) isGen = true
@@ -1060,6 +1122,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             } else {
                 // shorthand (possibly with default for patterns)
                 if (keyTok.type != T.IDENT && !(keyTok.type == T.KEYWORD && keyTok.value in SET_PARSER_1)) error("Unexpected token")
+                checkIdent(keyTok)
                 val id = at(Ident((key as StrLit).value), keyTok)
                 if (id.name == "arguments") funcStack.lastOrNull()?.usesArguments = true
                 if (isP("=")) { advance(); val d = assignment(); props.add(at(PropNode("init", key, false, at(AssignPattern(id, d), keyTok), true), pt)) }
@@ -1068,7 +1131,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
             if (!isP("}")) expect(",")
         }
         expect("}")
-        return at(ObjectLit(props), t)
+        return at(ObjectLit(props), t).also { it.commaAfterSpread = commaAfterSpread }
     }
 
     private fun template(tagged: Boolean): TemplateLit {
