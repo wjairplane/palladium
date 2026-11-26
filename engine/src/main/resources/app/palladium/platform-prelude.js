@@ -27,6 +27,27 @@
   if (!g.Permissions) { const P = function () { throw new TypeError("Illegal constructor"); }; Object.defineProperty(P, 'name', { value: 'Permissions' }); def(g, 'Permissions', P); }
   if (!('orientation' in g)) Object.defineProperty(g, 'orientation', { get() { return g.innerWidth > g.innerHeight ? 90 : 0; }, set() {}, configurable: true, enumerable: true });
 
+  // navigator.serviceWorker as Chrome has it when no service worker is registered for the page: pages read it unguarded (NYT's pay.google.com frame calls
+  // navigator.serviceWorker.getRegistration()) or feature-detect it and register one. There are no service workers here: nothing is registered, ever.
+  if (g.EventTarget) {
+    const never = new Promise(() => {});
+    class ServiceWorkerContainer extends g.EventTarget {
+      constructor(k) { if (k !== SW_SECRET) throw new TypeError('Illegal constructor'); super(); this.oncontrollerchange = null; this.onmessage = null; this.onmessageerror = null; }
+      get controller() { return null; }
+      get ready() { return never; }
+      getRegistration() { return Promise.resolve(undefined); }
+      getRegistrations() { return Promise.resolve([]); }
+      register() { return Promise.reject(new DOMException('Failed to register a ServiceWorker: service workers are not supported by this browser.', 'NotSupportedError')); }
+      startMessages() {}
+    }
+    const SW_SECRET = {};
+    Object.defineProperty(ServiceWorkerContainer.prototype, Symbol.toStringTag, { value: 'ServiceWorkerContainer', configurable: true });
+    for (const k of ['controller', 'ready']) { const d = Object.getOwnPropertyDescriptor(ServiceWorkerContainer.prototype, k); d.enumerable = true; Object.defineProperty(ServiceWorkerContainer.prototype, k, d); }
+    def(g, 'ServiceWorkerContainer', ServiceWorkerContainer);
+    // navigator is made after this file runs: the window setup calls this once it has one (see ScriptRunner.installWindow), then it is gone
+    def(g, '__swInstall', function (nav) { if (!('serviceWorker' in nav)) Object.defineProperty(nav, 'serviceWorker', { value: new ServiceWorkerContainer(SW_SECRET), configurable: true, enumerable: true }); });
+  }
+
   if (!g.trustedTypes) {
     const mk = (name) => {
       const C = { [name]: class { constructor(k, s) { if (k !== SECRET) throw new TypeError('Illegal constructor'); Object.defineProperty(this, '_s', { value: s }); } toString() { return this._s; } toJSON() { return this._s; } } }[name];

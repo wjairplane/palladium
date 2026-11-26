@@ -1253,6 +1253,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             } catch (e: JSException) { false }
         }
         global.defineData("navigator", nav, PWC)
+        isolate { evalScript("if (globalThis.__swInstall) { __swInstall(navigator); delete globalThis.__swInstall; }", "sw-install.js") }
         // navigator.userAgentData, for a User-Agent that claims Chromium: the same brands, mobile flag and platform as the Sec-CH-UA headers
         RequestPolicy.chromeMajor(uaString)?.let { major ->
             val mobile = RequestPolicy.isMobile(uaString); val platform = RequestPolicy.platformName(uaString)
