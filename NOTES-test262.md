@@ -42,13 +42,13 @@ not skipped now; the committed baseline file counts 42,370 because the later ski
 
 | area | before | after |
 |---|---|---|
-| **overall** | 36,802 / 42,020 = 87.6% | 40,264 / 42,020 = **95.8%** |
+| **overall** | 36,802 / 42,020 = 87.6% | 40,726 / 42,020 = **96.9%** |
 | language/* | 87.0% | 97.1% |
-| built-ins/* | 89.4% | 94.3% |
+| built-ins/* | 89.4% | 96.8% |
 | annexB/* | 68.6% | 94.6% |
 
 Selected (before -> after): language/block-scope 33% -> 100%, language/expressions 88% -> 98%, language/statements 89% -> 98%,
-language/literals 60% -> 93%, language/identifiers 66% -> 93%, annexB/language 64% -> 93%, built-ins/RegExp 62% -> 85%, built-ins/Array 91% -> 95%,
+language/literals 60% -> 93%, language/identifiers 66% -> 93%, annexB/language 64% -> 93%, built-ins/RegExp 62% -> 85%, built-ins/Array 91% -> 95%, built-ins/TypedArray 84% -> 98% (resizable buffers), built-ins/Uint8Array 12% -> 100%,
 built-ins/Function 90% -> 98%, built-ins/Date 95% -> 99.8%, built-ins/Map/WeakMap 87/82% -> 100/99%, built-ins/DataView 80% -> 88%,
 built-ins/Iterator 84% -> 91%, built-ins/String 97% -> 99.6%, Array.fromAsync 0 -> 55 of 56.
 
@@ -72,14 +72,17 @@ built-ins/Iterator 84% -> 91%, built-ins/String 97% -> 99.6%, Array.fromAsync 0 
    `u`, `.`/classes were code points (`/^.$/.test('😀')` was true), captures were not reset per iteration (`/(?:(a)|b)*/.exec('ab')`), forward
    references, `(a*)*`, case folding for `iu`, empty matches. Adds duplicate named groups, `(?i:...)` modifiers, `v`-flag set syntax
    (`&&`, `--`, `\q{}`), Annex B syntax, all early errors, `d` indices incl. `groups`. `RegExp.prototype[@@split/@@matchAll/@@search]`, the
-   constructor and `compile` follow the spec (species, `lastIndex` writes that throw). `RStar` runs single-character loops without recursion.
+   constructor and `compile` follow the spec (species, `lastIndex` writes that throw). `RStar` runs single-character loops without recursion;
+   the search skips start positions by a literal first character or first class, and `^` patterns try only index 0.
+4. **New built-ins (ES2025/26):** resizable `ArrayBuffer` (`resize`, `maxByteLength`, `transfer`, length-tracking views), `Float16Array`,
+   `Math.f16round`, `DataView` float16, `Uint8Array` base64/hex, `Math.sumPrecise`, `RegExp.escape`; accessor functions are named `get x`/`set x`.
 
 ## Remaining big gaps (failing tests, after)
 * **\p{...} property escapes** (about 375 + 40 in unicodeSets): need Unicode data newer than the JDK's (Unicode 15 on JDK 21; the suite is on 17),
   Script_Extensions (we use Script), and properties of strings (`RGI_Emoji`...). Only data tables can fix this.
-* **Resizable ArrayBuffer** (`resize`, `maxByteLength`, length-tracking typed arrays and DataViews: about 360 tests in TypedArray, DataView,
-  Array methods on typed arrays, ArrayBuffer). Not started. `Float16Array`, `Math.f16round`, `DataView.getFloat16`, `Uint8Array.toBase64/fromBase64`,
-  `Math.sumPrecise`, `RegExp.escape`, `Iterator.concat`, JSON.parse source text access: new (ES2025/26) built-ins, none implemented.
+* Still missing new built-ins: `Iterator.concat` (37 tests), JSON.parse source text access (`JSON.rawJSON`, reviver `context`).
+  Resizable `ArrayBuffer` works (length-tracking typed arrays and DataViews); about 30 tests on callbacks that shrink a buffer mid-iteration
+  still differ.
 * **Direct eval inside parameter lists** (`eval("var arguments")` rules, `language/eval-code/direct`: about 146) and **`with` reference
   semantics** for compound assignment (the binding is resolved once; `language/expressions/{assignment,compound-assignment}` about 100).
 * **Mapped `arguments` objects** (`arguments[0] = x` does not write the parameter and vice versa; about 130): the VM keeps parameters in registers.
