@@ -13,7 +13,7 @@ import kotlin.test.*
 /** Scripts inserted by scripts (createElement('script') + appendChild...), document.write and defer, against a local server. */
 @Timeout(60)
 class DynamicScriptsTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

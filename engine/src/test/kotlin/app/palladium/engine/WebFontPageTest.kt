@@ -17,7 +17,7 @@ class WebFontPageTest {
     /** Measures web fonts with the advances of the registered font files; everything else 8 px per character. */
     class SfntMeasurer : TextMeasurer {
         val widthCalls = java.util.concurrent.atomic.AtomicInteger()
-        val fonts = ConcurrentHashMap<Long, Sfnt>(); val unregistered = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val fonts = ConcurrentHashMap<Long, Sfnt>(); val unregistered = java.util.concurrent.CopyOnWriteArrayList<Long>()
         override fun width(text: String, font: FontSpec): Double {
             widthCalls.incrementAndGet()
             val k = font.families.firstOrNull()?.let { WebFontKey.parse(it) } ?: return text.length * 8.0
@@ -33,13 +33,13 @@ class WebFontPageTest {
     }
 
     private val measurer = SfntMeasurer()
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = this@WebFontPageTest.measurer
         override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = null
         override fun log(msg: String) { logs.add(msg) }
     }
-    private val requests = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val servers = ArrayList<HttpServer>()
     private val pages = ArrayList<Page>()
     @AfterTest fun stop() { pages.forEach { it.shutdown() }; servers.forEach { it.stop(0) } }

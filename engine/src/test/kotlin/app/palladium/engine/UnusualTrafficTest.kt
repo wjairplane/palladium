@@ -103,7 +103,7 @@ class UnusualTrafficTest {
     private val setCookies = ConcurrentHashMap<String, List<String>>()
     private lateinit var server: HttpServer
     private lateinit var base: String
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

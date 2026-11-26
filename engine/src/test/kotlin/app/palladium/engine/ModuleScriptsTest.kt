@@ -12,7 +12,7 @@ import kotlin.test.*
 /** `<script type=module>` scripts that need no module graph: ordering, `nomodule`, the legacy fallback, MIME and CORS, errors; against a local server. */
 @Timeout(60)
 class ModuleScriptsTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -24,7 +24,7 @@ class ModuleScriptsTest {
     }
     private val servers = ArrayList<HttpServer>()
     private val pages = ArrayList<Page>()
-    private val seen = java.util.Collections.synchronizedList(ArrayList<String>())   // "path origin=<Origin> cookie=<Cookie>" per request
+    private val seen = java.util.concurrent.CopyOnWriteArrayList<String>()   // "path origin=<Origin> cookie=<Cookie>" per request
     @AfterTest fun stop() { pages.forEach { it.shutdown() }; servers.forEach { it.stop(0) } }
 
     /** Serves /<name>.js as `log.push('<name>')`, with [type] as its Content-Type, unless [routes] has the path ([body] to type); [extra] adds response headers. */

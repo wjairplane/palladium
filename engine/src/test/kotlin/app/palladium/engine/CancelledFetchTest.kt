@@ -14,7 +14,7 @@ import kotlin.test.*
 /** Leaving a page cancels its downloads: that is not an error to log, leaves no partial entry in the cache and does not break what shares the connection. */
 @Timeout(60)
 class CancelledFetchTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer { override fun width(text: String, font: FontSpec) = text.length * 8.0; override fun ascent(font: FontSpec) = 12.0; override fun descent(font: FontSpec) = 4.0 }
         override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = ImageInfo(10.0, 10.0, Any())

@@ -12,7 +12,7 @@ import kotlin.test.*
 /** What happens when memory runs out in a layout or a load, and the bounds of the text-measure cache. */
 @Timeout(60)
 class MemoryGuardTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile private var failMeasures = 0
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {

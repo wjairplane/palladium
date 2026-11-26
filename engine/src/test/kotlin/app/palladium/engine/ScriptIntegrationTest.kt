@@ -10,7 +10,7 @@ import kotlin.test.*
 /** Layout geometry, page events and observers together with real-time timers, stopping and hiding (the two features combined). */
 @Timeout(60)
 class ScriptIntegrationTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -37,7 +37,7 @@ class ScriptIntegrationTest {
 
     @Test fun scrollEventsAndIntersectionObserverWorkWhileTimersRun() {
         val redraws = AtomicInteger()
-        val moves = java.util.Collections.synchronizedList(ArrayList<Pair<Double, Double>>())
+        val moves = java.util.concurrent.CopyOnWriteArrayList<Pair<Double, Double>>()
         val p = page("<div style='height:3000px'></div><div id=far style='height:50px'></div><p id=s>-</p><p id=io>-</p><div style='height:3000px'></div>",
             "var c=0; setInterval(function(){ document.getElementById('n').textContent = ++c }, 10);" +
             "document.addEventListener('scroll', function(){ document.getElementById('s').textContent = 'scroll:' + scrollY });" +

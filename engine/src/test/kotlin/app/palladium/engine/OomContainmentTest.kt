@@ -13,7 +13,7 @@ import kotlin.test.*
 /** An OutOfMemoryError on an engine thread (the profiler's sampler, a script task, any guarded thread) must leave the app and its tabs running. */
 @Timeout(60)
 class OomContainmentTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

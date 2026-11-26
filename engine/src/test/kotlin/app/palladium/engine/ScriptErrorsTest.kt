@@ -8,7 +8,7 @@ import kotlin.test.*
 
 /** Engine faults and JS errors in page scripts: what reaches the log, and that nothing else stops. */
 class ScriptErrorsTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

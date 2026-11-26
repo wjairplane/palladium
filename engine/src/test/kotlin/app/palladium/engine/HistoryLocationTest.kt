@@ -15,7 +15,7 @@ import kotlin.test.*
 /** window.history and location against a [Tab]: URL changes without loading, popstate/hashchange, and script navigation. */
 @Timeout(60)
 class HistoryLocationTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
