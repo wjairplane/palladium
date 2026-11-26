@@ -267,7 +267,7 @@ class SelfTestController(
             val el = findAcrossFrames(sel) ?: continue
             pageView.ensureVisible(el)
             val r = pageView.screenRectOf(el)
-            val hitNode = if (r != null) pageView.hit(r[0] + r[2] * fx, r[1] + r[3] * fy, "self-test tap") else null
+            val hitNode = if (r != null) pageView.hit((r[0] + r[2] * fx).toFloat(), (r[1] + r[3] * fy).toFloat(), "self-test tap") else null
             val at = if (r != null) "(${(r[0] + r[2] * fx).toInt()},${(r[1] + r[3] * fy).toInt()})" else "(no box)"
             tab.click(hitNode ?: el, "$at y=${pageView.scrollYc.toInt()} [self-test tap-selector $sel]")
             val hitNote = if (hitNode == null) "nothing was hit there, tapped the element itself" else if (hitNode === el) "hit the element" else "hit <${(hitNode as? Element)?.localName ?: "text"}> inside or over it"

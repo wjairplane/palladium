@@ -25,11 +25,19 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
     override val support = MediaSupport(platform)
     private val states = java.util.IdentityHashMap<Element, MediaElementState>()
     private val all = java.util.concurrent.CopyOnWriteArrayList<MediaElementState>()
-    private val timer = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-media").also { it.isDaemon = true } }.also { it.removeOnCancelPolicy = true }
+    // threads only once a page really has a media element or a MediaSource (every frame of a page has a manager)
+    private var timerThread: ScheduledThreadPoolExecutor? = null
+    private val timer: ScheduledThreadPoolExecutor get() = synchronized(this) {
+        if (closed) throw java.util.concurrent.RejectedExecutionException("closed")
+        timerThread ?: ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-media").also { it.isDaemon = true } }.also {
+            it.removeOnCancelPolicy = true
+            it.scheduleWithFixedDelay({ try { sweep() } catch (e: Throwable) {} }, SWEEP_MS, SWEEP_MS, TimeUnit.MILLISECONDS)
+            timerThread = it
+        }
+    }
     private val mediaSources = HashMap<Int, MseMediaSource>()
     private val urlToSource = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private var nextMs = 1
-    init { timer.scheduleWithFixedDelay({ try { sweep() } catch (e: Throwable) {} }, SWEEP_MS, SWEEP_MS, TimeUnit.MILLISECONDS) }
 
     /** Lets go of the states of elements that have been out of the document for a while (their players went at 5 s). */
     private fun sweep() {
@@ -148,7 +156,11 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
     fun registerUrl(url: String, msId: Int) { urlToSource[url] = msId }
     fun revokeUrl(url: String) { urlToSource.remove(url) }
 
-    private val mseThread = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-mse").also { it.isDaemon = true } }
+    private var mseExecutor: java.util.concurrent.ExecutorService? = null
+    private val mseThread: java.util.concurrent.ExecutorService get() = synchronized(this) {
+        if (closed) throw java.util.concurrent.RejectedExecutionException("closed")
+        mseExecutor ?: java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-mse").also { it.isDaemon = true } }.also { mseExecutor = it }
+    }
     /** Runs a SourceBuffer's work (parsing an append) off the script thread, one after another. */
     fun mseWork(task: () -> Unit) { try { mseThread.execute { try { task() } catch (e: Throwable) { page.platform.log("media: mse work failed: $e") } } } catch (e: java.util.concurrent.RejectedExecutionException) {} }
 
@@ -172,7 +184,7 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
         synchronized(mediaSources) { mediaSources.values.forEach { it.readyState = "closed" }; mediaSources.clear() }
         urlToSource.clear()
         mseSink = null; eventPoster = null; taskPoster = null
-        timer.shutdownNow(); mseThread.shutdownNow()
+        synchronized(this) { timerThread?.shutdownNow(); mseExecutor?.shutdownNow() }
     }
 
     companion object { const val MAX_PLAYERS = 4; const val SWEEP_MS = 3000L; const val SWEEP_RELEASE_MS = 10_000L }
