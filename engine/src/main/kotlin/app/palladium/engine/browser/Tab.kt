@@ -79,6 +79,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         listener?.onOutOfMemory(this, where)
     }
 
+    override fun pagesInUse(): List<Page> = listOfNotNull(page, loadingPage).distinct()
+
     val url: String get() = history.getOrNull(index)?.url ?: page.url
     val title: String get() = page.title.ifEmpty { url }
     val canGoBack get() = index > 0
