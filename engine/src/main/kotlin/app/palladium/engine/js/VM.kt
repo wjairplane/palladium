@@ -121,10 +121,14 @@ private val CONTINUE = Any()
 
 class VM(val realm: Realm) {
     init { JsSampler.register(this) }
-    private companion object { const val POOL_REGS = 72; const val POOL_DEPTH = 64 }
+    private companion object {
+        const val POOL_REGS = 72; const val POOL_DEPTH = 64
+        /** How many script-to-script calls may be open at once without a Java call each (their frames live on the heap, a few hundred bytes apiece): V8 reaches about 10,000 for a plain recursive function on its default stack, so a page tuned to it (a promise polyfill resolving synchronously through hundreds of `then`s) must not run out here first. Past it a call goes through [run] like a call from native code and the [MAX_RUN_DEPTH] limit takes over. */
+        const val MAX_INLINE = 10400
+    }
     /** How many `run`s of this VM are active (0: idle). */
     @JvmField var depth = 0
-    /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack; Node allows about 2300 nested callbacks, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). */
+    /** How many `run`s may nest (a script calling a native that calls a script ...: map/forEach callbacks, thenables, getters). The script thread has 64 MB of stack and one nesting costs 3-4 KB of it (measured: forEach/map/getters/call/apply, 8 MB of stack holds about 2300), so 4000 use about 15 MB; Node allows 2500-4000 depending on the shape, 400 here broke promise libraries with a synchronous then-chain (Prebid's pbjs.Promise). A thread with less stack (a test, a worker) meets StackOverflowError first, which `run` turns into the same RangeError. */
     private val MAX_RUN_DEPTH = 4000
     private var ticks = 0
     /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
@@ -554,7 +558,7 @@ class VM(val realm: Realm) {
     private fun callArray(f: Frame): Frame {
         val args = arrayFromList(f.stack[--f.sp])
         val thisV = f.stack[--f.sp]; val fn = f.stack[--f.sp]
-        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < MAX_INLINE) {
             val nf = newFrame(fn, thisV, args, Undefined, reuse = true)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -567,7 +571,7 @@ class VM(val realm: Realm) {
         val args = arrayFromList(f.stack[--f.sp])
         val ctor = f.stack[--f.sp]
         if (!JS.isConstructor(ctor)) throw notCallable(f, ctor, "a constructor")
-        if (ctor is Closure && ctor.realm === realm && inlineDepth < 2000) {
+        if (ctor is Closure && ctor.realm === realm && inlineDepth < MAX_INLINE) {
             val nf = newConstructFrame(ctor, args, ctor)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -580,7 +584,7 @@ class VM(val realm: Realm) {
     private fun construct(f: Frame, argc: Int): Frame {
         val stack = f.stack; val base = f.sp - argc
         val ctor = stack[base - 1]
-        if (ctor is Closure && ctor.realm === realm && inlineDepth < 2000 && ctor.code.canConstruct(ctor)) {
+        if (ctor is Closure && ctor.realm === realm && inlineDepth < MAX_INLINE && ctor.code.canConstruct(ctor)) {
             val nf = takeFrame(ctor)
             var buf = nf.argBuf
             if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }
@@ -616,7 +620,7 @@ class VM(val realm: Realm) {
         val parent = active.getProto()
         if (parent == null || !parent.isConstructor) throw realm.typeError("Super constructor ${JS.toStringSafe(parent)} of anonymous class is not a constructor")
         val nt = ctorFrame(f).newTarget as? JSObject ?: throw realm.syntaxError("'super' keyword unexpected here")
-        if (parent is Closure && parent.realm === realm && inlineDepth < 2000) {
+        if (parent is Closure && parent.realm === realm && inlineDepth < MAX_INLINE) {
             val nf = newConstructFrame(parent, args, nt)
             nf.caller = f; inlineDepth++; tick()
             return nf
@@ -685,7 +689,7 @@ class VM(val realm: Realm) {
     private fun call(f: Frame, argc: Int): Frame {
         val stack = f.stack; val base = f.sp - argc
         val fn = stack[base - 2]; val thisV = stack[base - 1]
-        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < 2000) {
+        if (fn is Closure && fn.realm === realm && !fn.code.isGenerator && !fn.code.isAsync && !fn.code.isClassConstructor && inlineDepth < MAX_INLINE) {
             val nf = takeFrame(fn)
             var buf = nf.argBuf
             if (buf.size < argc) { buf = arrayOfNulls(if (argc < 4) 4 else argc); nf.argBuf = buf }

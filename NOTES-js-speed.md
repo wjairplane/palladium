@@ -139,3 +139,21 @@ Changes (VM): `ARG_RUN first-arg first-reg count` replaces runs of `ARG_REG` (30
 Measurements (desktop, HotSpot 21, this container; noise +-25% on the cold replay): worker computation ops 123.4 M -> 98.6 M (-20%); worker busy time of the reCAPTCHA replay (script task + computation, long budget) base 3.2 / 3.2 / 3.9 / 3.4 s, now 3.2 / 3.7 / 3.0 / 3.0 s (about -6%, inside the noise); with C1 only 4.3-4.4 -> 3.7-4.2 s (about -12%); warm second load of the page in the same JVM: the computation still takes 2.5-2.7 s, so it is not JIT warm-up: it is the number of ops times a high cost per op. **The aim of the task (computation under 1 s) was not reached; the factor is about 1.1-1.2x.** JsBench, three interleaved rounds each, geometric mean of new/base: 1.016, 1.041, 1.052 over the 17 older cases (calls 0.97, method calls 1.02, array loops 1.05, closures 1.10 and a re-measure with five interleaved pairs per case gave parity: method calls 168/170 ms, closures 155/157, array loops 181/186, calls 30/28), compile bundle 0.80; the two new cases `obfuscated decode` and `obfuscated dispatch` track this workload (103 ms and 57 ms after, 56 MB and 30 MB). BBC replay scripts ms (three interleaved runs): base 10.8 / 9.6 / 10.6 s, now 10.2 / 10.2 / 9.2 s; NYT replay: both reach the 16 s deadline, allocation 3688 / 3725 MB -> 3560 / 3665 MB.
 
 What would still give a lot (not done): a register-based instruction set (the profile is LOAD_REG/POP/STORE_REG/PUSH traffic: about half the ops would go), superinstructions for `LOAD_REG + GET_ELEM_I` (2.6% of pairs), `JUMP_FALSE_KEEP + POP` from `cond && expr;` statements (2.7%), compiling `a && b;` as `if (a) b;`; calls: `release` clears 40 registers and the argument buffer for each 30-parameter call and `call` copies the arguments twice (operand stack -> argBuf -> registers): reading the arguments straight from the caller's stack would cut about a third of the call cost (calls are about 30% of the samples).
+
+
+## Recursion depth (November 2026)
+Why: NYT's ad script `warp.media.net/js/tags/clientag.js` logged two unhandled `RangeError: Maximum call stack size exceeded`. Measured against Node 22 (plain `function f(n){return f(n+1)}`):
+
+| shape | Node 22 | before | after |
+|---|---|---|---|
+| plain recursion | 10460 | 5996 | 14396 |
+| 6 locals | 6969 | 5996 | 14396 |
+| getter / toString / valueOf / Proxy get / call / apply / Reflect.apply | 3138 / 2919 / 4184 / 3586 / 8966 / 8364 / 7842 | 3999 | 3999 |
+| forEach / map | 2789 / 2510 | 2998 | 3999 |
+| `for in` walker | 5457 | 5996 | 14396 |
+| `new F` recursion | 4482 | 5996 | 14396 |
+
+Cause: not the thread (`palladium-js` and the workers on it already have 64 MB; a nested native re-entry costs 3-4 KB of Java stack, 4000 of them 15 MB). Two counters: `inlineDepth < 2000` (script-to-script calls with heap frames, shared by every nested `run`) and `MAX_RUN_DEPTH = 4000` (nested `run`s). After 2000 open frames every further call went through `run`, so a plain function overflowed at 2000 + 4000. Now `MAX_INLINE = 10400` (heap frames, no Java stack) and the run limit stays 4000. `StackOverflowError` is still turned into the same RangeError by `run` (a thread with 1 MB gets it earlier; `RecursionDepthTest` covers both).
+`RecursionDepthTest`: depth per shape, overflow caught and the engine working afterwards (also `finally` blocks and promise jobs), infinite recursion through getters, setters, toString, valueOf, toJSON, Proxy traps and JSON replacers on 64 MB and 1 MB.
+
+clientag.js itself: its Promise polyfill resolves synchronously; `i(t)` (`n.promise.then(() => i(t))`) recurses without end when the IntersectionObserver callback resolves `n` while another element's waiter is still pending (`n = v6()` runs after `n.resolve()` returns, so the waiter sees the already-resolved `n`). The same code overflows in V8 (reproduced in Node 22), so that error is likely also thrown in Chrome; the depth raise cannot remove it.
