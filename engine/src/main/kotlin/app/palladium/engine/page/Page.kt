@@ -577,6 +577,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     private fun guessMime(u: String) = when (u.substringBefore('?').substringAfterLast('.').lowercase()) { "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"; "gif" -> "image/gif"; "webp" -> "image/webp"; "svg" -> "image/svg+xml"; else -> "" }
 
     // ------------------------------------------------------------------ Resources / PaintHost
+    override fun videoSize(e: Element): Pair<Double, Double>? = mediaManager?.stateFor(e, false)?.let { if (it.videoWidth > 0 && it.videoHeight > 0) it.videoWidth.toDouble() to it.videoHeight.toDouble() else null }
     override fun image(url: String): ImageInfo? {
         val v = images[url]
         if (v !is ImageInfo && Thread.currentThread() === layoutThread) layoutMisses.putIfAbsent(url, NO_GUESS)
@@ -728,11 +729,12 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         val v = doc.renderVersion
         val env = env()
         val sv = sheetsVersion
+        val mv = mediaLayoutVersion
         layoutMisses.clear(); layoutThread = Thread.currentThread()
         val fv = fontSet.loadVersion.get()
         val scoped = scopedSheets()
         val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
-        tree = t; treeSheetsVersion = sv; treeFontsVersion = fv
+        tree = t; treeSheetsVersion = sv; treeFontsVersion = fv; treeMediaVersion = mv
         layoutDocVersion = v
         dirty = false
         frames.layoutChildren(t)
@@ -772,6 +774,9 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     @Volatile private var sheetsVersion = 0
     @Volatile private var treeSheetsVersion = -1
     @Volatile private var treeFontsVersion = -1
+    /** Counts the times a media element learned its picture size (a layout made before it is out of date: see [treeStillCurrent]). */
+    @Volatile internal var mediaLayoutVersion = 0
+    @Volatile private var treeMediaVersion = 0
     override fun imageSizeGuessed(url: String, w: Double, h: Double) { if (Thread.currentThread() === layoutThread) layoutMisses[url] = doubleArrayOf(w, h) }
 
     /**
@@ -782,7 +787,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     fun treeStillCurrent(): Boolean = synchronized(monitor) { treeStillCurrentNow() }
     private fun treeStillCurrentNow(): Boolean {
         val t = tree ?: return false
-        if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion || treeFontsVersion != fontSet.loadVersion.get()) return false
+        if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion || treeFontsVersion != fontSet.loadVersion.get() || treeMediaVersion != mediaLayoutVersion) return false
         val a = t.engine.env; val b = env()
         if (a.vw != b.vw || a.vh != b.vh || a.darkMode != b.darkMode || a.resolution != b.resolution || a.deviceW != b.deviceW || a.deviceH != b.deviceH || a.scripting != b.scripting) return false
         for ((u, g) in layoutMisses) {

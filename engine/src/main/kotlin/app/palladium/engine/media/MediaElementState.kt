@@ -28,6 +28,8 @@ interface MediaEnv {
     fun log(line: String)
     /** The element's picture or controls changed: draw again. */
     fun repaint()
+    /** The element's size changed (its video's size became known): lay the page out again. */
+    fun relayout() {}
     /** True once the user has tapped or typed in this page (Chrome's "sticky activation"). */
     fun userActivated(): Boolean
     fun resolve(url: String): String
@@ -221,6 +223,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         this.info = info
         metadataReady = true
         hasAudio = info.hasAudio; hasVideo = info.hasVideo
+        val sizeChanged = videoWidth != info.width || videoHeight != info.height
         videoWidth = info.width; videoHeight = info.height
         val d = info.durationSec
         val old = duration
@@ -231,7 +234,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (owner.isVideo && info.width > 0 && info.height > 0) fire("resize")
         env.log("media: $label metadata: ${info.videoCodec.ifEmpty { "-" }} / ${info.audioCodec.ifEmpty { "-" }} ${info.width}x${info.height} duration ${if (duration.isInfinite()) "unknown" else "%.2f".format(duration)} s, decoder ${info.decoder.ifEmpty { "?" }}")
         if (defaultStart > 0) { val t = defaultStart; defaultStart = -1.0; seekInternal(t) }
-        env.repaint()
+        if (sizeChanged && owner.isVideo) env.relayout() else env.repaint()
     }
 
     fun onFirstFrame() {

@@ -83,6 +83,8 @@ interface Resources {
     /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
     fun imageSizeGuessed(url: String, w: Double, h: Double) {}
     /** What [img] shows (`srcset`, `sizes`, `<picture>`, `src`); by default its `src`. */
+    /** The picture size of the `<video>` [e] once its player knows it, else null (a video without width and height attributes is laid out at that size). */
+    fun videoSize(e: Element): Pair<Double, Double>? = null
     fun imageChoice(img: Element, baseUrl: String): ImageChoice? = img.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { ImageChoice(UrlUtil.resolve(baseUrl, it), 1.0) }
 }
 

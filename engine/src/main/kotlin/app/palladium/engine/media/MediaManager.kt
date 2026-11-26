@@ -66,6 +66,7 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
     }
     override fun log(line: String) { page.platform.log(line) }
     override fun repaint() { page.requestRepaint() }
+    override fun relayout() { page.mediaLayoutVersion++; page.scriptsChanged(true) }
     override fun userActivated(): Boolean {
         var p: Page? = page
         while (p != null) { if (p.lastActivationMs != 0L) return true; p = p.parentPage }

@@ -66,6 +66,16 @@ class MediaPaintTest {
         assertTrue(g.text.isEmpty(), "no controls without the controls attribute: ${g.text}")
     }
 
+    @Test fun aVideoWithoutAttributesTakesItsPictureSizeOnceKnownAndLaysOutAgain() {
+        val p = open("<video id=v src='/a.mp4' style='width:200px'></video>")
+        val v = p.doc.getElementById("v")!!
+        paint(p); until("a player") { fake.players.size == 1 }
+        assertEquals(100.0, (p.ensureLayout().boxes[v] as ReplacedBox).h, 0.5)   // 300 x 150 until the player knows
+        fake.players[0].metadata(MediaInfo(10.0, 320, 180, hasVideo = true))
+        until("laid out again") { (p.ensureLayout().boxes[v] as ReplacedBox).h > 110.0 }
+        assertEquals(112.5, (p.ensureLayout().boxes[v] as ReplacedBox).h, 0.5)
+    }
+
     @Test fun aWideVideoIsFittedInsideItsBoxWithObjectFitContain() {
         val p = open("<video src='/a.mp4' width=320 height=320></video>")
         paint(p); until("a player") { fake.players.size == 1 }

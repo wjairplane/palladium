@@ -211,7 +211,15 @@ class BoxBuilder(
         }
         if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleFast() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleFast() ?: 150.0) }
         if (kind == ReplacedKind.IFRAME) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
-        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleFast() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleFast() ?: 150.0 }
+        if (kind == ReplacedKind.VIDEO) {
+            // the size of the picture once the player knows it (a poster-less video is 300 x 150 until then); width/height attributes win, a missing one follows the picture's ratio
+            val vs = res.videoSize(c)
+            val aw = c.getAttribute("width")?.toDoubleFast(); val ah = c.getAttribute("height")?.toDoubleFast()
+            if (vs != null && vs.first > 0 && vs.second > 0) {
+                rb.intrinsicW = aw ?: if (ah != null) ah * vs.first / vs.second else vs.first
+                rb.intrinsicH = ah ?: if (aw != null) aw * vs.second / vs.first else vs.second
+            } else { rb.intrinsicW = aw ?: 300.0; rb.intrinsicH = ah ?: 150.0 }
+        }
         if (kind == ReplacedKind.SVG) {
             val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
             val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
