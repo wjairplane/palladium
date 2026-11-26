@@ -185,3 +185,50 @@ Device: NYT open 120 s (heap 330 MB, no guard event, scripts live), then BBC: lo
 Load times of the BBC replay: 4.6-7 s before and after (machine noise +-30%); the extra GC costs about 0.1-0.7 s on the release thread, not on the load.
 
 Test: `PageRetireTest.leavingAPageCollectsItsGarbageWithoutHelp` (never calls `System.gc()` itself; fails without the fix). Expect on the tablet: no `memory: ... caches dropped` in the BBC-after-NYT step and `low` near the baseline BBC step.
+
+---
+
+# 2026-11-26: "low MB" climbs 4 -> 265 over a self-test run, and a 16 s GC stall (tablet/phone, build 03e9f89, 512 MB heap)
+
+Run: Wikipedia, BBC, timeanddate, NYT (120 s), BBC, Wikipedia, MDN, Google x4, reCAPTCHA, YouTube. "low MB since the last load": 4, 47, 108, 146, 156, 259, 265. Step 6 (Wikipedia after BBC) took 16,254 ms (first shown at 15,188 ms): `51 GCs 16445 ms (101%), 50 blocking 16127 ms`, `memory: heap 489/512 MB, caches dropped, now heap 305/512 MB`, and BBC's `dotcom-ads.js` "slow script 28572 ms" running on after `scripts: stopped (navigating away)` (a script thread that waits for every allocation).
+
+## The leak: `NoLayout.events` (a static) kept the last worker's realm and Page
+Found with `MemSoak` + `RefPath` (SOAK_PATH=1, replay NYT -> BBC, 512 MB, 411 px wide):
+```
+static NoLayout.events : WindowApis$install$1$38 -> ..$host : DomBindings$Host -> Host.log : WorkerRunner$$Lambda
+  -> arg$1 : WorkerRunner -> WorkerRunner.page : Page
+```
+`WindowApis.install` ends with `layout.events = object : ScriptLayoutEvents {...}` (scroll/resize/media-query delivery). A window has its own `PageLayout` bridge, but a worker's realm is installed with `DomBindings.install(realm, doc, NoLayout)` and `NoLayout` is one process-wide `object`: its `events` property really stored the listener. So the **last worker made anywhere** (a page's, or one inside an iframe: NYT's ad and pay frames, reCAPTCHA, BBC's blob worker) kept its host -> log lambda -> `WorkerRunner` -> `Page` (and through the page the document, render tree, scripts, parentPage chain, `FrameContext`s) reachable after the page was left and `release()`d. Each later page with a worker replaced the previous one, which is why the device's figure stepped up by about one page at a time: BBC (worker) stayed through timeanddate (low 108), NYT's frames' workers took over (146, 156 on BBC), BBC's again (259 on Wikipedia, 265 on MDN), instead of the 5-100 MB the pages need. Not found by the earlier NYT -> BBC replays because the NYT/BBC snapshots there were checked with `PageRetireTest`, whose pages have no workers.
+Fix: `NoLayout.events` is a no-op property (never stores). Test: `PageLeakTest` (below); without the fix it fails with 11 of 156 references left (the last page's FrameContexts, frame Pages, Documents, Realms, and a frame worker's Realm).
+
+Why the heap looked worse on the device than on the desktop: ART collects lazily and a retained page cannot be collected at all, so each retained ~100-260 MB page was permanent heap; the next page loaded into what was left (489/512 MB at Wikipedia), every allocation then waited for a blocking collection, and the layout thread (the only caller of `Memory.check`) got to run only after 15 s.
+
+## Other paths checked, nothing found
+Frames' Pages/FrameContexts/realms (same-origin and cross-origin, nested, removed, navigated twice, srcdoc, document.write'n blank frames), worker realms (URL, blob, in frames), MessagePorts handed to workers and frames, closures of one window stored in another (`parent.x = function`, `frame.registered` read by the parent), `Realm.foreignWork` (a frame calling a function of its parent that queues a timer there), 200 pending timers, intervals, rAF loops, a never-answered fetch, a MutationObserver: all collectable after navigation (`PageLeakTest`). `HttpClient` blob store drops the creating page's blobs (`dropOwner`). Not retained: the app's log ring (400 lines x <= 4000 chars, 1.6 MB at most), the self-test's own copy (`MAX_LOG_LINES` 6000, `MAX_STEP_LINES` 1500: about 5-10 MB while a run goes; it is the harness, not the browser), the profiler's samples (cleared per session, off above `Memory.PRESSURE`).
+
+## The guard no longer waits for a layout
+Before: `Memory.check(page)` ran only after a layout of that page, at 85% of the heap, at most every 5 s, and `System.gc()` ran on the layout thread. With a starved layout thread (every allocation waiting for a blocking GC) the first check came 15 s into the load.
+Now `Memory` has a daemon watcher thread (`palladium-memwatch`, started with the first `Tab`, one look every 250 ms, `Memory.watchOnce`): over **80%** of the heap (`SOFT`), or when the runtime reports a **blocking GC** since the last look (`Profiler.gcStats`, ART's `art.gc.blocking-gc-count`, wired by the app) and the heap is over **50%**, it drops the caches of every tab's shown and loading page and the shared caches and collects (`memory: heap 420/512 MB (heap over 80%), caches dropped, now ...`). The scripts of those pages stop only if the heap is still over 85% after that (as before). `Memory.check` (after a layout) uses the same relief at 80%. At most one relief per 5 s. Tests: `MemoryWatchTest` (override of used/max, soft limit, still-full stops scripts, the blocking-GC trigger and its 50% floor, the layout path, the thread itself).
+Not verified on ART: only the JVM. On the next device run the first signs should be a single `memory: ... caches dropped` line within about a second of a heap over 80%, never a profile line with tens of blocking GCs. With the leak gone the self-test's steps 5 and 6 should show no `memory:` line at all (the plan's checks say so).
+
+## Numbers (desktop replays; `/tmp/claude-0/leak/path.sh`: MemSoak, `-Xmx512m`, 411x792, JS on, one Tab, NYT open 60 s; live set in MB after a forced GC, 3 s after each load)
+| step | before (03e9f89) | after |
+|---|---|---|
+| 1 Wikipedia Cat | 63 | 64 |
+| 2 BBC | 114 | 114 |
+| 3 timeanddate | 46 | 46 |
+| 4 NYT (60 s) | 293 | 308 (hydration progress at that second) |
+| 5 BBC after NYT | **371** | **113** |
+| 6 Wikipedia after BBC | **336** | **87** |
+| 7 MDN | **304** | **53** |
+| after the tab is closed | 306 | 56 |
+Second round of the same seven pages with the fix: 88, 115, 42, 297, 112, 87, 52, closed 55: flat. A stale-Page search from every static (`SOAK_PATH=1`) finds `NoLayout.events -> ... -> Page` before and "none found" after. The same run at 1385 px (`/tmp/claude-0/soak/run.sh`, 7 sites): 84, 177, 48, 445 (NYT at the guard's ceiling), 441, 474, 430 before. Replays have no ad frames and BBC's replayed page makes no worker, so the unit test is what covers those; the NYT workers/frames path above was the replay's own retainer.
+
+## Tests
+`PageLeakTest` (engine): three heavy sites x 2 rounds in one `Tab`, each with a URL worker, a blob worker (revoked at once), a MessageChannel handed to the worker, same-origin and cross-origin frames with their own frames and workers, frames made, navigated and removed by script (srcdoc, blank + `document.write`, `src` change), closures crossing windows, a frame calling into its parent, timers, intervals, rAF, a hung fetch, a MutationObserver; after the tab moves to a plain page every Page, Document, RenderTree, FrameContext, frame Page/Document and every Realm (windows, frames, workers) must be collectable. `MemoryWatchTest` (above).
+
+---
+
+# 2026-11-26: smaller fixes of the same run
+* **Worker from a revoked blob URL** (BBC: `new Worker(URL.createObjectURL(blob))`, `revokeObjectURL` on the next line; log: `workers: #1 script failed to load: Failed to fetch a blob URL that does not exist or was revoked`). The script was fetched later on the pool, after the revoke. A `blob:` URL is now resolved to its bytes when the `Worker` is constructed (`WorkerSet.create` -> `WorkerRunner.blobResponse`, dropped once the script is in), as in Chrome. Same rule at the call for `importScripts(blob:)`, `fetch(blob:)` (resolved in `prepare`, on the script thread) and async `XMLHttpRequest.send` (`__net.blobRead`). Tests: `WorkersTest.aWorkerFromAnAlreadyRevokedBlobUrlStillStarts` (classic and module), `fetchAndImportScriptsOfABlobUrlResolveAtTheCall`.
+* **`navigator.serviceWorker`** (NYT's pay.google.com frame: "Cannot read properties of undefined (reading 'getRegistration')"): a `ServiceWorkerContainer` (an `EventTarget`) as Chrome has it with no registered workers: `getRegistration()` -> undefined, `getRegistrations()` -> [], `register()` rejects with a `NotSupportedError` DOMException, `ready` never settles, `controller` null (`platform-prelude.js`, installed by `ScriptRunner.installWindow` once `navigator` exists). Replays of Wikipedia, BBC, NYT and MDN (before/after): script error, unhandled-rejection and `workers:` counts identical (BBC 0/4, MDN 0/0, NYT 4/2, Wikipedia 0/0); the NYT and MDN bundles mention `serviceWorker` and their logs did not change. Test: `PlatformPreludeTest.navigatorServiceWorkerWithoutRegistrations`.
