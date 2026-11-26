@@ -11,6 +11,7 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.BlobStore
 import app.palladium.engine.net.Charsets
 import app.palladium.engine.net.Request
+import app.palladium.engine.net.Response
 import java.util.PriorityQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Future
@@ -92,7 +93,9 @@ internal class WorkerSet(val owner: ScriptRunner, val page: Page) {
         if (target == "!" || (target != "null" || !url.startsWith("data:", true)) && target != creator)
             throw JSException(parent.construct(parent.global.get("DOMException", parent.global) as JSObject, arrayOf("Failed to construct 'Worker': Script at '${url.take(200)}' cannot be accessed from origin '$creator'.", "SecurityError")))
         val id = nextId++
-        val w = WorkerRunner(id, this, parent, cb, url, name, module)
+        // A blob: URL is resolved to its data when the Worker is constructed (as in Chrome): the page may revoke it right away.
+        val blob = if (url.startsWith("blob:", true)) page.http.blobs.response(url) else null
+        val w = WorkerRunner(id, this, parent, cb, url, name, module, blob)
         created++
         val top = page.topPage.workerCount
         if (top.incrementAndGet() > WorkerLimits.MAX_PER_PAGE) {
@@ -124,6 +127,8 @@ internal class WorkerSet(val owner: ScriptRunner, val page: Page) {
 internal class WorkerRunner(
     val id: Int, private val set: WorkerSet, private val parentRealm: Realm, private val cb: Any?,
     val url: String, private val name: String, private val module: Boolean,
+    /** The main script's data when [url] is a `blob:` URL, taken when the worker was constructed (the URL may be revoked since). */
+    @Volatile private var blobResponse: Response? = null,
 ) {
     private val owner = set.owner
     private val page = set.page
@@ -174,9 +179,10 @@ internal class WorkerRunner(
 
     private fun loadMain() {
         try {
-            if (module) { val ok = fetchGraph(url); if (!ok) { fail("module script failed to load"); return } }
+            if (module) { val ok = fetchGraph(url); blobResponse = null; if (!ok) { fail("module script failed to load"); return } }
             else {
                 val text = fetchText(url)
+                blobResponse = null
                 post("script", scriptBudget) { runClassicMain(text) }
                 return
             }
@@ -190,8 +196,8 @@ internal class WorkerRunner(
         terminate("load failed")
     }
 
-    private fun fetchText(abs: String): String = page.fetchingNow {
-        val resp = page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url, mode = "same-origin", destination = "worker", referrerPolicy = page.referrerPolicy))
+    private fun fetchText(abs: String, resolved: Response? = null): String = page.fetchingNow {
+        val resp = resolved ?: (if (abs == url) blobResponse else null) ?: page.http.fetch(Request(abs, headers = mapOf("Accept" to "*/*"), referrer = page.url, mode = "same-origin", destination = "worker", referrerPolicy = page.referrerPolicy))
         if (!resp.ok) throw java.io.IOException("HTTP ${resp.status}")
         Charsets.decode(resp.body, resp.contentType.ifEmpty { "text/javascript" })
     }
@@ -301,8 +307,10 @@ internal class WorkerRunner(
         for (u in a) {
             val abs = try { UrlUtil.resolve(if (url.startsWith("blob:", true) || url.startsWith("data:", true)) page.doc.url else url, JS.toStringSafe(u)) } catch (e: Exception) { throw realm.syntaxError("Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${JS.toStringSafe(u)}' is invalid.") }
             val t0 = System.nanoTime()
+            // a blob: URL names its data at the call, not when the download gets its turn on the pool
+            val blob = if (abs.startsWith("blob:", true)) page.http.blobs.response(abs) else null
             val text = try {
-                val f = page.submitFetch { fetchText(abs) }
+                val f = page.submitFetch { fetchText(abs, blob) }
                 futures.add(f)
                 f.get(WorkerLimits.IMPORT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             } catch (e: Exception) {

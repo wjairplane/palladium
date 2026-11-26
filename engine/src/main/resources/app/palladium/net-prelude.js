@@ -216,6 +216,8 @@
     send(body = null) {
       if (this.readyState !== 1) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError');
       const fail = () => { this._setState(4); this._fire('error'); this._fire('loadend'); };
+      // a blob: URL names its data when send() is called (revoking it right after is fine), not when the deferred run gets its turn
+      const pre = this._async && /^blob:/i.test(this._url) ? N.blobRead(this._url) : null;
       const run = () => {
         if (this._aborted) return;
         let eb;
@@ -225,6 +227,7 @@
           this._fire('loadstart');
         } catch (e) { fail(); return; }
         const args = [this._method, this._url, this._h._pairs(), eb ? eb.bytes : null, this.withCredentials ? 'include' : 'same-origin'];
+        if (pre) { received(pre); return; }
         if (!this._async) { let r; try { r = N.fetch(...args); } catch (e) { fail(); return; } received(r); return; }
         try { N.fetchAsync(...args, (err, r) => { if (this._aborted) return; if (err !== null) fail(); else received(r); }); } catch (e) { fail(); }
       };

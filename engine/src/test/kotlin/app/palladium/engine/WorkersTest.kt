@@ -96,6 +96,41 @@ class WorkersTest {
         assertTrue(r.contains("data:y:data:"), r.toString())
     }
 
+    /** The blob is resolved when the Worker is constructed: BBC revokes the URL on the next line (Chrome allows it). */
+    @Test fun aWorkerFromAnAlreadyRevokedBlobUrlStillStarts() {
+        val p = open("""
+            var u = URL.createObjectURL(new Blob(["onmessage = function (e) { postMessage('revoked-ok:' + e.data); };"], { type: 'text/javascript' }));
+            var w = new Worker(u); URL.revokeObjectURL(u);
+            w.onmessage = function (e) { log(e.data); }; w.onerror = function () { log('error'); };
+            w.postMessage('x');
+            var m = URL.createObjectURL(new Blob(["export const v = 7; postMessage('module-ok');"], { type: 'text/javascript' }));
+            var mw = new Worker(m, { type: 'module' }); URL.revokeObjectURL(m);
+            mw.onmessage = function (e) { log(e.data); }; mw.onerror = function () { log('module-error'); };
+        """.trimIndent())
+        val r = results(p, 2)
+        assertTrue(r.contains("revoked-ok:x"), r.toString() + synchronized(logs) { logs.filter { it.contains("worker") } })
+        assertTrue(r.contains("module-ok"), r.toString())
+        assertTrue(synchronized(logs) { logs.none { it.contains("script failed to load") } }, "worker load failed: " + synchronized(logs) { logs.filter { it.contains("worker") } })
+    }
+
+    /** `fetch(blobUrl)` and `importScripts(blobUrl)` read the data at the call too: revoking right after the call changes nothing. */
+    @Test fun fetchAndImportScriptsOfABlobUrlResolveAtTheCall() {
+        files["/imp.js"] = "onmessage = function () { var u = URL.createObjectURL(new Blob(['self.imported = \\'yes\\''], { type: 'text/javascript' })); importScripts(u); URL.revokeObjectURL(u); postMessage('imported:' + self.imported); };"
+        val p = open("""
+            var u = URL.createObjectURL(new Blob(['hello blob'], { type: 'text/plain' }));
+            fetch(u).then(function (r) { return r.text(); }).then(function (t) { log('fetched:' + t); }, function (e) { log('fetch-failed:' + e.message); });
+            var x = new XMLHttpRequest(); x.open('GET', u); x.onload = function () { log('xhr:' + x.responseText); }; x.onerror = function () { log('xhr-failed'); }; x.send();
+            URL.revokeObjectURL(u);
+            var w = new Worker('/imp.js');
+            w.onmessage = function (e) { log(e.data); };
+            w.postMessage('go');
+        """.trimIndent())
+        val r = results(p, 3)
+        assertTrue(r.contains("fetched:hello blob"), r.toString())
+        assertTrue(r.contains("xhr:hello blob"), r.toString())
+        assertTrue(r.contains("imported:yes"), r.toString())
+    }
+
     @Test fun moduleWorkerImportsModules() {
         files["/lib.mjs"] = "export const answer = 40; export function add(a, b) { return a + b; }"
         files["/w.mjs"] = "import { answer, add } from './lib.mjs'; const url = import.meta.url; onmessage = (e) => postMessage({ v: add(answer, e.data), url: url.slice(url.lastIndexOf('/')), classic: typeof importScripts }); const m = await import('./lib.mjs'); postMessage('dyn:' + m.answer);"

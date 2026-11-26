@@ -62,7 +62,7 @@ object NetApis {
         method(net, "blobRevoke", 1) { _, a, _ -> http.blobs.revoke(str(a.arg(0))); Undefined }
         method(net, "base", 0) { _, _, _ -> docUrl }
         /** A request as the script made it, checked and ready to go to the network (built on the script thread). */
-        class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean, val noCors: Boolean = false)
+        class Prepared(val method: String, val abs: String, val cross: Boolean, val headers: Map<String, String>, val body: ByteArray?, val withCreds: Boolean, val noCors: Boolean = false, val blob: app.palladium.engine.net.Response? = null)
         class Result(val status: Int, val url: String, val cross: Boolean, val headers: List<Pair<String, String>>, val body: ByteArray, val opaque: Boolean = false)
         class FetchError(msg: String) : Exception(msg)
         fun prepare(a: Array<Any?>): Prepared {
@@ -78,7 +78,9 @@ object NetApis {
             val body = if (method == "GET" || method == "HEAD") null else TypedArrays.bytesOf(a.arg(3))
             val withCreds = when (creds) { "omit" -> false; "include" -> true; else -> !cross }
             if (cross || (method != "GET" && method != "HEAD")) headers["Origin"] = docOrigin
-            return Prepared(method, abs, cross, headers, body, withCreds, noCors = cross && a.size > 6 && str(a.arg(6)) == "no-cors")
+            // a blob: URL is resolved when fetch()/send() is called, not when the request's turn on the pool comes: revoking it right after is fine
+            val blob = if (scheme == "blob") http.blobs.response(abs) else null
+            return Prepared(method, abs, cross, headers, body, withCreds, noCors = cross && a.size > 6 && str(a.arg(6)) == "no-cors", blob = blob)
         }
         /** The network part, CORS checks included; no JS values, so it can run on another thread. */
         fun perform(q: Prepared): Result {
@@ -99,7 +101,7 @@ object NetApis {
                             throw FetchError("Failed to fetch: CORS preflight failed for ${q.abs}")
                     }
                 }
-                val resp = http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds, mode = if (q.noCors) "no-cors" else "cors", referrerPolicy = referrerPolicy()))
+                val resp = q.blob ?: http.fetch(Request(q.abs, q.method, q.headers, q.body, ref, credentials = q.withCreds, mode = if (q.noCors) "no-cors" else "cors", referrerPolicy = referrerPolicy()))
                 // mode 'no-cors' (beacons: `fetch(url, { mode: 'no-cors' })`): the request goes out, the page gets an opaque response (status 0, nothing readable)
                 if (q.noCors) return Result(0, "", true, emptyList(), ByteArray(0), opaque = true)
                 var exposed = emptySet<String>()
@@ -124,6 +126,11 @@ object NetApis {
             out.defineData("headers", newArray(res.headers.map { newArray(listOf(it.first, it.second)) }), PWEC)
             out.defineData("body", TypedArrays.newUint8Array(r, res.body), PWEC)
             return out
+        }
+        // the data a blob: URL names right now, shaped like a fetch result (XMLHttpRequest.send takes it before its deferred run), or null
+        method(net, "blobRead", 1) { _, a, _ ->
+            val resp = http.blobs.response(str(a.arg(0))) ?: return@method JSNull
+            toJs(Result(resp.status, resp.url, false, resp.headers.filterKeys { it != null }.map { it.key.lowercase() to it.value.joinToString(", ") }, resp.body))
         }
         method(net, "fetch", 5) { _, a, _ -> try { toJs(perform(prepare(a))) } catch (e: FetchError) { throw typeError(e.message ?: "Failed to fetch") } }
         // fetch and async XMLHttpRequest on a live page: the network runs on the page's pool and the result comes back as a task,
