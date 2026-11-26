@@ -182,6 +182,7 @@ internal class CodecPlayer(
     }
 
     private fun run() {
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) } catch (e: Throwable) {}   // sound must not wait for the page's busy threads
         try {
             if (!open()) return
             openedOk = true

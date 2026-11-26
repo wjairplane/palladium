@@ -25,6 +25,7 @@ class HttpRangeSource private constructor(
     private var worker: Thread? = null
     @Volatile var requests = 0; private set
     @Volatile var bytesFetched = 0L; private set
+    @Volatile private var maxEnd = 0L
 
     private fun request(start: Long, endIncl: Long) = Request(url, "GET", mapOf("Range" to "bytes=$start-$endIncl", "Accept" to "*/*"), null, referrer,
         credentials = true, mode = "no-cors", destination = dest, referrerPolicy = policy)
@@ -44,7 +45,7 @@ class HttpRangeSource private constructor(
                     val total = r.header("content-range")?.substringAfter('/', "")?.trim()?.toLongOrNull()
                     if (total != null) size = total
                     if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
-                    bytesFetched += r.body.size
+                    bytesFetched += r.body.size; maxEnd = maxOf(maxEnd, start + r.body.size)
                     // the server may send a different length than asked: keep what came, as a block when it is whole
                     synchronized(blocks) { blocks[idx] = r.body }
                     return r.body.isNotEmpty()
@@ -56,7 +57,7 @@ class HttpRangeSource private constructor(
                     synchronized(blocks) { var i = 0L; var p = 0; while (p < r.body.size) { val n = minOf(BLOCK.toInt(), r.body.size - p); blocks[i++] = r.body.copyOfRange(p, p + n); p += n }; whole = true }
                     return idx * BLOCK < size
                 }
-                416 -> { if (size < 0) size = 0; return false }
+                416 -> { if (size < 0) size = maxEnd; return false }   // past the end: the file is as long as what was read
                 else -> throw java.io.IOException("HTTP ${r.status}")
             }
         }
