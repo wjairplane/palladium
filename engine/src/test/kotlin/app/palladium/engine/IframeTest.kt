@@ -183,10 +183,11 @@ class IframeTest {
     }
 
     @Test fun srcdocShowsItsMarkupWithTheParentsOrigin() {
-        pages["/main"] = "<!doctype html><body><iframe id=f srcdoc=\"&lt;p id=x&gt;from srcdoc&lt;/p&gt;&lt;script&gt;window.o = location.origin; window.got = window.parent.document.title&lt;/script&gt;\"></iframe><script>document.title = 'main title'</script>"
+        pages["/main"] = "<!doctype html><body><iframe id=f srcdoc=\"&lt;p id=x&gt;from srcdoc&lt;/p&gt;&lt;script&gt;window.o = location.origin; window.readParentTitle = function () { return window.parent.document.title }&lt;/script&gt;\"></iframe><script>document.title = 'main title'</script>"
         val p = open("/main")
         assertEquals("from srcdoc", frame(p).doc.getElementById("x")!!.textContent)
-        assertEquals("main title", eval(frame(p), "out = window.got"))
+        // The frame's script may run before the parent's own script sets the title (frames start at parse time, as in a browser), so read it after the load.
+        assertEquals("main title", eval(frame(p), "out = window.readParentTitle()"))
         assertEquals("from srcdoc", eval(p, "out = document.getElementById('f').contentDocument.getElementById('x').textContent"))
     }
 
