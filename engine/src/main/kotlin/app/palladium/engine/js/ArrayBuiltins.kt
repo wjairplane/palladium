@@ -40,13 +40,69 @@ object ArrayBuiltins {
                 setLen(r, res, len); res
             }
         }
-        method(A, "fromAsync", 1) { _, a, _ ->
+        method(A, "fromAsync", 1) { t, a, _ ->
             val cap = newPromiseCapability()
+            val items = a.arg(0); val mapFn = a.arg(1); val thisArg = a.arg(2)
+            fun closeAsync(rec: IterRecord, err: Any?) {
+                // IfAbruptCloseAsyncIterator: call return() and wait for it, then reject with the original error
+                try {
+                    val it = rec.iterator as JSObject; val ret = it.get("return", it)
+                    if (JS.isNullish(ret)) { cap.reject(err); return }
+                    awaitValue(call(ret, it, NO_ARGS), { cap.reject(err) }, { cap.reject(err) })
+                } catch (e: JSException) { cap.reject(err) }
+            }
             try {
-                val list = ArrayList<Any?>()
-                vm.iterate(a.arg(0)) { list.add(it); true }
-                val res = newArray()
-                PromiseBuiltins.chainAll(r, list, a.arg(1), a.arg(2), { cap.reject(it) }) { vals -> res.dense.addAll(vals); cap.resolve(res) }
+                val mapping = mapFn !== Undefined
+                if (mapping && !JS.isCallable(mapFn)) throw typeError("${JS.toStringSafe(mapFn)} is not a function")
+                val usingAsync = vm.getMethod(items, symAsyncIterator)
+                val usingSync = if (usingAsync == null) vm.getMethod(items, symIterator) else null
+                if (usingAsync != null || usingSync != null) {
+                    val res = if (JS.isConstructor(t)) construct(t as JSObject, NO_ARGS) as JSObject else JSArray(arrayProto)
+                    val rec: IterRecord = if (usingAsync != null) {
+                        val it = call(usingAsync, items, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.asyncIterator method is not an object")
+                        IterRecord(it, it.get("next", it))
+                    } else {
+                        val it = call(usingSync, items, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object")
+                        val wrapped = createAsyncFromSyncIterator(IterRecord(it, it.get("next", it))) as JSObject
+                        IterRecord(wrapped, wrapped.get("next", wrapped))
+                    }
+                    fun loop(k: Long) {
+                        try {
+                            val nr = call(rec.next, rec.iterator, NO_ARGS)
+                            awaitValue(nr, { nextResult ->
+                                try {
+                                    if (nextResult !is JSObject) throw typeError("Iterator result ${JS.toStringSafe(nextResult)} is not an object")
+                                    if (JS.toBoolean(nextResult.get("done", nextResult))) { setLen(r, res, k); cap.resolve(res); return@awaitValue }
+                                    val nv = nextResult.get("value", nextResult)
+                                    if (!mapping) { try { createPropStrict(res, k, nv) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }; loop(k + 1); return@awaitValue }
+                                    val mapped = try { call(mapFn, thisArg, arrayOf(nv, k.toDouble())) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }
+                                    awaitValue(mapped, { mv ->
+                                        try { createPropStrict(res, k, mv) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }
+                                        loop(k + 1)
+                                    }, { e -> closeAsync(rec, e) })
+                                } catch (e: JSException) { cap.reject(e.value) }
+                            }, { e -> cap.reject(e) })
+                        } catch (e: JSException) { cap.reject(e.value) }
+                    }
+                    loop(0)
+                } else {
+                    val src = JS.toObject(items); val len = lengthOf(src)
+                    val res = if (JS.isConstructor(t)) construct(t as JSObject, arrayOf(len.toDouble())) as JSObject else JSArray(arrayProto)
+                    fun loop(k: Long) {
+                        try {
+                            if (k >= len) { setLen(r, res, len); cap.resolve(res); return }
+                            val kv = src.get(k.toString(), src)
+                            awaitValue(kv, { v ->
+                                try {
+                                    if (!mapping) { createPropStrict(res, k, v); loop(k + 1); return@awaitValue }
+                                    val mapped = call(mapFn, thisArg, arrayOf(v, k.toDouble()))
+                                    awaitValue(mapped, { mv -> try { createPropStrict(res, k, mv); loop(k + 1) } catch (e: JSException) { cap.reject(e.value) } }, { e -> cap.reject(e) })
+                                } catch (e: JSException) { cap.reject(e.value) }
+                            }, { e -> cap.reject(e) })
+                        } catch (e: JSException) { cap.reject(e.value) }
+                    }
+                    loop(0)
+                }
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
         }
@@ -275,6 +331,11 @@ object ArrayBuiltins {
 
     fun isArray(v: Any?): Boolean = v is JSArray || (v is JSProxy && v.isArrayTarget())
 
+    /** CreateDataPropertyOrThrow. */
+    fun createPropStrict(o: JSObject, i: Long, v: Any?) {
+        if (o is JSArray && o.sparseLength < 0 && i == o.dense.size.toLong() && o.extensible) { o.dense.add(v); return }
+        o.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true), true)
+    }
     fun createProp(o: JSObject, i: Long, v: Any?) {
         if (o is JSArray && o.sparseLength < 0 && i == o.dense.size.toLong() && o.extensible) { o.dense.add(v); return }
         o.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true), true)

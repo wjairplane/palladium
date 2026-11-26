@@ -360,7 +360,9 @@ object Builtins {
         method(iteratorProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> t }
         method(asyncIteratorProto, symAsyncIterator, "[Symbol.asyncIterator]", 0) { t, _, _ -> t }
         // Iterator global with helpers
-        val iterCtor = ctor("Iterator", 0, iteratorProto) { _, _, nt -> if (nt == null) throw typeError("Constructor Iterator requires 'new'"); ordinaryCreateFromConstructor(nt, iteratorProto) }
+        lateinit var iterCtorRef: NativeFunction
+        val iterCtor = ctor("Iterator", 0, iteratorProto) { _, _, nt -> if (nt == null || nt === iterCtorRef) throw typeError("Abstract class Iterator not directly constructable"); ordinaryCreateFromConstructor(nt, iteratorProto) }
+        iterCtorRef = iterCtor
         IteratorHelpers.install(r, iterCtor)
         // generators
         fun gen(t: Any?): JSGenerator = t as? JSGenerator ?: throw typeError("next method called on incompatible receiver ${JS.toStringSafe(t)}")
