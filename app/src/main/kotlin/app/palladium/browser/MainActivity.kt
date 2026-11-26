@@ -98,6 +98,7 @@ class MainActivity : Activity(), TabListener {
         CrashReporter.install(this)
         // once per process, before anything logs: the lines survive a kill, and a stalled UI thread gets its stack logged
         platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
+        if (platform.media == null) platform.media = AndroidMediaPlatform(applicationContext) { platform.log(it) }
         if (watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
         store = Store(this)
         SelfTestFiles.restoreJavascript(this, store)   // a self-test that was killed had turned JavaScript on
@@ -652,6 +653,12 @@ form button{border:0;background:#0b57d0;color:#fff;border-radius:18px;padding:8p
     override fun onInvalidate(tab: Tab) {
         if (!invalidatePosted.compareAndSet(false, true)) return
         main.post { invalidatePosted.set(false); if (current != null) { pageView.requestLayoutAsync(); pageView.invalidate(); updateEditorPosition(); updateChrome() } }
+    }
+    /** A video frame or the media controls changed the picture: draw again, without laying the page out (at most one is waiting on the UI thread). */
+    private val repaintPosted = java.util.concurrent.atomic.AtomicBoolean()
+    override fun onRepaint(tab: Tab) {
+        if (!repaintPosted.compareAndSet(false, true)) return
+        main.post { repaintPosted.set(false); if (current === tab) pageView.invalidate() }
     }
     private val progressPosted = java.util.concurrent.atomic.AtomicBoolean()
     override fun onProgress(tab: Tab) {

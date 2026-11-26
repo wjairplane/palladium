@@ -61,7 +61,7 @@ class TrackBuffer(val format: TrackFormat) {
     }
 
     /** True if some buffered range contains [ptsUs] (edges inclusive). */
-    @Synchronized fun covers(ptsUs: Long): Boolean = ranges().any { ptsUs >= it[0] - 1000 && ptsUs <= it[1] }
+    @Synchronized fun covers(ptsUs: Long, slackUs: Long = 1000): Boolean = ranges().any { ptsUs >= it[0] - slackUs && ptsUs <= it[1] }
 
     @Synchronized fun clear() { list.clear(); bytes = 0 }
     @Synchronized fun lastEndUs(): Long = list.maxOfOrNull { it.endUs } ?: 0L
@@ -75,6 +75,8 @@ interface MseStream {
     val durationSec: Double
     /** `endOfStream()` was called: no more data comes. */
     val ended: Boolean
+    /** True once every SourceBuffer that was added has received its init segment (its tracks are known). */
+    fun initDone(): Boolean
     /** Ranges all tracks have, in seconds. */
     fun buffered(): List<DoubleArray>
     /** [l] runs when samples or tracks change; any thread. */
@@ -190,6 +192,8 @@ class MseMediaSource(val id: Int) : MseStream {
 
     override fun videoTrack(): TrackBuffer? = buffers().flatMap { it.trackBuffers() }.firstOrNull { it.format.video }
     override fun audioTrack(): TrackBuffer? = buffers().flatMap { it.trackBuffers() }.firstOrNull { !it.format.video }
+
+    override fun initDone(): Boolean = buffers().let { b -> b.isNotEmpty() && b.all { it.initReceived } }
 
     val totalBytes: Long get() = buffers().sumOf { it.bytes }
 

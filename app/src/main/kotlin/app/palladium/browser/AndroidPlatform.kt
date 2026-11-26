@@ -91,6 +91,8 @@ class AndroidMeasurer : TextMeasurer {
 
 class AndroidPlatform : Platform {
     override val measurer = AndroidMeasurer()
+    /** Audio and video (see AndroidMedia.kt); set once the app has a context. */
+    @Volatile override var media: app.palladium.engine.media.MediaPlatform? = null
     /**
      * No Java-heap headroom check: since API 26 (our minSdk) bitmap pixels live in native memory, not the Java heap. The old check
      * (Java headroom < 96 MB + 2x pixels) failed on script-heavy pages such as bbc.com/news and called System.gc() for every image,

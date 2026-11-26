@@ -18,6 +18,7 @@ class HttpRangeSource private constructor(
     }
     @Volatile private var whole = false
     @Volatile private var closed = false
+    private val readers = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()   // threads inside a network request now
     private val fetchLock = Any()
     @Volatile private var wantFrom = 0L
     @Volatile private var wantEnd = 0L
@@ -35,7 +36,8 @@ class HttpRangeSource private constructor(
             if (synchronized(blocks) { blocks.containsKey(idx) }) return true
             val start = idx * BLOCK
             if (size in 0..start) return false
-            val r = http.fetch(request(start, start + BLOCK - 1))
+            val me = Thread.currentThread(); readers.add(me)
+            val r = try { http.fetch(request(start, start + BLOCK - 1)) } finally { readers.remove(me) }
             requests++
             when (r.status) {
                 206 -> {
@@ -110,6 +112,7 @@ class HttpRangeSource private constructor(
         closed = true
         val t = synchronized(this) { worker }
         t?.interrupt(); t?.let { http.abort(it) }
+        for (r in readers) http.abort(r)   // a read the player is waiting in ends now
         synchronized(blocks) { blocks.clear() }
     }
 

@@ -209,7 +209,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     @Volatile internal var scriptsVisible = true
     fun startTimers() { timersStarted = true; if (liveScripts) scripts?.startLive(); frames.forEachPage { it.startTimers() } }
     /** Timers and animation frames wait while the page isn't visible. */
-    fun setScriptsVisible(v: Boolean) { scriptsVisible = v; scripts?.setVisible(v); frames.forEachPage { it.setScriptsVisible(v) } }
+    fun setScriptsVisible(v: Boolean) { scriptsVisible = v; scripts?.setVisible(v); if (!v) mediaManager?.pauseAll(); frames.forEachPage { it.setScriptsVisible(v) } }
     /** Stops this page's scripts for good (timers, frames, whatever is running); the page stays as it is. The scripts of its frames stop too. */
     fun stopScripts() { scripts?.shutdown("stopScripts()"); frames.forEachPage { it.stopScripts() } }
     /** True while scripts still have timers or animation frames pending. */
