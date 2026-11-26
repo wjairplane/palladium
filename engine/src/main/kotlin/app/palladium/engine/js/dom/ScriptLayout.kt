@@ -56,5 +56,12 @@ object NoLayout : ScriptLayout {
     override fun boxScrolled(e: Element) {}
     override fun hitTest(x: Double, y: Double): Node? = null
     override fun post(task: () -> Unit) {}
-    override var events: ScriptLayoutEvents? = null
+    /**
+     * NoLayout is one process-wide object shared by every worker realm (and every headless install): it must keep nothing. It used to store
+     * the listener the installing realm handed it, so the last worker's host, realm and (through its log lambda) Page stayed reachable from
+     * this static after the page had gone (NOTES-memory.md, 2026-11-26).
+     */
+    override var events: ScriptLayoutEvents?
+        get() = null
+        set(@Suppress("UNUSED_PARAMETER") value) {}
 }
