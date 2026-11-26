@@ -37,7 +37,7 @@ class Parser(private val src: String, private val isModule: Boolean = false, str
         if (t.type != T.IDENT) return
         val n = t.value
         if (t.escaped && n in ESC_RESERVED) error("Keyword must not contain escaped characters", t)
-        if (n == "yield") { if (inGenerator || strict) error("Unexpected identifier 'yield'", t) }
+        if (n == "yield") { if (strict) error("Unexpected strict mode reserved word", t); if (inGenerator) error("Unexpected identifier 'yield'", t) }
         else if (n == "await") { if (inAsync || inStaticBlock || isModule) error("Unexpected reserved word", t) }
         else if (strict && n in STRICT_RESERVED) error("Unexpected strict mode reserved word", t)
     }
