@@ -58,6 +58,14 @@ class PageLeakTest {
               new MutationObserver(function () {}).observe(document.body, { childList: true, subtree: true });
               window.addEventListener('message', function (e) { window.lastMsg = e.data });
               window.fromFrame = null;
+              window.pageFn = function (x) { window.pf = x; setTimeout(function () { window.pf2 = 1 }, 90000); };   // a frame calls this: its timer is queued in this realm from the frame's task
+              // frames made and removed by script: srcdoc, a document.write'n blank one, one navigated twice
+              var dyn = document.createElement('iframe'); dyn.srcdoc = '<p>dyn</p><script>parent.dynCb = function () { return 1 }; setInterval(function () {}, 30)<\/script>'; document.body.appendChild(dyn);
+              var blank = document.createElement('iframe'); document.body.appendChild(blank);
+              blank.contentWindow.document.write('<p>blank</p><script>parent.blankCb = function () { return 2 }<\/script>'); blank.contentWindow.document.close();
+              var nav = document.createElement('iframe'); nav.src = '/inner.html'; document.body.appendChild(nav);
+              setTimeout(function () { nav.src = '/frame2.html'; }, 150);
+              setTimeout(function () { dyn.remove(); blank.remove(); }, 300);
               document.getElementById('f1').addEventListener('load', function () {
                 var cw = this.contentWindow;
                 window.frameFn = cw.registered;                 // a closure of the frame's realm, held by the page
@@ -73,8 +81,10 @@ class PageLeakTest {
               var wk = new Worker(URL.createObjectURL(new Blob(['postMessage(1)'], { type: 'text/javascript' })));
               wk.onmessage = function () { window.parent.postMessage('from-frame', '*') };
               setInterval(function () { window.t = (window.t || 0) + 1 }, 30);
+              setTimeout(function () { if (window.parent.pageFn) window.parent.pageFn({ k: 1 }); }, 80);
               window.addEventListener('message', function (e) { window.parent.lastFromParent = e.data });
             </script>"""
+        files["https://h$i.test/frame2.html"] = "<!doctype html><title>f2</title><body><script>setInterval(function () { window.z = 1 }, 20); window.parent.frame2Cb = function () { return 3 }</script>"
         files["https://h$i.test/inner.html"] = "<!doctype html><title>inner</title><body><p>inner</p><script>setInterval(function(){ window.x = 1 }, 50); window.top.innerCb = function () { return 1 };</script>"
         files["https://ads$i.test/ad.html"] = """<!doctype html><title>ad</title><body><p>ad</p><iframe src="https://ads$i.test/ad2.html" width=30 height=30></iframe>
             <script>
