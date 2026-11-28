@@ -133,7 +133,8 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         networkState = NETWORK_NO_SOURCE
         // the resource selection: which sources there are is decided now, the work (and the failures) run as a task after the script that changed the source
         val src = owner.attr("src")
-        candidates = if (src != null) listOf(SourceRef(src, null, null)) else owner.sources().filter { !it.src.isNullOrBlank() }
+        // an empty src attribute is an error (MEDIA_ERR_SRC_NOT_SUPPORTED) and fetches nothing: resolved against the page it would be the page itself (BBC sets it after a probe)
+        candidates = if (src != null) (if (src.isBlank()) emptyList() else listOf(SourceRef(src, null, null))) else owner.sources().filter { !it.src.isNullOrBlank() }
         candidateIndex = 0; attemptedSrcAttr = src != null
         if (candidates.isEmpty() && src == null) { networkState = NETWORK_EMPTY; return }
         networkState = NETWORK_LOADING
@@ -244,7 +245,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         val ms = env.now() - loadStartMs
         player?.stats?.firstFrameMs = ms
         fire("loadeddata")
-        env.log("media: $label first frame after $ms ms (${player?.stats?.codec ?: ""} ${player?.stats?.decoder ?: ""})")
+        env.log("media: $label first frame after $ms ms (${player?.stats?.codec ?: ""} ${player?.stats?.decoder ?: ""})" + (player?.stats?.io?.invoke()?.let { if (it.isEmpty()) "" else " | $it" } ?: ""))
         frameCache = player?.frame
         evaluate()
         env.repaint()
@@ -329,6 +330,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (released) { env.post { w.reject("AbortError", "The element was removed.") }; return@synchronized }
         // the autoplay policy: sound needs a user gesture (muted video may start by itself)
         val silent = muted || volume == 0.0 || hasAudio == false
+        env.log("media: $label play() muted=$muted volume=$volume hasAudio=$hasAudio activated=${env.userActivated()} readyState=$readyState network=$networkState")
         if (!silent && !env.userActivated()) { env.post { w.reject("NotAllowedError", "play() failed because the user didn't interact with the document first.") }; return@synchronized }
         if (errorCode == MediaErr.SRC_NOT_SUPPORTED || (networkState == NETWORK_NO_SOURCE && owner.attr("src") == null && owner.sources().isEmpty())) {
             env.post { w.reject("NotSupportedError", if (errorCode != 0) "Failed to load because no supported source was found." else "The element has no supported sources.") }; return@synchronized
@@ -469,7 +471,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         player = null
         mse?.removeListener(mseListener); mse = null
         val s = p.stats
-        env.log("media: $label release ($why) | ${shortUrl(currentSrc)} | codec ${s.codec.ifEmpty { "?" }} | decoder ${s.decoder.ifEmpty { "?" }} | first frame ${if (s.firstFrameMs >= 0) "${s.firstFrameMs} ms" else "never"} | decoded ${s.decoded} | stalls ${s.stalls} | dropped ${s.dropped}")
+        env.log("media: $label release ($why) | ${shortUrl(currentSrc)} | codec ${s.codec.ifEmpty { "?" }} | decoder ${s.decoder.ifEmpty { "?" }} | first frame ${if (s.firstFrameMs >= 0) "${s.firstFrameMs} ms" else "never"} | decoded ${s.decoded} | stalls ${s.stalls} | dropped ${s.dropped}" + s.io().let { if (it.isEmpty()) "" else " | $it" })
         try { p.release() } catch (e: Throwable) { env.log("media: $label release failed: $e") }
         frameCache = null
         cancelTick?.invoke(); cancelTick = null

@@ -133,7 +133,10 @@ class MainActivity : Activity(), TabListener {
                 selfTest = c
                 // the request headers Google's servers get from us (cookie names only, never values), in the step logs
                 http.trace = { u, l ->
-                    if (u.substringAfter("://").substringBefore('/').contains("google")) platform.log("net: $l")
+                    val host = u.substringAfter("://").substringBefore('/')
+                    if (host.contains("google")) platform.log("net: $l")
+                    // YouTube: the player, its media requests and their answers (the request line without headers)
+                    else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + l.substringBefore(" | ").take(300))
                     // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
                     if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
                 }

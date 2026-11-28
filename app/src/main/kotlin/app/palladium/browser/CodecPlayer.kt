@@ -597,7 +597,7 @@ internal class CodecPlayer(
     private companion object { const val MAX_OUT_W = 960 }
 
     // last member: the thread starts only when every field above has its initial value
-    init { stats.startedAtMs = SystemClock.elapsedRealtime(); thread.isDaemon = true; thread.start() }
+    init { (source as? PlayerSource.Progressive)?.let { p -> stats.io = { p.bytes.describe() } }; stats.startedAtMs = SystemClock.elapsedRealtime(); thread.isDaemon = true; thread.start() }
 }
 
 /** Planar or semi-planar 8-bit YUV 4:2:0 [android.media.Image]s to ARGB, optionally every [step]th pixel (a cheap downscale). */

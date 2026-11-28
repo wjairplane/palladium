@@ -98,6 +98,12 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
             page.submitFetch {
                 try {
                     val src = HttpRangeSource.open(page.http, url, page.url, page.referrerPolicy, "video")
+                    val ct = src.contentType.substringBefore(';').trim().lowercase()
+                    val head = ByteArray(32); val n = src.read(0, head, 0, 32)
+                    val text = String(head, 0, maxOf(0, n), Charsets.ISO_8859_1).trimStart().lowercase()
+                    if (ct.startsWith("text/") || ct.contains("html") || ct == "application/json" || text.startsWith("<!doctype") || text.startsWith("<html") || text.startsWith("<?xml")) {
+                        src.close(); done(OpenResult(null, "the server sent ${ct.ifEmpty { "text" }} (a page), not media")); return@submitFetch
+                    }
                     src.prefetch(0, if (preloadMetadataOnly) 1L shl 20 else 16L shl 20)
                     val mime = src.contentType.substringBefore(';').trim().lowercase().ifEmpty { guessMime(url) }
                     done(OpenResult(PlayerSource.Progressive(src, mime)))
@@ -134,6 +140,7 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
             s = MediaElementState(this, ElementOwner(e), "#${nextLabel++}")
             states[e] = s; all.add(s)
         }
+        log("media: ${s.label} element created <${e.localName}> src=${MediaElementState.shortUrl(e.getAttribute("src") ?: "-")} preload=${e.getAttribute("preload") ?: "-"} autoplay=${e.hasAttribute("autoplay")} muted=${e.hasAttribute("muted")} controls=${e.hasAttribute("controls")}")
         if (e.getAttribute("src") != null || e.childElements.any { it.isHtml("source") }) s.sourceChanged(false)
         return s
     }

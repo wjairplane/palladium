@@ -19,7 +19,9 @@ class HttpRangeSource private constructor(
     @Volatile private var whole = false
     @Volatile private var closed = false
     private val readers = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()   // threads inside a network request now
-    private val fetchLock = Any()
+    /** One lock per block: the player, the read-ahead and the tail prefetch fetch different blocks at the same time, never the same one twice. */
+    private val blockLocks = java.util.concurrent.ConcurrentHashMap<Long, Any>()
+    @Volatile var fetchMs = 0L; private set
     @Volatile private var wantFrom = 0L
     @Volatile private var wantEnd = 0L
     private var worker: Thread? = null
@@ -32,13 +34,15 @@ class HttpRangeSource private constructor(
 
     /** Fetches block [idx] and stores it. Returns false past the end. */
     private fun fetch(idx: Long): Boolean {
-        synchronized(fetchLock) {
+        synchronized(blockLocks.computeIfAbsent(idx) { Any() }) {
             if (closed) throw java.io.IOException("closed")
             if (synchronized(blocks) { blocks.containsKey(idx) }) return true
             val start = idx * BLOCK
             if (size in 0..start) return false
             val me = Thread.currentThread(); readers.add(me)
+            val t0 = System.nanoTime()
             val r = try { http.fetch(request(start, start + BLOCK - 1)) } finally { readers.remove(me) }
+            fetchMs += (System.nanoTime() - t0) / 1_000_000
             requests++
             when (r.status) {
                 206 -> {
@@ -75,6 +79,16 @@ class HttpRangeSource private constructor(
         val n = minOf(len, b.size - inBlock)
         System.arraycopy(b, inBlock, buf, off, n)
         return n
+    }
+
+    override fun describe(): String = "$requests range requests, ${bytesFetched / 1024} KB, ${fetchMs} ms in the network"
+
+    /** A file whose index sits at the end (MP4 `moov`): its last block is fetched at once, in parallel with the start, so the extractor's first seek there is a cache hit. */
+    fun prefetchTail() {
+        val sz = size
+        if (sz <= BLOCK * 2 || closed) return
+        val idx = (sz - 1) / BLOCK
+        Thread({ try { fetch(idx) } catch (e: Exception) {} }, "palladium-media-tail").also { it.isDaemon = true; it.start() }
     }
 
     override fun cached(): List<LongArray> {
@@ -118,14 +132,15 @@ class HttpRangeSource private constructor(
     }
 
     companion object {
-        const val BLOCK = 512L * 1024
-        const val MAX_BLOCKS = 48
+        const val BLOCK = 1024L * 1024
+        const val MAX_BLOCKS = 24
         const val WHOLE_MAX = 64 * 1024 * 1024
 
         /** Fetches the first block (blocking); throws [java.io.IOException] if the resource cannot be read. */
         fun open(http: HttpClient, url: String, referrer: String?, policy: String = "", dest: String = "video"): HttpRangeSource {
             val s = HttpRangeSource(http, url, referrer, policy, dest)
             if (!s.fetch(0)) throw java.io.IOException("empty resource")
+            s.prefetchTail()
             return s
         }
     }

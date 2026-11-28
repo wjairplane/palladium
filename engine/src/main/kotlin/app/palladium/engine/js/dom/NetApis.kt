@@ -22,6 +22,15 @@ object NetApis {
     private val SAFE_RESPONSE = setOf("cache-control", "content-language", "content-length", "content-type", "expires", "last-modified", "pragma")
     private val SIMPLE_TYPES = setOf("application/x-www-form-urlencoded", "multipart/form-data", "text/plain")
 
+    /** The playability status and reason of a YouTube player response, and which kinds of stream it names (the body itself is never logged). */
+    internal fun playerSummary(body: ByteArray): String {
+        val t = String(body, 0, minOf(body.size, 400_000), Charsets.UTF_8)
+        val m = Regex("\"playabilityStatus\"\\s*:\\s*\\{\\s*\"status\"\\s*:\\s*\"([A-Z_]+)\"").find(t)
+        val reason = Regex("\"reason\"\\s*:\\s*\"([^\"]{0,120})\"").find(t.substring(m?.range?.last ?: 0))?.groupValues?.get(1)
+        return "playabilityStatus=${m?.groupValues?.get(1) ?: "none"}" + (if (m?.groupValues?.get(1) != "OK" && reason != null) " reason='$reason'" else "") +
+            ", streamingData=${"\"streamingData\"" in t}, adaptiveFormats=${"\"adaptiveFormats\"" in t}, serverAbrStreamingUrl=${"serverAbrStreamingUrl" in t}, ${body.size} bytes"
+    }
+
     private fun origin(u: String): String = try { URI(u).let { if (it.host != null) "${it.scheme}://${it.rawAuthority.substringAfter('@')}" else "null" } } catch (e: Exception) { "null" }
 
     /**
@@ -114,6 +123,7 @@ object NetApis {
                 val pairs = ArrayList<Pair<String, String>>()
                 for ((k, vs) in resp.headers) if (k != null && k.lowercase() != "set-cookie" && k.lowercase() != "set-cookie2" && (!q.cross || k.lowercase() in SAFE_RESPONSE || k.lowercase() in exposed || "*" in exposed))
                     pairs.add(k.lowercase() to vs.joinToString(", "))
+                if (q.abs.contains("/youtubei/v1/player")) host.log("youtube player response: HTTP ${resp.status}, ${playerSummary(resp.body)}")
                 return Result(resp.status, resp.url, q.cross, pairs, resp.body)
             } catch (e: java.io.IOException) { throw FetchError("Failed to fetch: ${e.message ?: e.javaClass.simpleName}") }
         }

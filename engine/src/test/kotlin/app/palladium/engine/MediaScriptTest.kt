@@ -129,6 +129,13 @@ class MediaScriptTest {
         assertEquals("seeked 3", log(p)); assertEquals(3.0, fake.players[0].lastSeek)
     }
 
+    @Test fun aPageServedAsTheMediaFailsFastAndIsNeverHandedToTheDecoder() {
+        val p = Page(platform, HttpClient().also { h -> h.replay = { req -> Response(req.url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), "<!doctype html><html></html>".toByteArray()) } }).also { pages.add(it); it.javascriptEnabled = true }
+        p.loadHtml("<!doctype html><html><body><script>var v = document.createElement('video'); v.muted = true; v.addEventListener('error', function () { document.documentElement.setAttribute('data-log', 'error ' + v.error.code); }); v.src = '/news';</script></body></html>", "https://example.test/index.html")
+        waitLog(p, "error 4")
+        assertTrue(fake.players.isEmpty())
+    }
+
     @Test fun progressiveBytesComeThroughTheClientAsRangeRequests() {
         val p = page("var v = document.createElement('video'); v.src = '/a.mp4'; v.muted = true;")
         until("a player") { fake.players.size == 1 }

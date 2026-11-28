@@ -83,7 +83,7 @@
   flag('playsInline', 'playsinline'); flag('disablePictureInPicture');
   prop('preservesPitch', () => true, () => {});
   prop('mediaKeys', () => null);
-  method('canPlayType', function canPlayType(type) { return N.canPlayType(String(type)); });
+  method('canPlayType', function canPlayType(type) { const r = N.canPlayType(String(type)); N.log('canPlayType(' + String(type) + ') = ' + JSON.stringify(r)); return r; });
   method('load', function load() { N.load(this); });
   method('pause', function pause() { N.pause(this); });
   method('play', function play() {
@@ -258,7 +258,7 @@
     clearLiveSeekableRange() {}
     _error(kind) { if (this.readyState === 'open') { N.mseSetState(ids.get(this), 'ended'); Promise.resolve().then(() => fire(this, 'sourceended')); } }
     _open() { fire(this, 'sourceopen'); }
-    static isTypeSupported(type) { return N.isTypeSupported(String(type)); }
+    static isTypeSupported(type) { const r = N.isTypeSupported(String(type)); N.log('MediaSource.isTypeSupported(' + String(type) + ') = ' + r); return r; }
     static get canConstructInDedicatedWorker() { return false; }
   }
   Object.defineProperty(MediaSource.prototype, Symbol.toStringTag, { value: 'MediaSource', configurable: true });
@@ -287,6 +287,7 @@
   // ---------------------------------------------------------------- encrypted media: refused cleanly
   if (g.navigator) {
     Object.defineProperty(g.navigator, 'requestMediaKeySystemAccess', { value: function requestMediaKeySystemAccess(keySystem) {
+      N.log('requestMediaKeySystemAccess(' + keySystem + ') rejected');
       return Promise.reject(new DOMEx('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError'));
     }, writable: true, configurable: true, enumerable: true });
   }

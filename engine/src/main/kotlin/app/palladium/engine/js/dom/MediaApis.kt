@@ -62,6 +62,8 @@ object MediaApis {
         }
         method(n, "pause", 1) { _, a, _ -> st(a.arg(0)).pause(); Undefined }
         method(n, "load", 1) { _, a, _ -> st(a.arg(0)).load(); Undefined }
+        var logged = 0
+        method(n, "log", 1) { _, a, _ -> if (logged++ < 80) mgr.log("media: js " + str(a.arg(0)).take(200)); Undefined }
         method(n, "canPlayType", 1) { _, a, _ -> mgr.support.canPlayType(str(a.arg(0))) }
         method(n, "isTypeSupported", 1) { _, a, _ -> mgr.support.isTypeSupported(str(a.arg(0))) }
 

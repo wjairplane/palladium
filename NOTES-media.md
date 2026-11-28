@@ -108,6 +108,15 @@ then (unless prevented) `Tab.mediaTap` performs it (a tap on the picture itself 
 requests, MediaSource append/endOfStream/errors, EME rejection, release on shutdown, the player cap), `MediaPaintTest` (frame/poster/controls painting, control hit testing, tap toggling), `MediaElementsTest` (the no-platform stub).
 Android code is only compiled against `android.jar` in this environment (no emulator here): `CodecPlayer` has not run on a device yet.
 
+## First device run (1733366, Samsung SM-S926N) and what changed after it
+
+* Worked: c2.exynos.h264.decoder + c2.android.aac.decoder open; a data: probe video gave its first frame in 72-219 ms; a real NYT 720p MP4 played and was released on navigation.
+* **Empty src** (BBC sets `src=""` after a data: probe): resolved against the page it fetched the page and MediaExtractor failed ("Failed to instantiate extractor"). Now `src=""` fires `error` (code 4) with no fetch, no src and no `<source>` is no load, and `MediaManager.open` refuses a `text/*`/HTML/JSON response or one starting `<!doctype`/`<html` before any decoder sees it.
+* **Slow progressive start** (NYT MP4: metadata after 12.7 s, first frame after 13.8 s): blocks are 1 MB, per-block locks (the reader, the read-ahead and a **tail prefetch** run in parallel; the tail is where an MP4's `moov` usually is), and the first-frame/release lines end with `N range requests, N KB, N ms in the network`. Whether this fixes the 12 s is for the next device run to say.
+* **YouTube** with a referrer: the embed shows the title and a play triangle (the player is up; without a referrer it is Error 153). The tap went to `.html5-video-player video`, a 411x792 absolute box with its centre at y=-1386, so nothing was hit. The steps now tap the player itself. New diagnostics: `media: js canPlayType/isTypeSupported/requestMediaKeySystemAccess ...` (first 80 per page), `media: #N element created ...`, `media: #N play() ...`, `js: youtube player response: HTTP n, playabilityStatus=..., streamingData=..., serverAbrStreamingUrl=...` (the body is never logged), and `net:` lines for youtube.com / googlevideo.com in the self-test. Not reproducible here (Google blocks this container).
+* The plan's W3C (Cloudflare) and Wikipedia steps are replaced by samplelib.com pages (plain `<video controls preload=none>` and `<audio controls>`: MP4, WebM, MP3).
+* The grey square in the Wikipedia toolbar is not media: a toolbar icon drawn with a CSS mask is painted as a solid square.
+
 ## Not done / known limits
 
 * **Fullscreen** (button and `requestFullscreen`) and Picture-in-Picture; subtitles (`<track>`); `srcObject` with a MediaStream; HLS/DASH manifests as `src` (MSE pages work); `captureStream`; `audioTracks`/`videoTracks`.

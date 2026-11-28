@@ -209,6 +209,19 @@ class MediaStateTest {
         assertTrue(env.take().contains("error@source")); assertEquals("https://example.test/b.mp4", s.currentSrc)
     }
 
+    @Test fun anEmptySrcFailsWithoutFetchingAnything() {
+        env.activated = true
+        val s = state(Owner(hashMapOf("src" to ""))); s.load(); env.run()
+        assertTrue(env.opens.isEmpty(), "nothing is fetched for src=\"\": ${env.opens}")
+        assertEquals(listOf("loadstart", "error"), env.take()); assertEquals(MediaErr.SRC_NOT_SUPPORTED, s.errorCode)
+        assertEquals(MediaElementState.NETWORK_NO_SOURCE, s.networkState)
+    }
+
+    @Test fun noSrcAndNoSourceMeansNoLoadAtAll() {
+        val s = state(Owner()); s.load(); env.run()
+        assertTrue(env.take().isEmpty()); assertEquals(MediaElementState.NETWORK_EMPTY, s.networkState); assertTrue(env.opens.isEmpty())
+    }
+
     @Test fun preloadNoneWaitsForPlay() {
         env.activated = true
         val s = state(Owner(hashMapOf("src" to "a.mp4", "preload" to "none"))); s.load(); env.run()

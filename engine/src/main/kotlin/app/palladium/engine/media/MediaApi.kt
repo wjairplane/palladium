@@ -26,6 +26,8 @@ class PlayerStats {
     @Volatile var decoder = ""
     @Volatile var codec = ""
     @Volatile var startedAtMs = 0L
+    /** What the network did for this player (requests, bytes, time), for the log; empty if unknown. */
+    @Volatile var io: () -> String = { "" }
 }
 
 /** MediaError codes. */
@@ -64,6 +66,8 @@ interface ByteSource {
     fun cached(): List<LongArray>
     /** Ask for [bytes] after [pos] to be loaded in the background. */
     fun prefetch(pos: Long, bytes: Long) {}
+    /** Requests and bytes so far, for the diagnostics line. */
+    fun describe(): String = ""
     fun close()
 }
 

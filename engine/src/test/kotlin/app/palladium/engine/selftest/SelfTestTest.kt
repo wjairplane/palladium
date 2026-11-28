@@ -382,13 +382,13 @@ class ShippedPlanTest {
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
         assertTrue(labels[6].startsWith("MDN") && labels.subList(7, 11).all { it.startsWith("Google") })
         // the media steps (a plain video, an audio clip, a video in an article) follow the Google steps; the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed taps its play button
-        assertEquals(listOf("media: W3C video events page", "media: Wikipedia audio clip", "media: Wikipedia video clip", "media: YouTube embed with a referrer"), labels.subList(11, 15))
+        assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "media: YouTube embed with a referrer"), labels.subList(11, 15))
         assertEquals("https://example.org/", p.steps[14].referrer)
         assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(15))
-        val w3c = p.steps.first { it.label.startsWith("media: W3C") }
-        assertEquals("https://www.w3.org/2010/05/video/mediaevents.html", w3c.url)
-        assertEquals(listOf("tap-selector", "tap-selector", "tap-selector"), w3c.actions.map { it.kind })
-        assertEquals(0.06, p.steps.first { it.label.startsWith("media: Wikipedia audio") }.actions.single().num("fx"))
+        val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
+        assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
+        assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
+        assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
         val yt = p.steps.last()
         assertEquals("tap-selector", yt.actions.single().kind); assertTrue(yt.actions.single().selectors().first().contains("ytp-large-play-button")); assertTrue(yt.shotsAtSec.size >= 3)
         val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
