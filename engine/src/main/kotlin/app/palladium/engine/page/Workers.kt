@@ -340,7 +340,7 @@ internal class WorkerRunner(
         fun fire(type: String) {
             val init = JSObject(realm.objectProto)
             init.defineData("data", data, PWEC); init.defineData("ports", realm.newArray(ports), PWEC); init.defineData("origin", "", PWEC)
-            val ev = realm.construct(realm.global.get("MessageEvent", realm.global) as JSObject, arrayOf(type, init)) as EventObj
+            val ev = (realm.construct(realm.global.get("MessageEvent", realm.global) as JSObject, arrayOf(type, init)) as EventObj).also { it.trusted = true }
             realm.isolate { h.hub.dispatch(realm.global, ev) }
         }
         fire("message")
@@ -586,6 +586,7 @@ internal class WorkerRunner(
         val KEEP = setOf(
             "EventTarget", "Event", "CustomEvent", "ErrorEvent", "PromiseRejectionEvent", "MessageEvent", "DOMException", "TextEncoder", "TextDecoder",
             "Blob", "File", "Headers", "FormData", "AbortSignal", "AbortController", "Request", "Response", "ProgressEvent", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload",
+            "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController", "ReadableByteStreamController", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController", "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy", "TextEncoderStream", "TextDecoderStream",
             "fetch", "MessagePort", "MessageChannel", "URL", "URLSearchParams", "performance", "crypto", "Crypto", "SubtleCrypto", "CryptoKey", "btoa", "atob", "structuredClone", "reportError",
             "addEventListener", "removeEventListener", "dispatchEvent", "console", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "queueMicrotask",
         )

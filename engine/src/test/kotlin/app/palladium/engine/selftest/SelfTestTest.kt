@@ -384,7 +384,7 @@ class ShippedPlanTest {
         // the media steps (a plain video, an audio clip, a video in an article) follow the Google steps; the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed taps its play button
         assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "media: YouTube embed with a referrer"), labels.subList(11, 15))
         assertEquals("https://example.org/", p.steps[14].referrer)
-        assertEquals(listOf("iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(15))
+        assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(15))
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
         assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })

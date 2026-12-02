@@ -22,7 +22,7 @@ object FrameApis {
         fun reflect(name: String, attr: String = name.lowercase(), tags: Set<String> = setOf("iframe", "frame")) = accessor(elementProto, name, { t, _, _ -> el(t).let { e -> if (e.localName in tags) e.getAttribute(attr) ?: "" else Undefined } }) { t, a, _ ->
             el(t).let { e -> if (e.localName in tags) e.setAttribute(attr, JS.toStringSafe(a.arg(0))) else (t as JSObject).defineData(name, a.arg(0), PWEC) }; Undefined
         }
-        reflect("srcdoc"); reflect("allow"); reflect("sandbox")
+        reflect("srcdoc"); reflect("allow")
         // `name` is also a form control's and a link target's; an iframe's names the browsing context
         if (elementProto.getOwnProperty("name") == null) accessor(elementProto, "name", { t, _, _ -> el(t).let { e -> if (e.isHtml("iframe", "frame", "a", "input", "button", "select", "textarea", "form", "meta", "img", "map", "object", "embed", "param", "output", "fieldset", "slot", "details")) e.getAttribute("name") ?: "" else Undefined } }) { t, a, _ ->
             el(t).let { e -> if (e.isHtml("iframe", "frame", "a", "input", "button", "select", "textarea", "form", "meta", "img", "map", "object", "embed", "param", "output", "fieldset", "slot", "details")) e.setAttribute("name", JS.toStringSafe(a.arg(0))) else (t as JSObject).defineData("name", a.arg(0), PWEC) }; Undefined }

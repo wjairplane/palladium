@@ -63,6 +63,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
     /** [Fetched.error] of a download cut short by closing the page: not a failure to report. */
     private val CANCELLED = "cancelled"
 
+    /** A frame of another origin may go on past its budget too (a human-verification widget computes for seconds on a phone), but for no longer than this. */
     private val SCRIPT_BUDGET_MS get() = page.scriptBudgetMs
     private val CALLBACK_BUDGET_MS get() = maxOf(page.scriptBudgetMs / 2, 1L)
     /** The WHATWG "JavaScript MIME types": the only ones a module script may be served as. */
@@ -396,11 +397,11 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             val t0 = System.nanoTime(); val l0 = layoutBridge.layouts; val ln0 = layoutBridge.layoutNanos
             val sibling = page.frames.takeIf { it.size > 0 || page.parentPage != null }?.let { siblingBudgets(r, minOf(ms, remaining)) }
             val prevExtender = r.extender
-            r.extender = if (page.liveScripts && Page.extendLongTasks && !page.thirdParty && what != "click handler") extender(t0) else null
+            r.extender = if (page.liveScripts && Page.extendLongTasks && what != "click handler") extender(t0) else null
             try { body(); if (!stopped) r.promiseOps.checkUnhandled() }
             catch (e: JSException) { r.reportError(e.value) }
             // how long, and how much of it was layouts the script forced: tells a slow loop from one that asks for layout again and again
-            catch (e: ScriptTerminated) { if (!stopped) { nBudget++; val n = layoutBridge.layouts - l0; page.platform.log("js: $what: ${e.message} [${(System.nanoTime() - t0) / 1_000_000} ms, $n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms]") } }
+            catch (e: ScriptTerminated) { if (!stopped) { if (System.getProperty("palladium.trace.terminated") != null) e.printStackTrace(); nBudget++; val n = layoutBridge.layouts - l0; page.platform.log("js: $what: ${e.message} [${(System.nanoTime() - t0) / 1_000_000} ms, $n forced layouts ${(layoutBridge.layoutNanos - ln0) / 1_000_000} ms]") } }
             catch (e: StackOverflowError) { page.platform.log("js: $what: stack overflow") }
             catch (e: OutOfMemoryError) { outOfMemory(what) }
             catch (e: Throwable) { engineFault(e) }   // an engine bug must not kill the timer loop or the page
@@ -440,7 +441,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
                 t0 += System.nanoTime() - w0
             }
             val now = System.nanoTime()
-            if (now - t0 > Page.longTaskCapMs * 1_000_000L) return false
+            if (now - t0 > (if (page.thirdParty) minOf(Page.longTaskCapMs, Page.thirdPartyTaskCapMs) else Page.longTaskCapMs) * 1_000_000L) return false
             rr.deadlineNanos = now + 50_000_000L
             return true
         }
@@ -600,7 +601,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         override fun documentOf(e: Element, viewer: Realm): Any? {
             val c = page.frames.forElement(e) ?: return null
             if (c.blocked || !c.accessibleFrom(viewer)) return null
-            return c.current()?.scriptRunner()?.documentWrapper()
+            return c.current()?.scriptRunnerOrInert()?.documentWrapper()
         }
     }
 
@@ -615,13 +616,15 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         for (t in transfer) if (t is JSObject && JS.isCallable(t.get("_forward", t))) ports.add(transferPort(from, r, t))
         runEvent {
             val h = host ?: return@runEvent; val rr = realm ?: return@runEvent
-            val ev = h.hub.create("message", bubbles = false, cancelable = false, kind = "MessageEvent")
+            val ev = h.hub.create("message", bubbles = false, cancelable = false, kind = "MessageEvent"); ev.trusted = true   // a message posted by a window is dispatched by the browser: isTrusted (Turnstile ignores the others)
             ev.defineData("data", cloned, PWEC); ev.defineData("origin", sourceOrigin, PWEC); ev.defineData("lastEventId", "", PWEC)
             ev.defineData("source", sender?.windowFor(rr) ?: JSNull, PWEC); ev.defineData("ports", rr.newArray(ports), PWEC)
             rr.isolate { h.hub.dispatch(rr.global, ev) }
         }
     }
     private fun transferPort(from: Realm, to: Realm, port: JSObject): Any? = Ports.transfer(from, to, port)
+    /** The realm if one was made (no creation): a closed frame's window keeps it for the built-ins other windows still call. */
+    internal fun realmIfMade(): Realm? = realm
     /** The global object of the page's window (see [ensureRealm]). */
     fun globalObject(): JSObject? = ensureRealm()?.global
 
@@ -1305,8 +1308,12 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             // the element is a node of the parent's document: only for a parent that is the same origin
             live("frameElement") { if (fc.host.origin() != "null" && fc.host.origin() == page.origin()) fc.host.scriptRunner()?.wrapNode(fc.element) ?: JSNull else JSNull }
             g.defineData("name", fc.element.getAttribute("name") ?: "", PWEC)
+            // inside a frame `window`, `self`, `frames` and `document.defaultView` are the frame's WindowProxy (the same object the parent gets from `iframe.contentWindow`)
+            val me = fc.windowObject()
+            host?.windowSelf = { me }
+            g.defineData("window", me, PWC); g.defineData("self", me, PWC)
         }
-        live("frames") { global }
+        live("frames") { fc?.windowObject() ?: global }
         live("length") { page.frames.size.toDouble() }
         syncFrameIndices()
     }

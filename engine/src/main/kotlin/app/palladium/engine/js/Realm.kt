@@ -86,7 +86,9 @@ class Realm {
     val asyncGeneratorFunctionProto = JSObject(functionProto)
     val promiseProto = JSObject(objectProto)
     val regexpProto = JSObject(objectProto)
-    val global = JSObject(objectProto)
+    val global: JSObject = if (JsDebug.undefinedGlobalRead != null) object : JSObject(objectProto) {
+        override fun get(key: Any, receiver: Any?): Any? { val v = super.get(key, receiver); if (v === Undefined && key is String) JsDebug.undefinedGlobalRead?.invoke(key); return v }
+    } else JSObject(objectProto)
     val globalLex = HashMap<String, Array<Any?>>()   // name -> [value, isConst]
 
     // well-known symbols

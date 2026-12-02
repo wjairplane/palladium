@@ -66,6 +66,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
     @JvmField var frameName = ""
     internal fun scriptRunner(): ScriptRunner? = scripts
+    /** The runner of this page, or (a frame whose scripts are off) an inert one made now: another window asked for its `document`. */
+    internal fun scriptRunnerOrInert(): ScriptRunner? = scripts ?: inertRunner()
     /** True if the document has an `<iframe>` (its runner is kept even without scripts: windows are made on demand). */
     internal fun hasFrameElements(): Boolean = doc.documentElement?.descendants()?.any { it.isHtml("iframe") } == true
 
@@ -78,7 +80,12 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     }
     private val topWindowContext: TopContext by lazy { TopContext(this) }
     /** The global object of this page's script realm (made on demand), or null if it has none. */
-    fun scriptGlobal(): app.palladium.engine.js.JSObject? = scripts?.globalObject()
+    fun scriptGlobal(): app.palladium.engine.js.JSObject? = scripts?.globalObject() ?: inertRunner()?.globalObject()
+    /** A frame whose scripts are off (a sandbox without `allow-scripts`) still has a window with the built-ins (`win.eval`, `win.Function`): a realm that runs no page code, made when another window asks for it. */
+    private fun inertRunner(): ScriptRunner? {
+        if (frameContext == null || javascriptEnabled || parentPage?.javascriptEnabled != true) return null
+        return synchronized(this) { scripts ?: ScriptRunner(this, parentPage?.scripts?.sharedExecutor).also { scripts = it } }
+    }
     /** `window.postMessage` aimed at this page's window, called from the realm [from]. */
     fun postMessage(from: app.palladium.engine.js.Realm, data: Any?, targetOrigin: String, transfer: List<Any?>) {
         val sender = from.hostPage as? Page
@@ -904,6 +911,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         @JvmField @Volatile var extendLongTasks = true
         /** The longest a callback that outran its budget may go on while its page is visible (see ScriptRunner.extender). */
         @JvmField @Volatile var longTaskCapMs = 20_000L
+        /** The same for a frame of another origin: a human-verification widget computes for seconds on a phone, a runaway ad must still end. */
+        @JvmField @Volatile var thirdPartyTaskCapMs = 8_000L
         private val BASE_TAG = Regex("<base\\s", RegexOption.IGNORE_CASE)
         private val DISABLED_ATTR = Regex("\\sdisabled[\\s=>/]", RegexOption.IGNORE_CASE)
         private val CSS_URL = Regex("url\\(\\s*(['\"]?)([^'\")]*)\\1\\s*\\)")

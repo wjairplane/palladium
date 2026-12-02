@@ -42,7 +42,9 @@ class WindowProxy(val target: WindowTarget) : JSObject(null) {
     private fun caller(): Realm? = Realm.currentOrNull()
     private fun allowed(): Boolean = target.accessibleFrom(caller())
     /** The global the property operations go to, or null if there is none (a window that was closed, or one that never ran scripts). */
-    fun targetGlobal(): JSObject? = target.globalOrNull()
+    fun targetGlobal(): JSObject? = target.globalOrNull() ?: detached
+    /** The global of a closed frame's document: a window a script still holds keeps its own built-ins (`win.Function`, `win.eval`), as in browsers; nothing else refers to it. */
+    @Volatile @JvmField var detached: JSObject? = null
 
     private fun denied(key: Any): Nothing {
         val r = Realm.current()
@@ -91,6 +93,7 @@ class WindowProxy(val target: WindowTarget) : JSObject(null) {
     private fun isCrossKey(key: Any): Boolean = key is String && (key in CROSS_NAMES || JS.arrayIndex(key) >= 0)
 
     override fun get(key: Any, receiver: Any?): Any? {
+        app.palladium.engine.js.JsDebug.windowRead?.invoke(key)
         if (!allowed()) return crossGet(key)
         if (key == "postMessage") return postFunction(Realm.current())
         val g = targetGlobal() ?: return Undefined

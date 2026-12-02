@@ -54,7 +54,7 @@ class FrameSet(private val page: Page) {
     /** Make contexts for the document's iframes that have none (parse time; the page's scripts add theirs through [elementsInserted]). */
     fun start() {
         val root = page.doc.documentElement ?: return
-        for (e in sequenceOf(root) + root.descendants()) if (e.isHtml("iframe") && e.isConnected) open(e)
+        for (e in sequenceOf(root) + root.deepDescendants()) if (e.isHtml("iframe") && e.isConnected) open(e)
     }
     private fun open(e: Element) {
         if (forElement(e) != null) return
@@ -71,7 +71,7 @@ class FrameSet(private val page: Page) {
     }
     /** Script thread: nodes were inserted into the document. */
     fun elementsInserted(nodes: List<app.palladium.engine.dom.Node>) {
-        for (n in nodes) if (n is Element) for (e in sequenceOf(n) + n.descendants()) if (e.isHtml("iframe") && e.isConnected) open(e)
+        for (n in nodes) if (n is Element) for (e in sequenceOf(n) + n.deepDescendants()) if (e.isHtml("iframe") && e.isConnected) open(e)
     }
     /** Script thread: an attribute of [e] changed (`src` and `srcdoc` navigate the frame). */
     fun attributeChanged(e: Element, name: String) {
@@ -402,7 +402,16 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     fun close(retire: Boolean = false) {
         markClosed()
         val p = page
-        if (p != null) { if (retire) p.retire() else { p.release(); page = null } }   // a window object a script still holds must not keep the document alive
+        if (p != null) {
+            if (retire) p.retire()
+            else {
+                // a window another window still holds keeps its realm for the built-ins (`win.eval`, `win.Function`): only if it had been made, and with nothing of the page running
+                // only a blank frame's (scripts take such a window as a clean source of built-ins, then remove the iframe): a real document must not be kept alive by a window someone holds
+                val r = if (p.url.equals("about:blank", true)) p.scriptRunner()?.realmIfMade() else null
+                p.release(); page = null
+                if (r != null) { r.interrupted = false; windowObject().detached = r.global }   // the proxy (so only a script that holds the window) keeps the realm
+            }
+        }   // a window object a script still holds must not keep the document alive
         if (loading) { loading = false; host.frames.loadingChanged() }
     }
 

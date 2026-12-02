@@ -249,6 +249,7 @@ open class JSObject(@JvmField var proto: JSObject?) {
             }
             o = o.getProto()
         }
+        JsDebug.undefinedRead?.let { if (key is String) it(this, key) }
         return Undefined
     }
 
@@ -519,7 +520,7 @@ class NativeFunction(proto: JSObject?, name: String, length: Int, val ctor: Bool
     init { defineData("length", length.toDouble(), PC); defineData("name", name, PC) }
     override val isConstructor get() = ctor
     override fun call(thisArg: Any?, args: Array<Any?>): Any? {
-        if (!OP_PROFILE) return impl(thisArg, args, null)
+        if (!OP_PROFILE) { val h = JsDebug.nativeCall; if (h == null) return impl(thisArg, args, null); val r = impl(thisArg, args, null); h(this, thisArg, r, args); return r }
         val t0 = System.nanoTime()
         try { return impl(thisArg, args, null) } finally { OpProfile.nativeNanos.merge(debugName(), System.nanoTime() - t0, Long::plus) }
     }

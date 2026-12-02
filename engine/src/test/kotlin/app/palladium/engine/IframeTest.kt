@@ -462,4 +462,57 @@ class IframeTest {
         val g = p.scriptGlobal()!!
         waitUntil(5000) { g.get("fired", g) == 1.0 && g.get("micro", g) == 1.0 }
     }
+
+    // ---- what a challenge script (Cloudflare's) finds out about its frames before it goes on
+
+    @Test fun insideAFrameWindowSelfAndDefaultViewAreTheFramesWindowProxy() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>1</script>"
+        pages["/child"] = "<!doctype html><body><script>window.same = [window === window.self, window.self === window.frames, window.document.defaultView === window].join(' ');</script>"
+        val p = open("/main")
+        assertEquals("true true true", eval(frame(p), "out = window.same"))
+        // the object the parent gets from contentWindow is the same one the frame calls itself
+        assertEquals("true true true", eval(p, "var f = document.getElementById('f'); var w = f.contentWindow; out = [w === w.window, w === w.self, w === f.contentDocument.defaultView].join(' ')"))
+        // a WeakMap keyed by the window finds it again through any of its names
+        assertEquals("1 1", eval(p, "var w = document.getElementById('f').contentWindow; var m = new WeakMap(); m.set(w, 1); out = m.get(w.self) + ' ' + m.get(w.document.defaultView)"))
+    }
+
+    @Test fun sandboxIsATokenListAndAScriptlessFrameStillHasAWindow() {
+        pages["/main"] = "<!doctype html><body><script>1</script>"
+        val p = open("/main")
+        // sandbox="allow-same-origin" (no allow-scripts): no page code runs in it, but the window and its document exist, with the built-ins
+        val r = eval(p, """
+            var f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-same-origin'); document.documentElement.appendChild(f);
+            var w = f.contentWindow, d = f.contentDocument;
+            var s = f.sandbox; s.add('allow-forms');
+            out = [typeof w.eval, w.eval.toString(), d && d.body && d.body.tagName, s.contains('allow-same-origin'), s.length, f.getAttribute('sandbox'), s.supports('allow-scripts'), s.supports('nope'), typeof s.toString(), f.sandbox === s].join('|');
+            f.remove();
+            out += '#' + [typeof w.eval, w.eval('1+2'), typeof w.Function, new w.Function('return 5')()].join('|');
+        """)
+        assertEquals("function|function eval() { [native code] }|BODY|true|2|allow-same-origin allow-forms|true|false|string|true#function|3|function|5", r)
+    }
+
+    @Test fun anIframeInAShadowTreeOfADetachedElementLoadsWhenTheTreeIsAttached() {
+        pages["/main"] = "<!doctype html><body><div id=c></div><script>1</script>"
+        pages["/child"] = "<!doctype html><title>shadow child</title><body>x"
+        val p = open("/main")
+        eval(p, """
+            var host = document.createElement('div'); var sr = host.attachShadow({ mode: 'closed' });
+            var f = document.createElement('iframe'); f.setAttribute('src', '$base/child'); f.setAttribute('sandbox', 'allow-same-origin allow-scripts'); sr.appendChild(f);
+            var wrap = document.createElement('div'); wrap.appendChild(host); document.getElementById('c').appendChild(wrap);
+            window.__f = f;
+        """)
+        waitUntil { eval(p, "out = String(window.__f.contentDocument && window.__f.contentDocument.title)") == "shadow child" }
+    }
+
+    @Test fun messageEventsFromPostMessageAreTrusted() {
+        pages["/main"] = "<!doctype html><body><iframe id=f src=/child></iframe><script>var seen = []; window.addEventListener('message', function (e) { seen.push(e.isTrusted + ' ' + (e.source === document.getElementById('f').contentWindow)); });</script>"
+        pages["/child"] = "<!doctype html><body><script>window.parent.postMessage('hi', '*'); window.addEventListener('message', function (e) { window.heard = e.isTrusted; });</script>"
+        val p = open("/main")
+        waitUntil { eval(p, "out = seen.length") == "1" }
+        assertEquals("true true", eval(p, "out = seen[0]"))
+        eval(p, "document.getElementById('f').contentWindow.postMessage(1, '*')")
+        waitUntil { eval(frame(p), "out = String(window.heard)") == "true" }
+        // a synthetic event is still not trusted
+        assertEquals("false", eval(p, "var ev = new MessageEvent('message', { data: 1 }); out = ev.isTrusted"))
+    }
 }

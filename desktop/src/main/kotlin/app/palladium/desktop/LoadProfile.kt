@@ -23,8 +23,9 @@ object LoadProfile {
         val dw = args.getOrNull(1)?.toDouble() ?: 412.0
         val after = args.getOrNull(2)?.toLong() ?: 5
         val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val undefRingHolder = arrayOf(java.util.ArrayDeque<String>())
         val platform = object : Platform by AwtPlatform {
-            override fun log(msg: String) { logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
+            override fun log(msg: String) { if (msg.startsWith("js error:") && (System.getenv("JS_TRACE_UNDEFREADS") == "1" || System.getenv("JS_TRACE_READS") == "1" || System.getenv("JS_TRACE_CALLS") == "1")) synchronized(undefRingHolder[0]) { System.err.println("recent undefined reads: " + undefRingHolder[0].joinToString(" ")) }; logs.add("%6d %s".format(System.currentTimeMillis() - t0, msg)); if (System.getenv("PROFILE_LOG") == "1") System.err.println(msg) }
         }
         val http = HttpClient(); Snapshot.install(http)
         // PROFILE_LANG=en-GB,en: Accept-Language / navigator.languages (the tablet in the field is en-GB); PROFILE_UA=desktop|<ua string>
@@ -32,8 +33,22 @@ object LoadProfile {
         System.getenv("PROFILE_UA")?.let { http.userAgent = if (it == "desktop") HttpClient.DESKTOP_UA else it }
         // JS_TRACE_CAUGHT=1: every exception a page script's catch receives (message, where thrown, where caught) on stderr
         if (System.getenv("JS_TRACE_CAUGHT") == "1") app.palladium.engine.js.JsDebug.caught = { ex, f -> System.err.println("caught: " + app.palladium.engine.js.JsDebug.describeCaught(ex, f)) }
+        // JS_TRACE_UNDEF=1: the name of every global the page read that is undefined (to find the constructor a fingerprinting script wanted)
+        if (System.getenv("JS_TRACE_UNDEF") == "1") app.palladium.engine.js.JsDebug.undefinedGlobalRead = { System.err.println("undef-global: $it" + (if ((app.palladium.engine.js.Realm.currentOrNull()?.hostPage as? app.palladium.engine.page.Page)?.parentPage != null) "  [frame]" else "")) }
+        // JS_TRACE_UNDEFREADS=1: the last 40 string-keyed property reads that found nothing (on any object), printed before each "js error:" line
+        val undefRing = undefRingHolder[0]
+        if (System.getenv("JS_TRACE_UNDEFREADS") == "1") app.palladium.engine.js.JsDebug.undefinedRead = { o, n -> if (n.isNotEmpty() && !n[0].isDigit() && '=' !in n) synchronized(undefRing) { if (undefRing.size >= 40) undefRing.removeFirst(); undefRing.addLast((try { ((o.getProto()?.getOwnData("constructor") as? app.palladium.engine.js.JSObject)?.getOwnData("name") as? String) ?: "?" } catch (e: Throwable) { "?" }) + "." + n) } }
+        // JS_TRACE_READS=1: ring of the last 60 computed-key reads (receiver class.name:type of value), printed before each "js error:" (shares the ring above)
+        if (System.getenv("JS_TRACE_READS") == "1") app.palladium.engine.js.JsDebug.anyRead = { o, n, v -> try { if (n.isNotEmpty() && !n[0].isDigit() && '=' !in n && n.length < 40) synchronized(undefRing) { if (undefRing.size >= 60) undefRing.removeFirst(); undefRing.addLast((try { ((o.getProto()?.getOwnData("constructor") as? app.palladium.engine.js.JSObject)?.getOwnData("name") as? String) ?: "?" } catch (e: Throwable) { "?" }) + "." + n + ":" + (if (v === app.palladium.engine.js.Undefined) "undef" else if (v is app.palladium.engine.js.JSObject && v.isCallable) "fn" else "v")) } } catch (e: Throwable) { System.err.println("trace hook failed: $e") } }
+        // JS_TRACE_EMPTYERR=1: every `new TypeError` without a message made by script: the arguments of the function that made it (a type assertion in obfuscated code)
+        if (System.getenv("JS_TRACE_EMPTYERR") == "1") app.palladium.engine.js.JsDebug.emptyError = { name, f -> try { if (f != null) { fun d(v: Any?): String = when (v) { null, app.palladium.engine.js.Undefined -> "undefined"; app.palladium.engine.js.JSNull -> "null"; is app.palladium.engine.js.JSObject -> (if (v.isCallable) "fn " else "obj ") + ((v.getOwnData("name") as? String) ?: ((v.getProto()?.getOwnData("constructor") as? app.palladium.engine.js.JSObject)?.getOwnData("name") as? String) ?: "?") + "{" + v.ownKeys().take(6).joinToString(",") + "}"; else -> v.javaClass.simpleName + ":" + v.toString().take(40) }
+            System.err.println("empty $name in ${f.code.name} (${f.code.fileName.takeLast(12)}:${f.code.lineAt(maxOf(f.pc - 1, 0))}:${f.code.colAt(maxOf(f.pc - 1, 0))}) args=" + (0 until f.argc).joinToString(" | ") { d(f.args[it]) }) } } catch (e: Throwable) { System.err.println("hook failed: $e") } }
+        // JS_TRACE_CALLS=1: ring of the last 60 native calls (name on <this class> -> result type), printed before each "js error:"
+        if (System.getenv("JS_TRACE_CALLS") == "1") app.palladium.engine.js.JsDebug.nativeCall = { f, t, r, args -> try { fun cn(v: Any?): String = when (v) { null, app.palladium.engine.js.Undefined -> "undef"; app.palladium.engine.js.JSNull -> "null"; is app.palladium.engine.js.JSObject -> if (v.isCallable) "fn:" + ((v.getOwnData("name") as? String) ?: "") else ((v.getProto()?.getOwnData("constructor") as? app.palladium.engine.js.JSObject)?.getOwnData("name") as? String) ?: "obj"; else -> v.javaClass.simpleName }
+            val nm = f.getOwnData("name") as? String ?: ""; if (nm !in setOf("charCodeAt", "slice", "fromCharCode", "apply", "now", "isNaN", "call", "bind", "hasOwnProperty", "push", "pop", "splice", "includes", "indexOf", "join", "atob", "get", "set", "has", "add", "String", "toString", "repeat", "startsWith", "concat", "defineProperty", "get length", "floor", "max", "min", "random", "parseInt", "substring", "charAt", "map", "forEach", "keys", "isArray") || (nm == "toString" && t is app.palladium.engine.js.JSObject && t.isCallable)) synchronized(undefRing) { if (undefRing.size >= 400000) undefRing.removeFirst(); undefRing.addLast((if ((app.palladium.engine.js.Realm.currentOrNull()?.hostPage as? app.palladium.engine.page.Page)?.parentPage != null) "F " else "T ") + "$nm@${cn(t)}(${args.take(2).joinToString(",") { cn(it) }})->${cn(r)}") } } catch (e: Throwable) {} }
+        if (System.getenv("JS_TRACE_WINDOW") == "1") app.palladium.engine.js.JsDebug.windowRead = { k -> System.err.println("windowproxy.get " + k) }
         // JS_TRACE_EVAL=1: the first 400 characters of every eval'd string
-        if (System.getenv("JS_TRACE_EVAL") == "1") app.palladium.engine.js.JsDebug.evalSource = { System.err.println("eval: len=" + it.length + " " + (if (System.getenv("JS_TRACE_EVAL_FULL") != null) it else it.take(400)).replace('\n', ' ')) }
+        if (System.getenv("JS_TRACE_EVAL") == "1") app.palladium.engine.js.JsDebug.evalSource = { System.err.println((if ((app.palladium.engine.js.Realm.currentOrNull()?.hostPage as? app.palladium.engine.page.Page)?.parentPage != null) "[frame] " else "") + "eval: len=" + it.length + " " + (if (System.getenv("JS_TRACE_EVAL_FULL") != null) it else it.take(400)).replace('\n', ' ')) }
         // PROFILE_NET=1: every request that is not a plain GET (and every request to a path containing PROFILE_NET_URL) with its body, on stderr
         if (System.getenv("PROFILE_NET") == "1") { val prev = http.replay; val only = System.getenv("PROFILE_NET_URL")
             http.replay = { req -> if ((req.method != "GET" && req.method != "OPTIONS") || (only != null && only in req.url)) System.err.println("net: ${req.method} ${req.url}" + (req.body?.let { "\n  body: " + String(it, Charsets.UTF_8).take(3000) } ?: "")); prev?.invoke(req) } }   // SNAP=<dir>: record the load's responses, replay them in later runs
@@ -89,15 +104,19 @@ object LoadProfile {
         app.palladium.engine.page.Profiler.threadAllocatedBytes = { (java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean).getThreadAllocatedBytes(Thread.currentThread().id) }
         app.palladium.engine.layout.LayoutStats.traceAll = true
         System.getenv("PROFILE_THROTTLE")?.toDoubleOrNull()?.let { app.palladium.engine.page.Page.scriptThrottle = it }   // page scripts n times slower (sleeps in proportion to the time run), as on a phone
+        System.getenv("PROFILE_TP_CAP_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.thirdPartyTaskCapMs = it; app.palladium.engine.page.Page.longTaskCapMs = maxOf(it, app.palladium.engine.page.Page.longTaskCapMs) }
         if (System.getenv("PROFILE_NOEXTEND") == "1") app.palladium.engine.page.Page.extendLongTasks = false
         System.getenv("PROFILE_BUDGET_MS")?.toLongOrNull()?.let { app.palladium.engine.page.Page.defaultScriptBudgetMs = it }   // a long budget: does a script the time budget stops finish?
         // PROFILE_SAVE=<dir>: keep every response body under <dir>/<n>-<name> plus an index; PROFILE_PATCH=<file>: lines "urlPart<TAB>old<TAB>new" replace text in matching responses
         val saveDir = System.getenv("PROFILE_SAVE")?.let { java.io.File(it).also { d -> d.mkdirs() } }
         val patches = System.getenv("PROFILE_PATCH")?.let { f -> java.io.File(f).readLines().filter { it.count { c -> c == '\t' } >= 2 }.map { it.split('\t') } } ?: emptyList()
-        if (saveDir != null || patches.isNotEmpty()) http.rewrite = { r ->
+        // PROFILE_PATCH_CMD="<command>" with PROFILE_PATCH_URL=<urlPart>: matching responses are piped through the command (stdin: the body, stdout: the new body)
+        val patchCmd = System.getenv("PROFILE_PATCH_CMD"); val patchUrl = System.getenv("PROFILE_PATCH_URL") ?: ""
+        if (saveDir != null || patches.isNotEmpty() || patchCmd != null) http.rewrite = { r ->
             var out = r
             val ps = patches.filter { it[0] in r.url }
             if (ps.isNotEmpty()) { var t = r.text(); for (p in ps) { platform.log((if (p[1] in t) "patched " else "patch NOT FOUND in ") + r.url.takeLast(40) + ": " + p[1].take(30)); t = t.replace(p[1], p[2]) }; out = Response(r.url, r.status, r.headers, t.toByteArray()) }
+            if (patchCmd != null && patchUrl in r.url && r.status == 200) { val pr = ProcessBuilder(patchCmd.split(' ')).redirectError(ProcessBuilder.Redirect.INHERIT).start(); val body = out.body; Thread { pr.outputStream.use { it.write(body) } }.start(); val nb = pr.inputStream.readBytes(); pr.waitFor(); out = Response(r.url, r.status, r.headers, nb) }
             if (saveDir != null) synchronized(saveDir) { val n = saveDir.listFiles()!!.size; java.io.File(saveDir, "%03d-%s".format(n, r.url.substringBefore('?').substringAfterLast('/').ifEmpty { "index" }.take(60))).writeBytes(r.body); java.io.File(saveDir, "index.txt").appendText("%03d %d %s\n".format(n, r.status, r.url)) }
             out
         }
@@ -214,6 +233,7 @@ object LoadProfile {
         sampling.set(false)
         System.err.println("---- log")
         logs.toList().filter { !it.contains("console:") }.forEach { System.err.println(if (it.contains("profile:")) it else it.take(400)) }
+        System.getenv("JS_TRACE_DUMP")?.let { f -> synchronized(undefRing) { java.io.File(f).writeText(undefRing.joinToString("\n")) } }   // the trace ring (JS_TRACE_CALLS / READS) written out at the end
         System.err.println("---- loaded in $loadMs ms; then ${after}s live. invalidations=${invalidations.get()} host layouts=${layouts.get()} (${layoutNs.get() / 1_000_000} ms) paints=${paints.get()} (${paintNs.get() / 1_000_000} ms, max ${maxPaint.get() / 1_000_000} ms) script layouts=${tab.page.scriptLayouts} contentH=${tab.page.contentHeight.toInt()}")
         val ls = tab.page.layoutStats
         System.err.println("---- allocation by phase: html parse ${tab.page.timing.parseBytes.get() shr 20} MB, css parse ${tab.page.timing.cssBytes.get() shr 20} MB, style ${ls.styleBytes shr 20} MB, boxes ${ls.boxBytes shr 20} MB, layout ${ls.layoutBytes shr 20} MB (all layouts, on whichever thread ran them)")

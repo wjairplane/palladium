@@ -115,6 +115,16 @@
     if (o instanceof Response) b.bytes = null;
     return Promise.resolve(bytes || new Uint8Array(0));
   };
+  const mkStream = g.__bodyStream; delete g.__bodyStream;
+  // Response.body / Request.body: a ReadableStream of the bytes (one chunk); reading it uses the body up
+  const bodyStream = (o) => {
+    const b = BODY.get(o);
+    if (b.stream) return b.stream;
+    if (!b.bytes) return null;
+    const bytes = b.bytes;
+    b.stream = mkStream(bytes, () => { b.used = true; if (o instanceof Response) b.bytes = null; });
+    return b.stream;
+  };
   const bodyMethods = {
     text() { return consume(this).then((b) => N.decode(b)); },
     json() { return consume(this).then((b) => JSON.parse(N.decode(b))); },
@@ -147,10 +157,11 @@
       this.statusText = init.statusText === undefined ? '' : String(init.statusText);
       this.headers = new Headers(init.headers);
       if (eb && eb.type && !this.headers.has('content-type')) this.headers.set('content-type', eb.type);
-      this.url = ''; this.redirected = false; this.type = 'default'; this.body = null;
+      this.url = ''; this.redirected = false; this.type = 'default';
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     get bodyUsed() { return BODY.get(this).used; }
+    get body() { return bodyStream(this); }
     clone() { const b = BODY.get(this); if (b.used) throw new TypeError('Body has already been consumed.'); const r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers }); BODY.get(r).bytes = b.bytes; /* shared: a response's bytes are never changed or handed out (arrayBuffer() and blob() copy) */ r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
     static error() { const r = new Response(null, { status: 0 }); r.type = 'error'; return r; }
     static json(data, init = {}) { const r = new Response(JSON.stringify(data), init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
@@ -171,9 +182,9 @@
       if (eb && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError('Request with GET/HEAD method cannot have body.');
       BODY.set(this, { bytes: eb ? eb.bytes : null, used: false });
       if (eb && eb.type && !this.headers.has('content-type')) this.headers.set('content-type', eb.type);
-      this.body = null;
     }
     get bodyUsed() { return BODY.get(this).used; }
+    get body() { return bodyStream(this); }
     clone() { return new Request(this); }
   }
   for (const C of [Request, Response]) for (const k of Object.keys(bodyMethods)) Object.defineProperty(C.prototype, k, { value: bodyMethods[k], writable: true, configurable: true, enumerable: false });

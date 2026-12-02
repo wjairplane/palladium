@@ -92,7 +92,10 @@ internal class ConstructedSheet(proto: JSObject?, override var media: String, ov
     fun changed() { onChange?.invoke() }
 }
 
-private class ClassListObj(proto: JSObject?, val el: Element) : JSObject(proto) { override val className get() = "DOMTokenList" }
+private class ClassListObj(proto: JSObject?, val el: Element, val attr: String = "class", val supported: Set<String>? = null) : JSObject(proto) {
+    override val className get() = "DOMTokenList"
+    val toks: List<String> get() = (el.getAttribute(attr) ?: "").split(' ', '\t', '\n', '\r', '\u000c').filter { it.isNotEmpty() }.distinct()
+}
 
 /** style, classList, dataset, click(), geometry stubs and friends for elements. */
 object ElementApis {
@@ -119,30 +122,34 @@ object ElementApis {
 
         // ---- classList
         val listProto = JSObject(objectProto)
-        fun cl(t: Any?) = (t as? ClassListObj)?.el ?: throw typeError("Illegal invocation")
-        fun setClasses(e: Element, l: List<String>) = e.setAttribute("class", l.joinToString(" "))
+        fun cl(t: Any?) = (t as? ClassListObj) ?: throw typeError("Illegal invocation")
+        fun setClasses(e: ClassListObj, l: List<String>) = e.el.setAttribute(e.attr, l.joinToString(" "))
         fun tokens(a: Array<Any?>) = a.map { str(it).also { s -> if (s.isEmpty() || s.any(Char::isWhitespace)) throw makeException(syntaxErrorProto, "The token provided ('$s') is invalid.") } }
-        method(listProto, "add", 1) { t, a, _ -> val e = cl(t); val cur = e.classList.toMutableList(); tokens(a).forEach { if (it !in cur) cur.add(it) }; setClasses(e, cur); Undefined }
-        method(listProto, "remove", 1) { t, a, _ -> val e = cl(t); val rm = tokens(a); setClasses(e, e.classList.filter { it !in rm }); Undefined }
-        method(listProto, "contains", 1) { t, a, _ -> str(a.arg(0)) in cl(t).classList }
+        method(listProto, "add", 1) { t, a, _ -> val e = cl(t); val cur = e.toks.toMutableList(); tokens(a).forEach { if (it !in cur) cur.add(it) }; setClasses(e, cur); Undefined }
+        method(listProto, "remove", 1) { t, a, _ -> val e = cl(t); val rm = tokens(a); setClasses(e, e.toks.filter { it !in rm }); Undefined }
+        method(listProto, "contains", 1) { t, a, _ -> str(a.arg(0)) in cl(t).toks }
         method(listProto, "toggle", 1) { t, a, _ ->
-            val e = cl(t); val tk = tokens(arrayOf(a.arg(0))).first(); val has = tk in e.classList
+            val e = cl(t); val tk = tokens(arrayOf(a.arg(0))).first(); val has = tk in e.toks
             val want = if (a.arg(1) === Undefined) !has else JS.toBoolean(a.arg(1))
-            if (want && !has) setClasses(e, e.classList + tk) else if (!want && has) setClasses(e, e.classList.filter { it != tk })
+            if (want && !has) setClasses(e, e.toks + tk) else if (!want && has) setClasses(e, e.toks.filter { it != tk })
             want
         }
         method(listProto, "replace", 2) { t, a, _ ->
-            val e = cl(t); val old = str(a.arg(0)); val l = e.classList
+            val e = cl(t); val old = str(a.arg(0)); val l = e.toks
             if (old !in l) false else { setClasses(e, l.map { if (it == old) str(a.arg(1)) else it }.distinct()); true }
         }
-        method(listProto, "item", 1) { t, a, _ -> cl(t).classList.getOrNull(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
-        method(listProto, "toString", 0) { t, _, _ -> cl(t).className }
-        method(listProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); cl(t).classList.forEachIndexed { i, c -> call(f, a.arg(1), arrayOf(c, i.toDouble(), t)) }; Undefined }
-        method(listProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> val arr = newArray(cl(t).classList); call(arr.get(symIterator, arr), arr, NO_ARGS) }
-        getter(listProto, "length") { t, _, _ -> cl(t).classList.size.toDouble() }
-        accessor(listProto, "value", { t, _, _ -> cl(t).className }) { t, a, _ -> cl(t).setAttribute("class", str(a.arg(0))); Undefined }
+        method(listProto, "item", 1) { t, a, _ -> cl(t).toks.getOrNull(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
+        method(listProto, "toString", 0) { t, _, _ -> (cl(t).el.getAttribute(cl(t).attr) ?: "") }
+        method(listProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); cl(t).toks.forEachIndexed { i, c -> call(f, a.arg(1), arrayOf(c, i.toDouble(), t)) }; Undefined }
+        method(listProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> val arr = newArray(cl(t).toks); call(arr.get(symIterator, arr), arr, NO_ARGS) }
+        getter(listProto, "length") { t, _, _ -> cl(t).toks.size.toDouble() }
+        accessor(listProto, "value", { t, _, _ -> (cl(t).el.getAttribute(cl(t).attr) ?: "") }) { t, a, _ -> cl(t).el.setAttribute(cl(t).attr, str(a.arg(0))); Undefined }
+        method(listProto, "supports", 1) { t, a, _ -> val l = cl(t); val sup = l.supported ?: throw typeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens."); str(a.arg(0)).lowercase() in sup }
         val lists = java.util.WeakHashMap<Element, ClassListObj>()
-        getter(elementProto, "classList") { t, _, _ -> el(t).let { e -> lists.getOrPut(e) { ClassListObj(listProto, e) } } }
+        val symSandbox = JSSymbol("sandbox list")   // the token list is kept on the element's wrapper, out of sight
+        val sandboxTokens = setOf("allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock", "allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox", "allow-presentation", "allow-same-origin", "allow-scripts", "allow-top-navigation", "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols")
+        accessor(elementProto, "sandbox", { t, _, _ -> el(t).let { e -> if (e.isHtml("iframe")) ((t as JSObject).getOwnData(symSandbox) as? ClassListObj ?: ClassListObj(listProto, e, "sandbox", sandboxTokens).also { l -> t.defineData(symSandbox, l, PW) }) else Undefined } }) { t, a, _ -> el(t).let { e -> if (e.isHtml("iframe")) e.setAttribute("sandbox", str(a.arg(0))) else (t as JSObject).defineData("sandbox", a.arg(0), PWEC) }; Undefined }
+        getter(elementProto, "classList") { t, _, _ -> el(t).let { e -> lists.getOrPut(e) { ClassListObj(listProto, e, "class") } } }
 
         // ---- CSSOM, minimally: style.sheet / link.sheet, document.styleSheets, insertRule (CSS-in-JS libraries write rules this way)
         val sheetProto = JSObject(objectProto)

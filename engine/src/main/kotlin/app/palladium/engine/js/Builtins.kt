@@ -204,7 +204,7 @@ object Builtins {
         }
         method(fp, "toString", 0) { t, _, _ ->
             when (t) {
-                is Closure -> t.code.source.ifEmpty { "function ${t.debugName()}() { [native code] }" }
+                is Closure -> t.code.source.takeUnless { t.code.fileName.endsWith("-prelude.js") }.orEmpty().ifEmpty { "function ${t.debugName()}() { [native code] }" }
                 is BoundFunction -> "function () { [native code] }"
                 is JSFunctionBase -> "function ${(t.getOwnData("name") as? String) ?: ""}() { [native code] }".replace("function () {", "function () {")
                 is JSObject -> if (t.isCallable) "function () { [native code] }" else throw typeError("Function.prototype.toString requires that 'this' be a Function")
@@ -266,6 +266,7 @@ object Builtins {
             c = ctor(name, 1, proto) { _, a, nt ->
                 val e = JSError(protoFromCtor(nt ?: c, proto))
                 val msg = a.arg(0)
+                if (msg === Undefined) JsDebug.emptyError?.invoke(name, vm.currentFrame)
                 if (msg !== Undefined) e.defineData("message", JS.toString(msg), PWC)
                 val opts = a.arg(1)
                 if (opts is JSObject && opts.hasProperty("cause")) e.defineData("cause", opts.get("cause", opts), PWC)

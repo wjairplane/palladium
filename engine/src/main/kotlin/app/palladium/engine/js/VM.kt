@@ -76,6 +76,18 @@ class Suspended(val value: Any?, val isAwait: Boolean)
 object JsDebug {
     @JvmField @Volatile var caught: ((ex: Any?, handler: Frame) -> Unit)? = null
     /** Every string passed to `eval` (direct or indirect), for finding what a page's obfuscated code generates. */
+    /** Debug: called with the name of every string-keyed read of an undefined property on the global object (only when set before the realm is made). */
+    @JvmField @Volatile var undefinedGlobalRead: ((name: String) -> Unit)? = null
+    /** Debug: called for every string-keyed read that finds nothing on its receiver (not for reads answered from an inline cache). */
+    @JvmField @Volatile var undefinedRead: ((receiver: JSObject, name: String) -> Unit)? = null
+    /** Debug: every string-keyed read through the generic path (computed access), with the value found. */
+    @JvmField var anyRead: ((receiver: JSObject, name: String, value: Any?) -> Unit)? = null
+    /** Debug: an Error made with no message (name, the script frame that made it). */
+    @JvmField @Volatile var emptyError: ((name: String, frame: Frame?) -> Unit)? = null
+    /** Debug: every call of a native function (function, this, result). */
+    @JvmField var nativeCall: ((fn: JSObject, thisArg: Any?, result: Any?, args: Array<Any?>) -> Unit)? = null
+    /** Debug: every property read on a WindowProxy (a frame's window as another window sees it). */
+    @JvmField var windowRead: ((key: Any) -> Unit)? = null
     @JvmField @Volatile var evalSource: ((src: String) -> Unit)? = null
     /** "TypeError: x is not a function at file:line:col (created) / caught at file:line:col", one line. */
     fun describeCaught(ex: Any?, handler: Frame): String {
@@ -1089,7 +1101,7 @@ class VM(val realm: Realm) {
 
     // ---- property access
     fun getProp(o: Any?, key: Any): Any? = when (o) {
-        is JSObject -> o.get(key, o)
+        is JSObject -> if (JsDebug.anyRead == null) o.get(key, o) else o.get(key, o).also { v -> if (key is String) JsDebug.anyRead?.invoke(o, key, v) }
         is String -> if (key == "length") o.length.toDouble() else { val i = JS.arrayIndex(key); if (i >= 0 && i < o.length) o[i].toString() else realm.stringProto.get(key, o) }
         is Double, is Int -> realm.numberProto.get(key, o)
         is Boolean -> realm.booleanProto.get(key, o)

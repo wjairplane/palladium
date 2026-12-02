@@ -56,6 +56,8 @@ object DomBindings {
     }
 
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
+        /** Inside a frame: the frame's WindowProxy (what `window`, `self` and `document.defaultView` give). */
+        @JvmField var windowSelf: (() -> Any?)? = null
         var readyState = "loading"; var currentScript: Element? = null
         var log: (String) -> Unit = {}
         /** A script submitted a form / clicked a control whose default action the tab performs (see Page.onSubmit, onActivate). */
@@ -498,7 +500,7 @@ object DomBindings {
         getter(docProto, "compatMode") { t, _, _ -> if ((self(t) as Document).quirks) "BackCompat" else "CSS1Compat" }
         getter(docProto, "hidden") { _, _, _ -> false }
         getter(docProto, "visibilityState") { _, _, _ -> "visible" }
-        getter(docProto, "defaultView") { _, _, _ -> global }
+        getter(docProto, "defaultView") { _, _, _ -> host.windowSelf?.invoke() ?: global }
         getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
         GeometryApis.installDocument(r, docProto, host) { wrap(it) }
         Traversal.install(r, docProto, ::wrap) { (it as? NodeObj)?.node }
