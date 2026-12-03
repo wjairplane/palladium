@@ -362,18 +362,13 @@ internal class CodecPlayer(
     }
 
     // ------------------------------------------------------------------ audio focus
-    private val am: AudioManager? by lazy { ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
-    private var focus: AudioFocusRequest? = null
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { c -> if (c == AudioManager.AUDIOFOCUS_LOSS || c == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) cmds.add(Cmd.ExternalPause) }
+    private var holdsFocus = false
     private fun requestFocus() {
-        if (focus != null) return
-        val m = am ?: return
-        val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
-            .setOnAudioFocusChangeListener(focusListener, Handler(Looper.getMainLooper())).build()
-        try { m.requestAudioFocus(r); focus = r } catch (e: Throwable) { log("media: $label audio focus: $e") }
+        if (holdsFocus) return
+        holdsFocus = true
+        AudioFocusHub.acquire(ctx, this, { cmds.add(Cmd.ExternalPause) }, { log("media: $label audio focus: $it") })
     }
-    private fun abandonFocus() { val r = focus ?: return; focus = null; try { am?.abandonAudioFocusRequest(r) } catch (e: Throwable) {} }
+    private fun abandonFocus() { if (!holdsFocus) return; holdsFocus = false; AudioFocusHub.release(ctx, this) }
 
     // ------------------------------------------------------------------ decoder pipes
     private abstract inner class Pipe(val src: SampleSource, val mime: String) {
@@ -636,6 +631,47 @@ internal class YuvConverter {
                 if (b < 0) b = 0 else if (b > 255) b = 255
                 pixels[o++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
+        }
+    }
+}
+
+/**
+ * One audio focus request for the whole app, shared by every playing element. A request per player made the second one take focus from the first
+ * (Android sends the first a LOSS), so a page with two sounds playing, a video and an audio clip, paused one of them. Browsers hold one focus for
+ * the page. Players join with [acquire] and leave with [release]; focus is abandoned when the last one leaves; a loss from outside (a call, another
+ * app) pauses every holder.
+ */
+object AudioFocusHub {
+    private val lock = Any()
+    private val holders = LinkedHashMap<Any, () -> Unit>()
+    private var request: AudioFocusRequest? = null
+    private var manager: AudioManager? = null
+
+    private val listener = AudioManager.OnAudioFocusChangeListener { c ->
+        if (c == AudioManager.AUDIOFOCUS_LOSS || c == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            val lost = synchronized(lock) { val l = holders.values.toList(); holders.clear(); request = null; l }
+            for (cb in lost) cb()
+        }
+    }
+
+    fun acquire(ctx: Context, who: Any, onLoss: () -> Unit, onError: (String) -> Unit) {
+        synchronized(lock) {
+            holders[who] = onLoss
+            if (request != null) return
+            val m = manager ?: (ctx.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also { manager = it } ?: return
+            val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                .setOnAudioFocusChangeListener(listener, Handler(Looper.getMainLooper())).build()
+            try { m.requestAudioFocus(r); request = r } catch (e: Throwable) { onError(e.toString()) }
+        }
+    }
+
+    fun release(ctx: Context, who: Any) {
+        synchronized(lock) {
+            if (holders.remove(who) == null || holders.isNotEmpty()) return
+            val r = request ?: return
+            request = null
+            try { manager?.abandonAudioFocusRequest(r) } catch (e: Throwable) {}
         }
     }
 }

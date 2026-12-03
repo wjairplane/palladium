@@ -250,6 +250,13 @@
     endOfStream(error) {
       if (this.readyState !== 'open') throw new DOMEx("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
       for (const b of this.#list._items()) if (b.updating) throw new DOMEx("Failed to execute 'endOfStream' on 'MediaSource': One or more SourceBuffers are updating.", 'InvalidStateError');
+      if (error !== 'network' && error !== 'decode') {
+        // the standard's end-of-stream algorithm: the duration becomes the highest end time buffered. Done here only for an unknown duration
+        // (a fragmented file without a total duration gave +Infinity, which stayed "live" on the controls and never ended; found on the emulator)
+        let hi = 0;
+        for (const b of this.#list._items()) { try { const r = b.buffered; if (r.length) hi = Math.max(hi, r.end(r.length - 1)); } catch (e) {} }
+        if (hi > 0 && !Number.isFinite(this.duration)) N.mseSetDuration(ids.get(this), hi);
+      }
       N.mseSetState(ids.get(this), 'ended');
       Promise.resolve().then(() => fire(this, 'sourceended'));
       if (error === 'network' || error === 'decode') this._error(error);

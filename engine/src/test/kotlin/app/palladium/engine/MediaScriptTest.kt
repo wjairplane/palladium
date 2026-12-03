@@ -177,6 +177,25 @@ class MediaScriptTest {
         assertNotNull(stream.videoTrack()); assertNotNull(stream.audioTrack()); assertTrue(stream.ended); assertEquals(2.1, stream.durationSec)
     }
 
+    @Test fun endOfStreamGivesAnUnknownDurationTheBufferedEnd() {
+        val p = page("""
+            var ms = new MediaSource(), v = document.createElement('video'); v.muted = true; window.v = v;
+            v.src = URL.createObjectURL(ms);
+            ms.addEventListener('sourceopen', function () {
+                var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f, mp4a.40.2"');
+                var n = 0, names = ['/init.mp4', '/seg0.m4s', '/seg1.m4s'];
+                function next() {
+                    if (n === names.length) { ms.duration = Infinity; ms.endOfStream(); log('ended ' + ms.duration + ' ' + sb.buffered.end(0).toFixed(1)); return; }
+                    fetch(names[n++]).then(function (r) { return r.arrayBuffer(); }).then(function (b) { sb.appendBuffer(b); });
+                }
+                sb.addEventListener('updateend', next);
+                next();
+            });
+        """)
+        waitLog(p, "ended ")
+        assertTrue(Regex("ended 2\\.0\\d+ 2\\.0").containsMatchIn(log(p)), log(p))   // finite, the last sample end
+    }
+
     @Test fun sourceBufferRulesThrowTheStandardsErrors() {
         val p = page("""
             var ms = new MediaSource();
