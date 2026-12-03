@@ -1,0 +1,15 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>form</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>Form</h1>
+<form id=f action=form.html method=get>
+<p><input id=user name=user type=text placeholder="user name" size=24></p>
+<p><input id=pw name=pw type=password placeholder="password" size=24></p>
+<p><textarea id=note name=note rows=4 cols=26 placeholder="a note"></textarea></p>
+<p><button type=submit id=go>Send</button></p>
+</form>
+<div id=results></div>
+<script>
+var q = location.search;
+if (q) R('submitted', true, q);
+['user', 'pw', 'note'].forEach(function (id) { document.getElementById(id).addEventListener('input', function (e) { R('input ' + id, true, e.target.value.length + ' chars'); }); });
+document.getElementById('f').addEventListener('submit', function () { R('submit event', true, document.getElementById('user').value); });
+</script>

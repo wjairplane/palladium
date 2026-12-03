@@ -1,0 +1,241 @@
+{
+ "name": "emulator: local pages (media, MSE, frames, workers, form, long page, memory)",
+ "version": "emulator-1",
+ "buildNote": "Local pages from scripts/emulator/serve.py through adb reverse tcp:8000 and tcp:8001. Times here are for a phone; the run multiplies them by the time scale.",
+ "steps": [
+  {
+   "label": "index",
+   "url": "http://localhost:8000/index.html",
+   "wait": 3,
+   "group": "emulator",
+   "check": "List of eight links."
+  },
+  {
+   "label": "video",
+   "url": "http://localhost:8000/video.html",
+   "wait": 10,
+   "group": "emulator",
+   "shots": [
+    3,
+    6,
+    10
+   ],
+   "actions": [
+    {
+     "at": 4,
+     "do": "tap-selector",
+     "selector": "#play"
+    },
+    {
+     "at": 6,
+     "do": "tap-selector",
+     "selector": "video#b"
+    }
+   ],
+   "check": "Log: 'media: #1 open', 'first frame', PASS lines in the page: muted autoplay advances, B playing after tap. Picture of the test card (not black)."
+  },
+  {
+   "label": "audio",
+   "url": "http://localhost:8000/audio.html",
+   "wait": 8,
+   "group": "emulator",
+   "shots": [
+    2,
+    7
+   ],
+   "actions": [
+    {
+     "at": 2,
+     "do": "tap-selector",
+     "selector": "#go"
+    }
+   ],
+   "check": "PASS m4a/mp3 loadedmetadata, playing, advances."
+  },
+  {
+   "label": "mse",
+   "url": "http://localhost:8000/mse.html",
+   "wait": 10,
+   "group": "emulator",
+   "shots": [
+    4,
+    9
+   ],
+   "check": "PASS sourceopen, loadedmetadata, playing, advances."
+  },
+  {
+   "label": "frames",
+   "url": "http://localhost:8000/frames.html",
+   "wait": 8,
+   "group": "emulator",
+   "shots": [
+    3,
+    7
+   ],
+   "check": "Three frames drawn; PASS same-origin contentDocument, message from same and cross, cross-origin document blocked."
+  },
+  {
+   "label": "worker",
+   "url": "http://localhost:8000/worker.html",
+   "wait": 6,
+   "group": "emulator",
+   "shots": [
+    5
+   ],
+   "check": "PASS worker started, ping/pong, compute, fetch in worker, blob worker."
+  },
+  {
+   "label": "form",
+   "url": "http://localhost:8000/form.html",
+   "wait": 9,
+   "group": "emulator",
+   "shots": [
+    3,
+    8
+   ],
+   "actions": [
+    {
+     "at": 1,
+     "do": "tap-selector",
+     "selector": "#user"
+    },
+    {
+     "at": 1.5,
+     "do": "type",
+     "selector": "#user",
+     "text": "Ada"
+    },
+    {
+     "at": 2,
+     "do": "tap-selector",
+     "selector": "#pw"
+    },
+    {
+     "at": 2.5,
+     "do": "type",
+     "selector": "#pw",
+     "text": "secret"
+    },
+    {
+     "at": 3,
+     "do": "tap-selector",
+     "selector": "#note"
+    },
+    {
+     "at": 3.5,
+     "do": "type",
+     "selector": "#note",
+     "text": "two words"
+    },
+    {
+     "at": 4.5,
+     "do": "tap-selector",
+     "selector": "#user"
+    },
+    {
+     "at": 5,
+     "do": "key",
+     "key": "Enter"
+    }
+   ],
+   "check": "After Enter the page reloads with ?user=Ada&pw=secret&note=two+words and a PASS submitted line."
+  },
+  {
+   "label": "long page",
+   "url": "http://localhost:8000/long.html",
+   "wait": 8,
+   "group": "emulator",
+   "shots": [
+    1,
+    7
+   ],
+   "actions": [
+    {
+     "at": 2,
+     "do": "scroll",
+     "to": "bottom",
+     "steps": 4,
+     "every": 1
+    }
+   ],
+   "check": "The last screenshot is near Section 60."
+  },
+  {
+   "label": "memory 1",
+   "url": "http://localhost:8000/mem.html?n=1",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "memory 2",
+   "url": "http://localhost:8000/mem.html?n=2",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "memory 3",
+   "url": "http://localhost:8000/mem.html?n=3",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "memory 4",
+   "url": "http://localhost:8000/mem.html?n=4",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "memory 5",
+   "url": "http://localhost:8000/mem.html?n=5",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "memory 6",
+   "url": "http://localhost:8000/mem.html?n=6",
+   "wait": 4,
+   "group": "emulator",
+   "shots": [
+    3
+   ],
+   "check": "Heap in the report; 'memory:' lines flag a page that did not let go of the last one."
+  },
+  {
+   "label": "video again",
+   "url": "http://localhost:8000/video.html",
+   "wait": 6,
+   "group": "emulator",
+   "shots": [
+    5
+   ],
+   "actions": [
+    {
+     "at": 3,
+     "do": "hide-and-show",
+     "seconds": 2
+    }
+   ],
+   "check": "Media pauses while hidden and the log says so."
+  }
+ ]
+}

@@ -405,3 +405,49 @@ class ShippedPlanTest {
         assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })
     }
 }
+
+/** The emulator's plan (scripts/emulator) and the slow-device scaling used with it. */
+class EmulatorPlanTest {
+    @Test fun theEmulatorPlanParsesAndOnlyUsesLocalPages() {
+        val f = java.io.File("../scripts/emulator/emulator-plan.json")
+        assertTrue(f.exists(), "emulator-plan.json not found at ${f.absolutePath}")
+        val p = SelfTestPlan.parse(f.readText())
+        assertNull(p.fallbackReason)
+        assertTrue(p.steps.all { it.url.startsWith("http://localhost:8000/") })
+        val pages = java.io.File("../scripts/emulator/pages")
+        for (s in p.steps) assertTrue(java.io.File(pages, s.url.substringAfter("8000/").substringBefore('?')).isFile, "no page for ${s.url}")
+    }
+
+    @Test fun scaledMultipliesEveryTime() {
+        val p = SelfTestPlan.parse("""{"name":"n","version":"v","steps":[{"url":"http://a/","wait":5,"shots":[1,5],"actions":[{"at":2,"do":"hide-and-show","seconds":3,"shot":1},{"at":3,"do":"tap-selector","selector":"#x","fx":0.5}]}]}""")
+        val q = p.scaled(10.0)
+        val s = q.steps.single()
+        assertEquals(50.0, s.waitSec); assertEquals(listOf(10.0, 50.0), s.shotsAtSec)
+        assertEquals(20.0, s.actions[0].atSec); assertEquals(30.0, s.actions[0].num("seconds")); assertEquals(10.0, s.actions[0].shotAfterSec)
+        assertEquals(30.0, s.actions[1].atSec); assertEquals(0.5, s.actions[1].num("fx")); assertEquals("#x", s.actions[1].selectors().single())
+        assertTrue(p.scaled(1.0) === p)
+    }
+
+    @Test fun timeScaleLeavesThePhoneAloneAndStretchesTheBudgets() {
+        val page = app.palladium.engine.page.Page
+        assertEquals(1.0, page.timeScale)
+        assertEquals(5000L, page.scaledMs(5000L))
+        page.timeScale = 10.0
+        try {
+            assertEquals(50_000L, page.scaledMs(5000L))
+            val platform = object : app.palladium.engine.page.Platform {
+                override val measurer = object : app.palladium.engine.layout.TextMeasurer {
+                    override fun width(text: String, font: app.palladium.engine.layout.FontSpec): Double = text.length * 8.0
+                    override fun ascent(font: app.palladium.engine.layout.FontSpec) = 12.0
+                    override fun descent(font: app.palladium.engine.layout.FontSpec) = 4.0
+                }
+                override fun decodeImage(bytes: ByteArray, mime: String): app.palladium.engine.layout.ImageInfo? = null
+                override fun log(msg: String) {}
+            }
+            val p = app.palladium.engine.page.Page(platform, app.palladium.engine.net.HttpClient())
+            assertEquals(50_000L, p.scriptBudgetMs); assertEquals(150_000L, p.scriptTimeoutMs)
+            page.timeScale = 1.0
+            assertEquals(5000L, app.palladium.engine.page.Page(platform, app.palladium.engine.net.HttpClient()).scriptBudgetMs)
+        } finally { page.timeScale = 1.0 }
+    }
+}

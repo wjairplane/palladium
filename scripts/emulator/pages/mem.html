@@ -1,0 +1,15 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>mem</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>Heavy page <span id=n></span></h1><div id=results></div><div id=grid></div>
+<iframe src=inner.html width=200 height=80></iframe><iframe id=x width=200 height=80></iframe>
+<script>
+var n = +(new URLSearchParams(location.search).get('n') || 1);
+document.getElementById('n').textContent = n;
+document.getElementById('x').src = 'http://localhost:8001/inner.html';
+var h = [];
+for (var i = 0; i < 1500; i++) h.push('<div class=c style="display:inline-block;width:60px;height:30px;margin:2px;background:hsl(' + (i * 11 % 360) + ',70%,80%)">' + i + '</div>');
+document.getElementById('grid').innerHTML = h.join('');
+var keep = []; for (var j = 0; j < 20000; j++) keep.push({ a: j, b: 'x' + j });
+var ws = []; for (var k = 0; k < 2; k++) { var w = new Worker('worker.js'); w.onmessage = function () {}; ws.push(w); }
+var t = setInterval(function () { keep.push({ t: Date.now() }); }, 200);
+R('heavy page ' + n + ' built', true, document.querySelectorAll('.c').length + ' cells');
+</script>

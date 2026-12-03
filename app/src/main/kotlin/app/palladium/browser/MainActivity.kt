@@ -111,6 +111,7 @@ class MainActivity : Activity(), TabListener {
         val initial = intentUrl(intent)
         if (saved.isNotEmpty()) for (u in saved) newTab(u, select = false)
         if (initial != null) newTab(initial) else if (tabs.isEmpty()) newTab(store.homePage) else selectTab(tabs.last())
+        handleAdbIntent(intent)
         val crash = CrashReporter.takePending(this)
         if (!showInterruptedSelfTest(crash) && crash != null) CrashReporter.show(this, "Palladium closed unexpectedly", crash)
     }
@@ -127,22 +128,70 @@ class MainActivity : Activity(), TabListener {
         val problem = plan.fallbackReason?.let { "\n\nPlan problem: $it. The built-in baseline will run." } ?: ""
         AlertDialog.Builder(this).setTitle("Run the self-test?")
             .setMessage("Plan: ${plan.name}\n${plan.buildNote}\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.$problem")
-            .setPositiveButton("Start") { _, _ ->
-                val c = SelfTestController(this, t, pageView, platform, store, { tabs.toList() }, content, plan, { tb, hidden -> selfTestHide(tb, hidden) },
-                    { outcome, zip -> selfTest = null; http.trace = null; pendingSelfTest = Pair(outcome, zip); if (onScreen) showSelfTestResult() })
-                selfTest = c
-                // the request headers Google's servers get from us (cookie names only, never values), in the step logs
-                http.trace = { u, l ->
-                    val host = u.substringAfter("://").substringBefore('/')
-                    if (host.contains("google")) platform.log("net: $l")
-                    // YouTube: the player, its media requests and their answers (the request line without headers)
-                    else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + l.substringBefore(" | ").take(300))
-                    // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
-                    if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
-                }
-                c.start()
-            }
+            .setPositiveButton("Start") { _, _ -> runSelfTest(t, plan, false) }
             .setNegativeButton("Cancel", null).show()
+    }
+
+    /**
+     * Starts [plan] in [t] at once. [forAdb]: the run was asked for by an adb intent (see [handleAdbIntent]): when it ends the zip and the
+     * report are also copied to the app's external files folder, where `adb pull` reaches them.
+     */
+    private fun runSelfTest(t: Tab, plan: SelfTestPlan, forAdb: Boolean) {
+        val c = SelfTestController(this, t, pageView, platform, store, { tabs.toList() }, content, plan, { tb, hidden -> selfTestHide(tb, hidden) },
+            { outcome, zip -> selfTest = null; http.trace = null; pendingSelfTest = Pair(outcome, zip); if (forAdb) copyForAdb(outcome, zip); if (onScreen) showSelfTestResult() },
+            { e -> val ed = editor; if (ed != null && editing === e && ed.text.toString() != Forms.value(e)) ed.setText(Forms.value(e)) })
+        selfTest = c
+        // the request headers Google's servers get from us (cookie names only, never values), in the step logs
+        http.trace = { u, l ->
+            val host = u.substringAfter("://").substringBefore('/')
+            if (host.contains("google")) platform.log("net: $l")
+            // YouTube: the player, its media requests and their answers (the request line without headers)
+            else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + l.substringBefore(" | ").take(300))
+            // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
+            if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
+        }
+        c.start()
+    }
+
+    /**
+     * adb control for the emulator (debug and preview builds only, since this activity is exported). Extras:
+     * `timescale` (float): [Page.timeScale], the slow-device factor for budgets and waits, kept until the process ends;
+     * `selftest_plan` (a file the app can read, or an http(s) URL; "shipped" is the plan in the APK): start the self-test at once with that plan,
+     * its times multiplied by the time scale. When it ends, `selftest.zip` and `selftest-report.txt` are in `Android/data/<id>/files/`.
+     */
+    private fun handleAdbIntent(i: Intent?) {
+        if (i == null || !(BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "preview")) return
+        if (i.hasExtra("timescale")) {
+            val f = i.getFloatExtra("timescale", 1f).toDouble().coerceIn(1.0, 100.0)
+            app.palladium.engine.page.Page.timeScale = f
+            platform.log("adb: time scale $f")
+        }
+        val src = i.getStringExtra("selftest_plan") ?: return
+        i.removeExtra("selftest_plan")
+        java.io.File(getExternalFilesDir(null), "selftest.zip").delete(); java.io.File(getExternalFilesDir(null), "selftest-report.txt").delete()
+        Thread {
+            val text: String? = try {
+                if (src == "shipped") SelfTestFiles.readPlan(this)
+                else if (src.startsWith("http://") || src.startsWith("https://")) java.net.URL(src).openStream().bufferedReader().use { it.readText() }
+                else java.io.File(src).readText()
+            } catch (e: Exception) { platform.log("adb: could not read the plan $src: $e"); null }
+            main.post {
+                val t = current
+                if (text == null || t == null) return@post
+                val plan = SelfTestPlan.parse(text)
+                platform.log("adb: self-test '${plan.name}' ${plan.version}, ${plan.steps.size} steps, time scale ${app.palladium.engine.page.Page.timeScale}" + (plan.fallbackReason?.let { " (plan problem: $it)" } ?: ""))
+                runSelfTest(t, plan.scaled(app.palladium.engine.page.Page.timeScale), true)
+            }
+        }.start()
+    }
+
+    private fun copyForAdb(outcome: SelfTestOutcome, zip: java.io.File?) {
+        try {
+            val dir = getExternalFilesDir(null) ?: return
+            java.io.File(dir, "selftest-report.txt").writeText(outcome.report)
+            zip?.copyTo(java.io.File(dir, "selftest.zip"), overwrite = true)   // last: its appearance says the run is over
+            platform.log("adb: self-test done, ${outcome.headline}")
+        } catch (e: Exception) { platform.log("adb: could not copy the report: $e") }
     }
 
     /** Hide or show the tab the way onPause and onResume do (page timers wait while it is hidden), without leaving the app. */
@@ -200,6 +249,7 @@ class MainActivity : Activity(), TabListener {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intentUrl(intent)?.let { newTab(it) }
+        handleAdbIntent(intent)
     }
 
     private fun intentUrl(i: Intent?): String? = when (i?.action) {

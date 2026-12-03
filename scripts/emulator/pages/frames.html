@@ -1,0 +1,25 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>frames</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>iframes</h1>
+<iframe id=same src=inner.html width=300 height=120></iframe>
+<iframe id=cross width=300 height=120></iframe>
+<iframe id=blank width=300 height=60></iframe>
+<div id=results></div>
+<script>
+var crossOrigin = 'http://localhost:8001';
+if (location.port === '8001') crossOrigin = 'http://localhost:8000';
+document.getElementById('cross').src = crossOrigin + '/inner.html';
+var got = {};
+addEventListener('message', function (e) {
+  if (e.data && e.data.from) { got[e.data.from] = 1; R('message from ' + e.data.from, true, 'origin=' + e.origin + (e.source ? '' : ' (no source)')); if (e.data.from === 'same') e.source.postMessage({ reply: 'hello ' + e.data.from }, e.origin); }
+});
+document.getElementById('same').addEventListener('load', function () {
+  try { R('same-origin contentDocument', document.getElementById('same').contentDocument.title === 'inner', document.getElementById('same').contentDocument.title); } catch (e) { R('same-origin contentDocument', false, String(e)); }
+});
+document.getElementById('cross').addEventListener('load', function () {
+  try { var d = document.getElementById('cross').contentDocument; R('cross-origin contentDocument blocked', d === null || d === undefined, 'got ' + d); } catch (e) { R('cross-origin contentDocument blocked', true, e.name); }
+  try { document.getElementById('cross').contentWindow.postMessage({ hi: 1 }, crossOrigin); R('postMessage to cross frame', true); } catch (e) { R('postMessage to cross frame', false, String(e)); }
+});
+var b = document.getElementById('blank').contentDocument;
+if (b) { b.open(); b.write('<p id=x>written</p>'); b.close(); R('about:blank frame written', b.getElementById('x') && b.getElementById('x').textContent === 'written'); } else R('about:blank frame', false, 'no contentDocument');
+setTimeout(function () { if (!got.same) R('no message from same', false); if (!got.cross) R('no message from cross', false); }, 10000);
+</script>

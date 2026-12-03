@@ -343,7 +343,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         var why = "none"
         fun answer(prevented: Boolean) { if (answered.compareAndSet(false, true)) { note?.invoke(why); done(prevented) } }
         val live = page.liveScripts
-        val budget = if (live) minOf(CALLBACK_BUDGET_MS, CLICK_BUDGET_MS) else CALLBACK_BUDGET_MS
+        val budget = if (live) minOf(CALLBACK_BUDGET_MS, Page.scaledMs(CLICK_BUDGET_MS)) else CALLBACK_BUDGET_MS
         try { executor.execute {
             var ran = false
             try {
@@ -352,7 +352,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
                     // claimed holding the page: a click that timed out waiting for the thread or for a layout never reaches the page
                     if (!claimed.compareAndSet(false, true)) return@guarded
                     ran = true
-                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: ${if (label == "click handler") "click handler" else label} stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, CLICK_STALL_MS, TimeUnit.MILLISECONDS)
+                    if (live) timeouts.schedule({ if (!answered.get()) { page.platform.log("js: ${if (label == "click handler") "click handler" else label} stalled, default action taken without its answer"); why = "stalled over $CLICK_STALL_MS ms, no answer"; answer(false) } }, Page.scaledMs(CLICK_STALL_MS), TimeUnit.MILLISECONDS)
                     prevented0 = body(h)
                     r.runMicrotasks()
                 }
@@ -441,7 +441,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
                 t0 += System.nanoTime() - w0
             }
             val now = System.nanoTime()
-            if (now - t0 > (if (page.thirdParty) minOf(Page.longTaskCapMs, Page.thirdPartyTaskCapMs) else Page.longTaskCapMs) * 1_000_000L) return false
+            if (now - t0 > Page.scaledMs(if (page.thirdParty) minOf(Page.longTaskCapMs, Page.thirdPartyTaskCapMs) else Page.longTaskCapMs) * 1_000_000L) return false
             rr.deadlineNanos = now + 50_000_000L
             return true
         }
@@ -661,8 +661,8 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
         if (!renderBlockingDone) { renderBlockingDone = true; onRenderBlockingDone?.invoke() }
         fire(r, h, "DOMContentLoaded", target = h.wrap(page.doc) as JSObject, state = "interactive")
         // `load` waits for the scripts inserted so far (a live page only briefly: later ones run as they arrive)
-        if (dynQueue.isNotEmpty()) pumpDynamic(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
-        if (pendingImports.get() > 0) pumpImports(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + LIVE_LOAD_WAIT_MS * 1_000_000) else loadDeadline)
+        if (dynQueue.isNotEmpty()) pumpDynamic(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + Page.scaledMs(LIVE_LOAD_WAIT_MS) * 1_000_000) else loadDeadline)
+        if (pendingImports.get() > 0) pumpImports(true, if (page.liveScripts) minOf(loadDeadline, System.nanoTime() + Page.scaledMs(LIVE_LOAD_WAIT_MS) * 1_000_000) else loadDeadline)
         fire(r, h, "load", target = r.global, state = "complete")
         if (page.liveScripts) drainVirtual(vnow + INITIAL_DRAIN_MS, 200, Int.MAX_VALUE)   // intervals carry on live afterwards
         else { horizon = vnow + page.virtualTimerMs; drainVirtual(horizon, virtualCallbacks(page.virtualTimerMs), 20) }

@@ -196,9 +196,9 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** Run page scripts after parsing (experimental: DOM + timers only; no events or fetch yet). */
     var javascriptEnabled = false
     /** Longest a single script may run before it is aborted (timer and event callbacks get half). */
-    var scriptBudgetMs = defaultScriptBudgetMs
+    var scriptBudgetMs = scaledMs(defaultScriptBudgetMs)
     /** Longest the page's initial scripts may take all together; whatever still runs then is stopped. */
-    var scriptTimeoutMs = 15000L
+    var scriptTimeoutMs = scaledMs(15000L)
     /** Real-time timers: set by a browser tab, which calls [startTimers] once the page is on screen. A bare Page keeps the deterministic virtual clock. */
     var liveScripts = false
     /** Scripts that page scripts insert, per page, and their total size (chars): past either, the rest get `error` and don't run. */
@@ -341,7 +341,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
             if (hasScripts) {
                 sr.prefetch(); collectStylesheets(); startImages(); title = titleText()
                 sr.onRenderBlockingDone = { showNow() }
-                if (onBeforeScripts != null) Thread({ try { Thread.sleep(RENDER_BLOCKING_WAIT_MS); showNow() } catch (e: InterruptedException) {} catch (e: OutOfMemoryError) { Memory.outOfMemory(this, "the first showing") } }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
+                if (onBeforeScripts != null) Thread({ try { Thread.sleep(scaledMs(RENDER_BLOCKING_WAIT_MS)); showNow() } catch (e: InterruptedException) {} catch (e: OutOfMemoryError) { Memory.outOfMemory(this, "the first showing") } }, "palladium-show").also { it.isDaemon = true; Profiler.watch(it) }.start()
             }
             inLoad = true
             try { sr.run(scriptTimeoutMs) } finally { inLoad = false }
@@ -355,7 +355,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         if (startImages().any { !it.isDone }) showNow()
         inLoad = true
         try { prefetchImages() } finally { inLoad = false }
-        frames.awaitLoaded(if (liveScripts) FRAME_WAIT_MS else scriptTimeoutMs)
+        frames.awaitLoaded(if (liveScripts) scaledMs(FRAME_WAIT_MS) else scriptTimeoutMs)
         timing.imagesMs = (System.nanoTime() - t0) / 1_000_000
         dirty = true
     }
@@ -394,7 +394,7 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         }
         for (a in adoptedDocSheets()) entries.add(CompletableFuture.completedFuture(a.first) to a.second)
         val start = System.nanoTime()
-        val deadline = start + CSS_WAIT_MS * 1_000_000
+        val deadline = start + scaledMs(CSS_WAIT_MS) * 1_000_000
         try { waitSheets(entries, out, deadline) } finally { timing.stylesMs += (System.nanoTime() - start) / 1_000_000 }
         synchronized(monitor) { sheets.clear(); sheets.addAll(out); sheetsVersion++ }   // swapped in one go: a script's forced layout never sees a half-filled list
         platform.log("styles: ${entries.size} sheets requested, ${sheets.size} loaded, ${sheets.sumOf { it.first.rules.size }} rules")
@@ -907,6 +907,13 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         @JvmField val MSG_TRACE = System.getProperty("palladium.msg.trace") != null
         /** Harness only: page scripts run this many times slower (a phone's pace), so the budgets see what they would there. */
         @JvmField @Volatile var scriptThrottle = 1.0
+        /**
+         * Slow-device factor (the Android emulator without hardware acceleration runs 10-20x slower than a phone): multiplies the script budgets, the
+         * initial-scripts timeout, the long-task caps and the load waits of every page made afterwards. 1.0 (the phone) changes nothing. Set only by
+         * the self-test's `timescale` extra (see NOTES-emulator.md).
+         */
+        @JvmField @Volatile var timeScale = 1.0
+        fun scaledMs(ms: Long): Long = if (timeScale == 1.0) ms else (ms * timeScale).toLong()
         /** False: a callback that outruns its budget ends at once, as before the budget could be extended (`PROFILE_NOEXTEND=1`, for comparing). */
         @JvmField @Volatile var extendLongTasks = true
         /** The longest a callback that outran its budget may go on while its page is visible (see ScriptRunner.extender). */

@@ -143,6 +143,8 @@ class SelfTestController(
     plan: SelfTestPlan,
     private val hideTab: (Tab, Boolean) -> Unit,
     private val onDone: (SelfTestOutcome, File?) -> Unit,
+    /** Text typed by a plan goes around the native editor the app shows over a focused field: the editor must take it over, or it would write its older text back when it closes. */
+    private val syncEditor: (Element) -> Unit = {},
 ) : SelfTestHost {
     private val main = Handler(Looper.getMainLooper())
     private val dp = activity.resources.displayMetrics.density
@@ -155,7 +157,8 @@ class SelfTestController(
         val p = (10 * dp).toInt(); setPadding(p, p / 2, p, p / 2)
     }
     private val runner: SelfTestRunner = SelfTestRunner(plan, this, BuildConfig.GIT_COMMIT, meta(),
-        { s -> bannerText.text = s }, { o -> finished(o) })
+        { s -> bannerText.text = s }, { o -> finished(o) },
+        Math.round(60_000L * app.palladium.engine.page.Page.timeScale))
     private val tickRunnable = object : Runnable {
         override fun run() { runner.tick(); if (runner.running) main.postDelayed(this, 250L) }
     }
@@ -168,6 +171,7 @@ class SelfTestController(
             "desktop mode: " + (if (store.desktopMode) "on" else "off") + " (as the user has it)",
             "JavaScript before the run: " + (if (previousJs) "on" else "off") + " (on for the run, restored at the end)",
             "profile slow loads: " + (if (store.profiler) "on" else "off (no profile: lines)"),
+            "time scale: " + app.palladium.engine.page.Page.timeScale + (if (app.palladium.engine.page.Page.timeScale == 1.0) " (a phone's pace)" else " (slow device: budgets, waits and plan times multiplied)"),
             "dark pages: " + (if (store.darkMode) "on" else "off"),
             "device: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + ", Android " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")",
             "viewport: " + pageView.deviceCssWidth().toInt() + " x " + pageView.deviceCssHeight().toInt() + " CSS px, density " + dp + ", " + rt.availableProcessors() + " cores, heap limit " + (rt.maxMemory() shr 20) + " MB",
@@ -282,6 +286,7 @@ class SelfTestController(
             val el = findAcrossFrames(sel) ?: continue
             pageView.ensureVisible(el)
             tab.typeInto(el, text)
+            main.post { syncEditor(el) }   // after the focus callback that opens the editor
             return "typed '$text' into <${el.localName}${el.getAttribute("name")?.let { " name=$it" } ?: ""}> matching '$sel'"
         }
         return "no element matched $selectors"

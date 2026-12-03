@@ -1,0 +1,19 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>video</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>video</h1>
+<p>Muted autoplay:</p><video id=a src=clip.mp4 muted autoplay loop playsinline width=320 height=240></video>
+<p>Tap to play (controls):</p><video id=b src=clip.mp4 controls preload=metadata width=320 height=240></video>
+<p>Two sources, the first unplayable:</p><video id=c controls preload=metadata width=320 height=240><source src=clip.mp4 type='video/x-nope'><source src=clip.mp4 type='video/mp4; codecs="avc1.42E01E, mp4a.40.2"'></video>
+<button id=play>play B (script)</button>
+<div id=results></div>
+<script>
+var a = document.getElementById('a'), b = document.getElementById('b');
+R('canPlayType mp4', !!document.createElement('video').canPlayType('video/mp4'), JSON.stringify(document.createElement('video').canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')));
+a.addEventListener('timeupdate', function once() { if (a.currentTime > 1) { R('muted autoplay advances', !a.paused, a.currentTime.toFixed(2) + ' ' + a.videoWidth + 'x' + a.videoHeight + ' dur=' + a.duration.toFixed(1)); a.removeEventListener('timeupdate', once); } });
+a.addEventListener('error', function () { R('muted autoplay error', false, a.error && a.error.code); });
+b.addEventListener('loadedmetadata', function () { R('B loadedmetadata', true, b.duration.toFixed(1)); });
+b.addEventListener('playing', function () { R('B playing after tap', true); });
+b.addEventListener('ended', function () { R('B ended', true); });
+document.getElementById('c').addEventListener('loadedmetadata', function () { R('C picked the second source', true, document.getElementById('c').currentSrc); });
+document.getElementById('play').onclick = function () { b.play().then(function () { R('B play() resolved', true); }, function (e) { R('B play() rejected', false, e.name); }); };
+setTimeout(function () { document.getElementById('c').load(); }, 500);
+</script>

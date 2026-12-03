@@ -21,6 +21,21 @@ class SelfTestStep(
 )
 
 class SelfTestPlan(val name: String, val version: String, val buildNote: String, val steps: List<SelfTestStep>, val fallbackReason: String? = null) {
+    /**
+     * The same plan for a slow device: every wait, screenshot time, action time and `seconds` is multiplied by [factor]
+     * (the emulator). A factor of 1 returns the plan itself.
+     */
+    fun scaled(factor: Double): SelfTestPlan {
+        if (factor == 1.0) return this
+        fun k(a: SelfTestAction): SelfTestAction {
+            val params = a.params.mapValues { (key, v) -> if ((key == "seconds") && v is Double) v * factor else v }
+            return SelfTestAction(a.atSec * factor, a.kind, params, a.shotAfterSec?.let { it * factor })
+        }
+        return SelfTestPlan(name, version, buildNote, steps.map { s ->
+            SelfTestStep(s.label, s.url, s.waitSec * factor, s.shotsAtSec.map { it * factor }, s.actions.map(::k), s.check, s.group, s.referrer)
+        }, fallbackReason)
+    }
+
     /** A rough length: the waits (and what the actions add to them) plus about 10 s for each load. */
     val estimatedMinutes: Int get() = Math.ceil((steps.sumOf { SelfTestTimeline.of(it).endMs + 10_000L }) / 60_000.0).toInt()
 

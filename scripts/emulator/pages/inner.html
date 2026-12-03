@@ -1,0 +1,8 @@
+<!doctype html><title>inner</title><link rel=stylesheet href=style.css>
+<body style="background:#def"><p id=p>inner frame, origin <span id=o></span></p>
+<script>
+document.getElementById('o').textContent = location.origin;
+var who = location.port === '8001' ? 'cross' : 'same';
+parent.postMessage({ from: who }, '*');
+addEventListener('message', function (e) { document.getElementById('p').textContent = 'inner got ' + JSON.stringify(e.data); });
+</script>
