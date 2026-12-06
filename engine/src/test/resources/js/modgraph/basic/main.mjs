@@ -1,0 +1,16 @@
+import Thing, { a, b as bee, counter, inc, "string name" as sn, "with space" as ws } from './lib.mjs';
+import * as ns from './lib.mjs';
+import D, * as re from './reexp.mjs';
+import { libns, LibDefault, aAgain, "increment!" as incr } from './reexp.mjs';
+import './lib.mjs';
+console.log(a, bee, sn, ws, typeof Thing, Thing.kind);
+console.log(counter); inc(); inc(); console.log(counter, ns.counter);
+incr(); console.log(counter, re.counter, libns.counter);
+console.log(D === Thing, LibDefault === Thing, re.default === Thing, aAgain);
+console.log(Object.keys(ns).join());
+console.log(Object.keys(re).join());
+console.log(re.libns === libns, libns === ns, re.libns === ns);
+console.log([...ns.gen()].join(), await ns.af());
+console.log(Object.prototype.toString.call(ns), String(ns[Symbol.toStringTag]));
+console.log(typeof import.meta.url, import.meta.url.endsWith('/main.mjs'), import.meta.resolve('./lib.mjs').endsWith('/basic/lib.mjs'));
+console.log(typeof this, typeof require, typeof module);

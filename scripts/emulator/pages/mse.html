@@ -1,0 +1,30 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>mse</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>MediaSource</h1>
+<video id=v controls muted width=320 height=240></video>
+<div id=results></div>
+<script>
+var type = 'video/mp4; codecs="avc1.42C01E, mp4a.40.2"';
+R('isTypeSupported', !!window.MediaSource && MediaSource.isTypeSupported(type), String(window.MediaSource && MediaSource.isTypeSupported(type)));
+if (window.MediaSource) {
+  var ms = new MediaSource(), v = document.getElementById('v');
+  v.src = URL.createObjectURL(ms);
+  ms.addEventListener('sourceopen', function () {
+    R('sourceopen', true);
+    var sb = ms.addSourceBuffer(type);
+    fetch('frag.mp4').then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
+      var chunk = 40000, pos = 0;
+      function next() {
+        if (pos >= buf.byteLength) { ms.endOfStream(); R('all appended, endOfStream', true, 'buffered=' + (v.buffered.length ? v.buffered.end(0).toFixed(1) : 'none')); return; }
+        sb.appendBuffer(buf.slice(pos, pos + chunk)); pos += chunk;
+      }
+      sb.addEventListener('updateend', next);
+      sb.addEventListener('error', function () { R('append error', false); });
+      next();
+    });
+  });
+  v.addEventListener('loadedmetadata', function () { R('loadedmetadata', true, v.videoWidth + 'x' + v.videoHeight + ' dur=' + v.duration); v.play().then(function () {}, function (e) { R('play rejected', false, e.name); }); });
+  v.addEventListener('playing', function () { R('playing', true); });
+  v.addEventListener('timeupdate', function once() { if (v.currentTime > 1.5) { R('advances', true, v.currentTime.toFixed(2)); v.removeEventListener('timeupdate', once); } });
+  v.addEventListener('error', function () { R('video error', false, v.error && v.error.code + ' ' + v.error.message); });
+}
+</script>

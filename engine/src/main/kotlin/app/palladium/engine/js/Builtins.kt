@@ -14,8 +14,8 @@ fun Realm.ctor(name: String, len: Int, proto: JSObject, impl: NativeImpl): Nativ
     global.defineData(name, c, PWC)
     return c
 }
-fun Realm.toObj(v: Any?, what: String): JSObject { if (JS.isNullish(v)) throw typeError("$what called on null or undefined"); return JS.toObject(v) }
-fun Realm.fnArg(v: Any?, what: String): JSObject { if (!JS.isCallable(v)) throw typeError("${JS.toStringSafe(v)} is not a function"); return v as JSObject }
+fun Realm.toObj(v: Any?, what: String): JSObject { if (JS.isNullish(v)) throw typeError("Cannot convert undefined or null to object"); return JS.toObject(v) }
+fun Realm.fnArg(v: Any?, what: String): JSObject { if (!JS.isCallable(v)) throw typeError("${defaultCallSite(v)} is not a function"); return v as JSObject }
 fun Realm.fromDescriptor(o: Any?): Desc {
     if (o !is JSObject) throw typeError("Property description must be an object: ${JS.toStringSafe(o)}")
     val d = Desc()
@@ -25,7 +25,7 @@ fun Realm.fromDescriptor(o: Any?): Desc {
     if (o.hasProperty("writable")) d.writable = JS.toBoolean(o.get("writable", o))
     if (o.hasProperty("get")) { val g = o.get("get", o); if (g !== Undefined && !JS.isCallable(g)) throw typeError("Getter must be a function: ${JS.toStringSafe(g)}"); d.get = g }
     if (o.hasProperty("set")) { val s = o.get("set", o); if (s !== Undefined && !JS.isCallable(s)) throw typeError("Setter must be a function: ${JS.toStringSafe(s)}"); d.set = s }
-    if ((d.get != null || d.set != null) && (d.value != null || d.writable != null)) throw typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+    if ((d.get != null || d.set != null) && (d.value != null || d.writable != null)) throw typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>")
     return d
 }
 fun Realm.toDescriptorObject(p: Prop?): Any? {
@@ -76,11 +76,11 @@ object Builtins {
             else { val v = a.arg(0); if (JS.isNullish(v)) JSObject(objectProto) else JS.toObject(v) }
         }
         objectCtor = O
-        method(proto, "hasOwnProperty", 1) { t, a, _ -> val k = JS.toPropertyKey(a.arg(0)); toObj(t, "Object.prototype.hasOwnProperty").getOwnProperty(k) != null }
+        method(proto, "hasOwnProperty", 1) { t, a, _ -> val k = JS.toPropertyKey(a.arg(0)); toObj(t, "Object.prototype.hasOwnProperty").hasOwn(k) }
         method(proto, "isPrototypeOf", 1) { t, a, _ -> val v = a.arg(0); if (v !is JSObject) false else { val o = toObj(t, "isPrototypeOf"); var p = v.getProto(); var res = false; while (p != null) { if (p === o) { res = true; break }; p = p.getProto() }; res } }
-        method(proto, "propertyIsEnumerable", 1) { t, a, _ -> toObj(t, "propertyIsEnumerable").getOwnProperty(JS.toPropertyKey(a.arg(0)))?.enumerable ?: false }
+        method(proto, "propertyIsEnumerable", 1) { t, a, _ -> toObj(t, "propertyIsEnumerable").isEnumerableOwn(JS.toPropertyKey(a.arg(0))) }
         method(proto, "toString", 0) { t, _, _ -> objectToString(r, t) }
-        method(proto, "toLocaleString", 0) { t, _, _ -> val o = toObj(t, "toLocaleString"); call(o.get("toString", t), t, emptyArray()) }
+        method(proto, "toLocaleString", 0) { t, _, _ -> val o = toObj(t, "toLocaleString"); call(o.get("toString", t), t, NO_ARGS) }
         method(proto, "valueOf", 0) { t, _, _ -> toObj(t, "valueOf") }
         accessor(proto, "__proto__", { t, _, _ -> toObj(t, "__proto__").getProto() ?: JSNull }, { t, a, _ -> val v = a.arg(0); if (t is JSObject && (v is JSObject || v === JSNull)) { if (!t.setProto(v as? JSObject)) throw typeError("Object.prototype.__proto__ setter failed") }; Undefined })
         method(proto, "__defineGetter__", 2) { t, a, _ -> toObj(t, "").defineOwnProperty(JS.toPropertyKey(a.arg(0)), Desc(get = fnArg(a.arg(1), ""), enumerable = true, configurable = true), true); Undefined }
@@ -96,7 +96,7 @@ object Builtins {
             for (i in 1 until a.size) {
                 val src = a[i]; if (JS.isNullish(src)) continue
                 val from = JS.toObject(src)
-                for (k in from.ownKeys()) { val p = from.getOwnProperty(k) ?: continue; if (p.enumerable) { if (!to.set(k, from.get(k, from), to)) throw typeError("Cannot assign to read only property '${JS.toStringSafe(k)}'") } }
+                for (k in from.ownKeys()) { if (from.isEnumerableOwn(k)) { if (!to.set(k, from.get(k, from), to)) throw typeError("Cannot assign to read only property '${JS.toStringSafe(k)}'") } }
             }
             to
         }
@@ -117,17 +117,17 @@ object Builtins {
             val o = a.arg(0); val p = a.arg(1)
             if (JS.isNullish(o)) throw typeError("Object.setPrototypeOf called on null or undefined")
             if (p !is JSObject && p !== JSNull) throw typeError("Object prototype may only be an Object or null: ${JS.toStringSafe(p)}")
-            if (o is JSObject && !o.setProto(p as? JSObject)) throw typeError("Cyclic __proto__ value or object not extensible")
+            if (o is JSObject && !o.setProto(p as? JSObject)) throw typeError(if (o.extensible) "Cyclic __proto__ value" else "${objectLabel(o)} is not extensible")
             o
         }
         method(O, "freeze", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) { if (o is TypedArrayLike && lengthOf(o) > 0) throw typeError("Cannot freeze array buffer views with elements"); freeze(o) }; o }
         method(O, "isFrozen", 1) { _, a, _ -> val o = a.arg(0); if (o !is JSObject) true else !o.isExtensible() && o.ownKeys().all { k -> val p = o.getOwnProperty(k)!!; !p.configurable && (p.isAccessor || !p.writable) } }
-        method(O, "seal", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) { o.preventExtensions(); for (k in o.ownKeys()) o.defineOwnProperty(k, Desc(configurable = false)) }; o }
+        method(O, "seal", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) seal(o); o }
         method(O, "isSealed", 1) { _, a, _ -> val o = a.arg(0); if (o !is JSObject) true else !o.isExtensible() && o.ownKeys().all { k -> !o.getOwnProperty(k)!!.configurable } }
         method(O, "preventExtensions", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject && !o.preventExtensions()) throw typeError("Cannot prevent extensions"); o }
         method(O, "isExtensible", 1) { _, a, _ -> val o = a.arg(0); o is JSObject && o.isExtensible() }
         method(O, "is", 2) { _, a, _ -> JS.sameValue(a.arg(0), a.arg(1)) }
-        method(O, "hasOwn", 2) { _, a, _ -> JS.toObject(a.arg(0)).getOwnProperty(JS.toPropertyKey(a.arg(1))) != null }
+        method(O, "hasOwn", 2) { _, a, _ -> JS.toObject(a.arg(0)).hasOwn(JS.toPropertyKey(a.arg(1))) }
         method(O, "fromEntries", 1) { _, a, _ ->
             val o = JSObject(objectProto)
             vm.iterate(a.arg(0)) { e -> if (e !is JSObject) throw typeError("Iterator value ${JS.toStringSafe(e)} is not an entry object"); o.defineOwnProperty(JS.toPropertyKey(vm.getElem(e, 0.0)), Desc(vm.getElem(e, 1.0), writable = true, enumerable = true, configurable = true)); true }
@@ -155,7 +155,7 @@ object Builtins {
 
     /** kind 0 keys, 1 values, 2 entries */
     fun enumerableOwn(r: Realm, o: JSObject, kind: Int): List<Any?> {
-        if (o is JSArray && o.sparseLength < 0 && o.props.isEmpty()) {
+        if (o is JSArray && o.sparseLength < 0 && o.propCount == 0) {
             val out = ArrayList<Any?>(o.dense.size)
             for ((i, v) in o.dense.withIndex()) if (v !== Hole) out.add(when (kind) { 0 -> i.toString(); 1 -> v; else -> r.newArray(listOf(i.toString(), v)) })
             return out
@@ -163,8 +163,7 @@ object Builtins {
         val out = ArrayList<Any?>()
         for (k in o.ownKeys()) {
             if (k !is String) continue
-            val p = o.getOwnProperty(k) ?: continue
-            if (!p.enumerable) continue
+            if (!o.isEnumerableOwn(k)) continue
             out.add(when (kind) { 0 -> k; 1 -> o.get(k, o); else -> r.newArray(listOf(k, o.get(k, o))) })
         }
         return out
@@ -173,7 +172,7 @@ object Builtins {
     fun defineProperties(r: Realm, o: JSObject, props: Any?) {
         val p = JS.toObject(props)
         val descs = ArrayList<Pair<Any, Desc>>()
-        for (k in p.ownKeys()) { val pp = p.getOwnProperty(k) ?: continue; if (pp.enumerable) descs.add(k to r.fromDescriptor(p.get(k, p))) }
+        for (k in p.ownKeys()) { if (p.isEnumerableOwn(k)) descs.add(k to r.fromDescriptor(p.get(k, p))) }
         for ((k, d) in descs) o.defineOwnProperty(k, d, true)
     }
 
@@ -181,11 +180,20 @@ object Builtins {
         val fp = functionProto
         fp.defineData("length", 0.0, PC); fp.defineData("name", "", PC)
         val F = ctor("Function", 1, fp) { _, a, nt -> createDynamicFunction(r, a, "normal", nt) }
-        method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else emptyArray()) }
-        method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) emptyArray() else createListFromArrayLike(args)) }
+        // %ThrowTypeError%: the poison pill of strict functions' `caller`/`arguments` and strict arguments objects' `callee`
+        val tte = native("", 0) { _, _, _ -> throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        tte.defineData("length", 0.0, 0); tte.defineData("name", "", 0); tte.preventExtensions()
+        slots["%ThrowTypeError%"] = tte
+        // Function.prototype.caller / arguments: undefined for sloppy functions, a TypeError for strict ones, arrows, classes and builtins
+        val callerGet = native("get", 0) { t, _, _ -> if (t is Closure && !t.code.strict && !t.code.isArrow && !t.code.isGenerator && !t.code.isAsync) Undefined else throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        val callerSet = native("set", 1) { t, _, _ -> if (t is Closure && !t.code.strict && !t.code.isArrow && !t.code.isGenerator && !t.code.isAsync) Undefined else throw typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or arguments objects for calls to them") }
+        fp.defineAccessor("caller", callerGet, callerSet, PC); fp.defineAccessor("arguments", callerGet, callerSet, PC)
+        method(fp, "call", 1) { t, a, _ -> call(t, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS) }
+        method(fp, "apply", 2) { t, a, _ -> val args = a.arg(1); call(t, a.arg(0), if (JS.isNullish(args)) NO_ARGS else createListFromArrayLike(args)) }
         method(fp, "bind", 1) { t, a, _ ->
-            val target = fnArg(t, "Bind")
-            val bf = BoundFunction(target.getProto(), target, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else emptyArray())
+            if (!JS.isCallable(t)) throw typeError("Bind must be called on a function")
+            val target = t as JSObject
+            val bf = BoundFunction(target.getProto(), target, a.arg(0), if (a.size > 1) a.copyOfRange(1, a.size) else NO_ARGS)
             bf.realm = r
             var len = 0.0
             if (target.getOwnProperty("length") != null) { val l = target.get("length", target); if (l is Double) len = if (l.isInfinite()) (if (l > 0) l else 0.0) else maxOf(0.0, JS.toIntegerOrInfinity(l) - (a.size - 1).coerceAtLeast(0)) }
@@ -196,14 +204,15 @@ object Builtins {
         }
         method(fp, "toString", 0) { t, _, _ ->
             when (t) {
-                is Closure -> t.code.source.ifEmpty { "function ${t.debugName()}() { [native code] }" }
-                is JSFunctionBase -> "function ${t.debugName()}() { [native code] }"
+                is Closure -> t.code.source.takeUnless { t.code.fileName.endsWith("-prelude.js") }.orEmpty().ifEmpty { "function ${t.debugName()}() { [native code] }" }
+                is BoundFunction -> "function () { [native code] }"
+                is JSFunctionBase -> "function ${(t.getOwnData("name") as? String) ?: ""}() { [native code] }".replace("function () {", "function () {")
                 is JSObject -> if (t.isCallable) "function () { [native code] }" else throw typeError("Function.prototype.toString requires that 'this' be a Function")
                 else -> throw typeError("Function.prototype.toString requires that 'this' be a Function")
             }
         }
         hasInstanceDefault = method(fp, symHasInstance, "[Symbol.hasInstance]", 1) { t, a, _ -> ordinaryHasInstance(t, a.arg(0)) }
-        fp.props[symHasInstance]!!.flags = 0
+        fp.setOwnFlags(symHasInstance, 0)
         // GeneratorFunction etc. constructors (not global)
         val gf = nativeCtor("GeneratorFunction", 1) { _, a, nt -> createDynamicFunction(r, a, "generator", nt) }
         gf.setProto(F); gf.defineData("prototype", generatorFunctionProto, 0); generatorFunctionProto.defineData("constructor", gf, PC)
@@ -223,9 +232,10 @@ object Builtins {
         val body = if (a.isNotEmpty()) JS.toString(a[a.size - 1]) else ""
         val head = when (kind) { "generator" -> "function*"; "async" -> "async function"; "asyncgen" -> "async function*"; else -> "function" }
         val src = "($head anonymous($params\n) {\n$body\n})"
-        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.message ?: "Syntax error") }
+        JsDebug.evalSource?.invoke(src)
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw r.syntaxError(e.text) }
         val an = Analyzer(prog); an.run()
-        val code = try { Compiler(an, "Function").compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
+        val code = try { Compiler(an, r.vm.evalOrigin()).compileProgram(prog) } catch (e: IllegalStateException) { throw r.syntaxError(e.message ?: "Syntax error") }
         val fn = r.vm.runProgram(code, r.global)
         if (fn is Closure) {
             fn.code.let { }
@@ -241,12 +251,12 @@ object Builtins {
             S.defineData(n, s, 0)
         method(S, "for", 1) { _, a, _ -> val k = JS.toString(a.arg(0)); symbolRegistry.getOrPut(k) { JSSymbol(k, k) } }
         method(S, "keyFor", 1) { _, a, _ -> val s = a.arg(0) as? JSSymbol ?: throw typeError("${JS.toStringSafe(a.arg(0))} is not a symbol"); s.registryKey ?: Undefined }
-        fun thisSym(t: Any?): JSSymbol = t as? JSSymbol ?: (t as? JSBoxed)?.value as? JSSymbol ?: throw typeError("Symbol.prototype method called on incompatible receiver")
+        fun thisSym(t: Any?): JSSymbol = t as? JSSymbol ?: (t as? JSBoxed)?.value as? JSSymbol ?: throw typeError("Symbol.prototype.toString requires that 'this' be a Symbol")
         method(proto, "toString", 0) { t, _, _ -> thisSym(t).toString() }
         method(proto, "valueOf", 0) { t, _, _ -> thisSym(t) }
         getter(proto, "description") { t, _, _ -> thisSym(t).description ?: Undefined }
         method(proto, symToPrimitive, "[Symbol.toPrimitive]", 1) { t, _, _ -> thisSym(t) }
-        proto.props[symToPrimitive]!!.flags = PC
+        proto.setOwnFlags(symToPrimitive, PC)
         proto.defineData(symToStringTag, "Symbol", PC)
     }
 
@@ -256,6 +266,7 @@ object Builtins {
             c = ctor(name, 1, proto) { _, a, nt ->
                 val e = JSError(protoFromCtor(nt ?: c, proto))
                 val msg = a.arg(0)
+                if (msg === Undefined) JsDebug.emptyError?.invoke(name, vm.currentFrame)
                 if (msg !== Undefined) e.defineData("message", JS.toString(msg), PWC)
                 val opts = a.arg(1)
                 if (opts is JSObject && opts.hasProperty("cause")) e.defineData("cause", opts.get("cause", opts), PWC)
@@ -275,6 +286,7 @@ object Builtins {
             if (n.isEmpty()) m else if (m.isEmpty()) n else "$n: $m"
         }
         method(E, "captureStackTrace", 1) { _, a, _ -> val o = a.arg(0); if (o is JSObject) setStack(o, JSException.describe(o)); Undefined }
+        method(E, "isError", 1) { _, a, _ -> a.arg(0) is JSError }
         E.defineData("stackTraceLimit", 10.0, PWEC)
         mk("TypeError", typeErrorProto, E); mk("RangeError", rangeErrorProto, E); mk("ReferenceError", referenceErrorProto, E)
         mk("SyntaxError", syntaxErrorProto, E); mk("EvalError", evalErrorProto, E); mk("URIError", uriErrorProto, E)
@@ -294,13 +306,10 @@ object Builtins {
         val g = global
         g.defineData("NaN", Double.NaN, 0); g.defineData("Infinity", Double.POSITIVE_INFINITY, 0); g.defineData("undefined", Undefined, 0)
         evalFn = method(g, "eval", 1) { _, a, _ ->
-            val src = a.arg(0)
+            // a Trusted Types TrustedScript (platform-prelude.js) is accepted as its text
+            val src = a.arg(0).let { if (it is JSObject && ((it.get("constructor", it) as? JSObject)?.get("name", it) == "TrustedScript")) JS.toStringSafe(it) else it }
             if (src !is String) src
-            else {
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxError(e.message ?: "Syntax error") }
-                val an = Analyzer(prog); an.run()
-                vm.runProgram(try { Compiler(an, "eval").compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }, global)
-            }
+            else vm.indirectEval(src)
         }
         method(g, "parseInt", 2) { _, a, _ -> parseInt(JS.toString(a.arg(0)), a.arg(1)) }
         method(g, "parseFloat", 1) { _, a, _ -> parseFloat(JS.toString(a.arg(0))) }
@@ -353,7 +362,9 @@ object Builtins {
         method(iteratorProto, symIterator, "[Symbol.iterator]", 0) { t, _, _ -> t }
         method(asyncIteratorProto, symAsyncIterator, "[Symbol.asyncIterator]", 0) { t, _, _ -> t }
         // Iterator global with helpers
-        val iterCtor = ctor("Iterator", 0, iteratorProto) { _, _, nt -> if (nt == null) throw typeError("Constructor Iterator requires 'new'"); ordinaryCreateFromConstructor(nt, iteratorProto) }
+        lateinit var iterCtorRef: NativeFunction
+        val iterCtor = ctor("Iterator", 0, iteratorProto) { _, _, nt -> if (nt == null || nt === iterCtorRef) throw typeError("Abstract class Iterator not directly constructable"); ordinaryCreateFromConstructor(nt, iteratorProto) }
+        iterCtorRef = iterCtor
         IteratorHelpers.install(r, iterCtor)
         // generators
         fun gen(t: Any?): JSGenerator = t as? JSGenerator ?: throw typeError("next method called on incompatible receiver ${JS.toStringSafe(t)}")

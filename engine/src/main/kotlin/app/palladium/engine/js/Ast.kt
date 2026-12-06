@@ -14,14 +14,16 @@ class SuperExpr : Node()
 class RegexLit(val pattern: String, val flags: String) : Node()
 class TemplateLit(val cooked: List<String?>, val raw: List<String>, val exprs: List<Node>) : Node()
 class TaggedTemplate(val tag: Node, val quasi: TemplateLit) : Node()
-class ArrayLit(val elements: List<Node?>) : Node()
+class ArrayLit(val elements: List<Node?>) : Node() { var commaAfterSpread = false }
 class PropNode(val kind: String, val key: Node, val computed: Boolean, val value: Node?, val shorthand: Boolean = false) : Node()  // kind: init|get|set|method|spread|proto
-class ObjectLit(val props: List<PropNode>) : Node()
+class ObjectLit(val props: List<PropNode>) : Node() { var commaAfterSpread = false }
 class FuncNode(
     var name: String?, val params: List<Node>, val body: List<Node>, val exprBody: Node?,
     val isArrow: Boolean, val isAsync: Boolean, val isGenerator: Boolean, var strict: Boolean,
     var kind: String = "normal", // normal | method | getter | setter | constructor | derivedConstructor | classField
     var source: String = "",
+    /** Where the function's text is in the program's source (-1: [source] holds it): the compiled code keeps the range, not a copy (copies of nested functions were a large share of a big bundle's heap). */
+    var srcStart: Int = -1, var srcEnd: Int = -1,
 ) : Node() {
     var hasSimpleParams = params.all { it is Ident }
     var usesArguments = false; var usesThis = false; var hasDirectEval = false; var usesSuper = false
@@ -36,7 +38,7 @@ class FuncNode(
 }
 class FuncExpr(val fn: FuncNode) : Node()
 class ClassMember(val kind: String, val key: Node, val computed: Boolean, val isStatic: Boolean, val value: Node?, val isPrivate: Boolean) : Node() // kind: method|get|set|field|static-block
-class ClassNode(val name: String?, val superClass: Node?, val members: List<ClassMember>) : Node() { var scope: ScopeInfo? = null; var ctor: FuncNode? = null; var ctorName: String? = null }
+class ClassNode(val name: String?, val superClass: Node?, val members: List<ClassMember>) : Node() { var scope: ScopeInfo? = null; var ctor: FuncNode? = null; var ctorName: String? = null; var srcStart = -1; var srcEnd = -1 }
 class ClassExpr(val cls: ClassNode) : Node()
 class Unary(val op: String, val arg: Node) : Node()
 class Update(val op: String, val prefix: Boolean, val arg: Node) : Node()
@@ -89,10 +91,10 @@ class Debugger : Node()
 class With(val obj: Node, val body: Node) : Node()
 
 class ImportSpec(val imported: String, val local: String) : Node()   // imported "*" for namespace, "default" for default
-class ImportDecl(val source: String, val specs: List<ImportSpec>) : Node()
+class ImportDecl(val source: String, val specs: List<ImportSpec>, val attrType: String? = null) : Node()
 class ExportSpec(val local: String, val exported: String) : Node()
-class ExportNamed(val decl: Node?, val specs: List<ExportSpec>, val source: String?) : Node()
+class ExportNamed(val decl: Node?, val specs: List<ExportSpec>, val source: String?, val attrType: String? = null) : Node()
 class ExportDefault(val expr: Node) : Node()       // expr may be FuncDecl/ClassDecl (named or anonymous) or expression
-class ExportAll(val source: String, val exported: String?) : Node()
+class ExportAll(val source: String, val exported: String?, val attrType: String? = null) : Node()
 
 class Program(val body: List<Node>, val isModule: Boolean, val strict: Boolean, val source: String) : Node() { var scope: ScopeInfo? = null; var topLevelAwait = false }

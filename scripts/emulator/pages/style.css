@@ -1,0 +1,2 @@
+body { font: 16px sans-serif; margin: 12px; } h1 { font-size: 20px; } .ok { color: #070; } .bad { color: #b00; font-weight: bold; }
+button, input, textarea { font-size: 16px; } video, audio { display: block; margin: 8px 0; }

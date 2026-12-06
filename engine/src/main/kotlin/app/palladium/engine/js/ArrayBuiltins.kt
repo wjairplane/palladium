@@ -16,7 +16,9 @@ object ArrayBuiltins {
             arr
         }
         arrayCtor = A
-        A.defineAccessor(symSpecies, native("get [Symbol.species]", 0) { t, _, _ -> t }, Undefined, PC)
+        val speciesGetter = native("get [Symbol.species]", 0) { t, _, _ -> t }
+        slots["Array.species"] = speciesGetter
+        A.defineAccessor(symSpecies, speciesGetter, Undefined, PC)
         method(A, "isArray", 1) { _, a, _ -> isArray(a.arg(0)) }
         method(A, "of", 0) { t, a, _ -> val res = constructArrayLike(r, t, a.size.toLong()); for ((i, v) in a.withIndex()) createProp(res, i.toLong(), v); setLen(r, res, a.size.toLong()); res }
         method(A, "from", 1) { t, a, _ ->
@@ -24,7 +26,7 @@ object ArrayBuiltins {
             if (mapFn !== Undefined && !JS.isCallable(mapFn)) throw typeError("${JS.toStringSafe(mapFn)} is not a function")
             val usingIter = if (items is JSObject || items is String) vm.getMethod(items, symIterator) else null
             if (usingIter != null) {
-                val res = if (JS.isConstructor(t) && t !== A) construct(t as JSObject, emptyArray()) as JSObject else JSArray(arrayProto)
+                val res = if (JS.isConstructor(t) && t !== A) construct(t as JSObject, NO_ARGS) as JSObject else JSArray(arrayProto)
                 var k = 0L
                 if (res is JSArray && items is JSArray && res.proto === arrayProto && mapFn === Undefined && arrayIterIntact() && items.sparseLength < 0) {
                     for (v in items.dense) res.dense.add(if (v === Hole) Undefined else v); return@method res
@@ -38,13 +40,69 @@ object ArrayBuiltins {
                 setLen(r, res, len); res
             }
         }
-        method(A, "fromAsync", 1) { _, a, _ ->
+        method(A, "fromAsync", 1) { t, a, _ ->
             val cap = newPromiseCapability()
+            val items = a.arg(0); val mapFn = a.arg(1); val thisArg = a.arg(2)
+            fun closeAsync(rec: IterRecord, err: Any?) {
+                // IfAbruptCloseAsyncIterator: call return() and wait for it, then reject with the original error
+                try {
+                    val it = rec.iterator as JSObject; val ret = it.get("return", it)
+                    if (JS.isNullish(ret)) { cap.reject(err); return }
+                    awaitValue(call(ret, it, NO_ARGS), { cap.reject(err) }, { cap.reject(err) })
+                } catch (e: JSException) { cap.reject(err) }
+            }
             try {
-                val list = ArrayList<Any?>()
-                vm.iterate(a.arg(0)) { list.add(it); true }
-                val res = newArray()
-                PromiseBuiltins.chainAll(r, list, a.arg(1), a.arg(2), { cap.reject(it) }) { vals -> res.dense.addAll(vals); cap.resolve(res) }
+                val mapping = mapFn !== Undefined
+                if (mapping && !JS.isCallable(mapFn)) throw typeError("${JS.toStringSafe(mapFn)} is not a function")
+                val usingAsync = vm.getMethod(items, symAsyncIterator)
+                val usingSync = if (usingAsync == null) vm.getMethod(items, symIterator) else null
+                if (usingAsync != null || usingSync != null) {
+                    val res = if (JS.isConstructor(t)) construct(t as JSObject, NO_ARGS) as JSObject else JSArray(arrayProto)
+                    val rec: IterRecord = if (usingAsync != null) {
+                        val it = call(usingAsync, items, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.asyncIterator method is not an object")
+                        IterRecord(it, it.get("next", it))
+                    } else {
+                        val it = call(usingSync, items, NO_ARGS) as? JSObject ?: throw typeError("Result of the Symbol.iterator method is not an object")
+                        val wrapped = createAsyncFromSyncIterator(IterRecord(it, it.get("next", it))) as JSObject
+                        IterRecord(wrapped, wrapped.get("next", wrapped))
+                    }
+                    fun loop(k: Long) {
+                        try {
+                            val nr = call(rec.next, rec.iterator, NO_ARGS)
+                            awaitValue(nr, { nextResult ->
+                                try {
+                                    if (nextResult !is JSObject) throw typeError("Iterator result ${JS.toStringSafe(nextResult)} is not an object")
+                                    if (JS.toBoolean(nextResult.get("done", nextResult))) { setLen(r, res, k); cap.resolve(res); return@awaitValue }
+                                    val nv = nextResult.get("value", nextResult)
+                                    if (!mapping) { try { createPropStrict(res, k, nv) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }; loop(k + 1); return@awaitValue }
+                                    val mapped = try { call(mapFn, thisArg, arrayOf(nv, k.toDouble())) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }
+                                    awaitValue(mapped, { mv ->
+                                        try { createPropStrict(res, k, mv) } catch (e: JSException) { closeAsync(rec, e.value); return@awaitValue }
+                                        loop(k + 1)
+                                    }, { e -> closeAsync(rec, e) })
+                                } catch (e: JSException) { cap.reject(e.value) }
+                            }, { e -> cap.reject(e) })
+                        } catch (e: JSException) { cap.reject(e.value) }
+                    }
+                    loop(0)
+                } else {
+                    val src = JS.toObject(items); val len = lengthOf(src)
+                    val res = if (JS.isConstructor(t)) construct(t as JSObject, arrayOf(len.toDouble())) as JSObject else JSArray(arrayProto)
+                    fun loop(k: Long) {
+                        try {
+                            if (k >= len) { setLen(r, res, len); cap.resolve(res); return }
+                            val kv = src.get(k.toString(), src)
+                            awaitValue(kv, { v ->
+                                try {
+                                    if (!mapping) { createPropStrict(res, k, v); loop(k + 1); return@awaitValue }
+                                    val mapped = call(mapFn, thisArg, arrayOf(v, k.toDouble()))
+                                    awaitValue(mapped, { mv -> try { createPropStrict(res, k, mv); loop(k + 1) } catch (e: JSException) { cap.reject(e.value) } }, { e -> cap.reject(e) })
+                                } catch (e: JSException) { cap.reject(e.value) }
+                            }, { e -> cap.reject(e) })
+                        } catch (e: JSException) { cap.reject(e.value) }
+                    }
+                    loop(0)
+                }
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
         }
@@ -53,8 +111,8 @@ object ArrayBuiltins {
         fun dense(o: JSObject): JSArray? = if (o is JSArray && o.sparseLength < 0 && o.proto === arrayProto && !arrayProtoHasIndices) o else null
         fun get(o: JSObject, i: Long): Any? { poll(); val d = dense(o); if (d != null && i < d.dense.size) { val v = d.dense[i.toInt()]; if (v !== Hole) return v }; return o.get(i.toString(), o) }
         fun has(o: JSObject, i: Long): Boolean { poll(); val d = dense(o); if (d != null) return i < d.dense.size && d.dense[i.toInt()] !== Hole; return o.hasProperty(i.toString()) }
-        fun set(o: JSObject, i: Long, v: Any?) { poll(); val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw typeError("Cannot assign to read only property '$i' of object") }
-        fun del(o: JSObject, i: Long) { if (!o.delete(i.toString())) throw typeError("Cannot delete property '$i'") }
+        fun set(o: JSObject, i: Long, v: Any?) { poll(); val d = dense(o); if (d != null && i < d.dense.size) { d.dense[i.toInt()] = v; return }; if (!o.set(i.toString(), v, o)) throw setFailure(o, i.toString()) }
+        fun del(o: JSObject, i: Long) { if (!o.delete(i.toString())) throw typeError("Cannot delete property '$i' of ${objectLabel(o)}") }
         fun relIndex(v: Any?, len: Long, def: Long): Long { if (v === Undefined) return def; val d = JS.toIntegerOrInfinity(v); return if (d < 0) maxOf(0.0, len + d).toLong() else minOf(d, len.toDouble()).toLong() }
 
         method(P, "at", 1) { t, a, _ -> val o = obj(t, "at"); val len = lengthOf(o); val k0 = JS.toIntegerOrInfinity(a.arg(0)); val k = if (k0 >= 0) k0 else len + k0; if (k < 0 || k >= len) Undefined else get(o, k.toLong()) }
@@ -65,12 +123,12 @@ object ArrayBuiltins {
         }
         method(P, "pop", 0) { t, _, _ ->
             val o = obj(t, "pop")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(o.dense.size - 1); return@method if (v === Hole) Undefined else v }
+            if (dense(o) != null && (o as JSArray).lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(o.dense.size - 1); return@method if (v === Hole) Undefined else v }
             val len = lengthOf(o); if (len == 0L) { setLen(r, o, 0); Undefined } else { val v = get(o, len - 1); del(o, len - 1); setLen(r, o, len - 1); v }
         }
         method(P, "shift", 0) { t, _, _ ->
             val o = obj(t, "shift")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(0); return@method if (v === Hole) Undefined else v }
+            if (dense(o) != null && (o as JSArray).lengthWritable) { if (o.dense.isEmpty()) return@method Undefined; val v = o.dense.removeAt(0); return@method if (v === Hole) Undefined else v }
             val len = lengthOf(o); if (len == 0L) { setLen(r, o, 0); return@method Undefined }
             val first = get(o, 0)
             for (k in 1 until len) { if (has(o, k)) set(o, k - 1, get(o, k)) else del(o, k - 1) }
@@ -78,7 +136,7 @@ object ArrayBuiltins {
         }
         method(P, "unshift", 1) { t, a, _ ->
             val o = obj(t, "unshift")
-            if (o is JSArray && o.sparseLength < 0 && o.lengthWritable) { o.dense.addAll(0, a.toList()); return@method o.dense.size.toDouble() }
+            if (dense(o) != null && (o as JSArray).lengthWritable && o.extensible) { o.dense.addAll(0, a.toList()); return@method o.dense.size.toDouble() }
             val len = lengthOf(o); val n = a.size
             for (k in len - 1 downTo 0) { if (has(o, k)) set(o, k + n, get(o, k)) else del(o, k + n) }
             for ((i, v) in a.withIndex()) set(o, i.toLong(), v)
@@ -98,7 +156,7 @@ object ArrayBuiltins {
             val o = obj(t, "splice"); val len = lengthOf(o)
             val start = relIndex(a.arg(0), len, 0)
             val delCount = if (a.isEmpty()) 0L else if (a.size == 1) len - start else minOf(maxOf(JS.toIntegerOrInfinity(a.arg(1)), 0.0), (len - start).toDouble()).toLong()
-            val items = if (a.size > 2) a.copyOfRange(2, a.size) else emptyArray()
+            val items = if (a.size > 2) a.copyOfRange(2, a.size) else NO_ARGS
             val d = dense(o)
             if (d != null && speciesDefault(r, o) && d.lengthWritable) {
                 val removed = JSArray(arrayProto)
@@ -146,8 +204,8 @@ object ArrayBuiltins {
                 sb.toString()
             } finally { joinStack.remove(o) }
         }
-        method(P, "toString", 0) { t, _, _ -> val o = obj(t, "toString"); val j = o.get("join", o); if (JS.isCallable(j)) call(j, o, emptyArray()) else Builtins.objectToString(r, o) }
-        method(P, "toLocaleString", 0) { t, _, _ -> val o = obj(t, "toLocaleString"); if (!joinStack.add(o)) return@method ""; try { (0 until lengthOf(o)).joinToString(",") { k -> val v = get(o, k); if (JS.isNullish(v)) "" else JS.toString(vm.callValue(vm.getProp(v, "toLocaleString"), v, emptyArray())) } } finally { joinStack.remove(o) } }
+        method(P, "toString", 0) { t, _, _ -> val o = obj(t, "toString"); val j = o.get("join", o); if (JS.isCallable(j)) call(j, o, NO_ARGS) else Builtins.objectToString(r, o) }
+        method(P, "toLocaleString", 0) { t, _, _ -> val o = obj(t, "toLocaleString"); if (!joinStack.add(o)) return@method ""; try { (0 until lengthOf(o)).joinToString(",") { k -> val v = get(o, k); if (JS.isNullish(v)) "" else JS.toString(vm.callValue(vm.getProp(v, "toLocaleString"), v, NO_ARGS)) } } finally { joinStack.remove(o) } }
         method(P, "reverse", 0) { t, _, _ ->
             val o = obj(t, "reverse")
             val d = dense(o); if (d != null) { d.dense.reverse(); return@method d }
@@ -222,7 +280,7 @@ object ArrayBuiltins {
             o
         }
         method(P, "sort", 1) { t, a, _ ->
-            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined")
+            val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined: " + JS.toStringSafe(cmp))
             val o = obj(t, "sort"); val len = lengthOf(o)
             val items = ArrayList<Any?>(); var holes = 0L
             for (k in 0 until len) if (has(o, k)) items.add(get(o, k)) else holes++
@@ -231,7 +289,7 @@ object ArrayBuiltins {
             for (k in sorted.size.toLong() until len) del(o, k)
             o
         }
-        method(P, "toSorted", 1) { t, a, _ -> val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined"); val o = obj(t, "toSorted"); val len = lengthOf(o); newArray(sortList(r, (0 until len).map { get(o, it) }, cmp)) }
+        method(P, "toSorted", 1) { t, a, _ -> val cmp = a.arg(0); if (cmp !== Undefined && !JS.isCallable(cmp)) throw typeError("The comparison function must be either a function or undefined: " + JS.toStringSafe(cmp)); val o = obj(t, "toSorted"); val len = lengthOf(o); newArray(sortList(r, (0 until len).map { get(o, it) }, cmp)) }
         method(P, "toReversed", 0) { t, _, _ -> val o = obj(t, "toReversed"); val len = lengthOf(o); newArray((len - 1 downTo 0).map { get(o, it) }) }
         method(P, "with", 2) { t, a, _ -> val o = obj(t, "with"); val len = lengthOf(o); val rel = JS.toIntegerOrInfinity(a.arg(0)); val idx = if (rel >= 0) rel else len + rel; if (idx >= len || idx < 0) throw rangeError("Invalid index"); newArray((0 until len).map { if (it == idx.toLong()) a.arg(1) else get(o, it) }) }
         method(P, "toSpliced", 2) { t, a, _ ->
@@ -273,25 +331,28 @@ object ArrayBuiltins {
 
     fun isArray(v: Any?): Boolean = v is JSArray || (v is JSProxy && v.isArrayTarget())
 
+    /** CreateDataPropertyOrThrow. */
+    fun createPropStrict(o: JSObject, i: Long, v: Any?) {
+        if (o is JSArray && o.sparseLength < 0 && i == o.dense.size.toLong() && o.extensible) { o.dense.add(v); return }
+        o.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true), true)
+    }
     fun createProp(o: JSObject, i: Long, v: Any?) {
         if (o is JSArray && o.sparseLength < 0 && i == o.dense.size.toLong() && o.extensible) { o.dense.add(v); return }
         o.defineOwnProperty(i.toString(), Desc(v, writable = true, enumerable = true, configurable = true), true)
     }
-    fun setLen(r: Realm, o: JSObject, n: Long) { if (o is JSArray) { if (o.length != n) o.setLength(n) } else if (!o.set("length", n.toDouble(), o)) throw r.typeError("Cannot assign to read only property 'length'") }
+    fun setLen(r: Realm, o: JSObject, n: Long) { if (o is JSArray) { if (!o.lengthWritable) throw r.typeError("Cannot assign to read only property 'length' of object '[object Array]'"); if (o.length != n) o.setLength(n) } else if (!o.set("length", n.toDouble(), o)) throw r.typeError("Cannot assign to read only property 'length'") }
 
     fun speciesDefault(r: Realm, o: JSObject): Boolean {
         if (o !is JSArray) return false
-        if (o.proto !== r.arrayProto) return o.getOwnProperty("constructor") == null && false
-        val c = r.arrayProto.getOwnData("constructor")
-        return c === r.arrayCtor && r.arrayCtor.getOwnProperty(r.symSpecies)?.getter.let { true }
+        if (o.proto !== r.arrayProto) return false
+        if (o.getOwnProperty("constructor") != null) return false
+        return r.arrayProto.getOwnData("constructor") === r.arrayCtor && (r.arrayCtor.ownSlot(r.symSpecies) as? Accessor)?.get === r.slots["Array.species"]
     }
 
     fun arraySpeciesCreate(r: Realm, o: JSObject, len: Long): JSObject {
         if (!isArray(o)) return JSArray(r.arrayProto)
         var c = o.get("constructor", o)
-        if (c is JSObject && c.isConstructor && c !== r.arrayCtor) {
-            // cross-realm not supported
-        }
+        if (c is JSFunctionBase && c.isConstructor && c.realm != null && c.realm !== r && c === c.realm!!.arrayCtor) c = Undefined   // another realm's %Array%
         if (c is JSObject) { c = c.get(r.symSpecies, c); if (c === JSNull) c = Undefined }
         if (c === Undefined || c === r.arrayCtor) { val a = JSArray(r.arrayProto); return a }
         if (!JS.isConstructor(c)) throw r.typeError("object.constructor[Symbol.species] is not a constructor")

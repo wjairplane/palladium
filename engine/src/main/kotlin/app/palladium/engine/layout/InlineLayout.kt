@@ -194,7 +194,13 @@ internal fun LayoutEngine.layoutInlineContent(box: BlockBox, contentW: Double, b
                     band(y, estH)
                     j++; continue
                 }
-                T_ABS -> { registerAbs(box, t.box!!, curX, y); j++; continue }
+                T_ABS -> {
+                    // static position: an originally inline-level box would sit where the inline content has got to; a block-level one (display:block, flex, grid...)
+                    // starts at the line's left edge (CSS 2.1 10.3.7: the hypothetical box is a block, not an inline, box)
+                    val d = t.box!!.style.display
+                    val inlineLevel = d == "inline" || d == "inline-block" || d == "inline-flex" || d == "inline-grid" || d == "inline-table" || d == "ruby" || d == "ruby-text"
+                    registerAbs(box, t.box!!, if (inlineLevel) curX else left, y); j++; continue
+                }
                 T_SPACE -> {
                     if (!hasContent && t.collapsible) { j++; continue }
                     lineToks.add(t); curX += t.w; j++

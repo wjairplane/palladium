@@ -9,19 +9,53 @@ class PromiseCapability(val promise: JSObject, val resolveFn: Any?, val rejectFn
 
 fun Array<Any?>.arg(i: Int): Any? = if (i < size) this[i] else Undefined
 
+/**
+ * The well-known symbols, one set for every realm as in the specification: an array made in a frame or a worker must stay iterable (and a
+ * `toStringTag` or `hasInstance` hook must keep working) when another realm's code uses it.
+ */
+object WellKnownSymbols {
+    @JvmField val iterator = JSSymbol("Symbol.iterator")
+    @JvmField val asyncIterator = JSSymbol("Symbol.asyncIterator")
+    @JvmField val hasInstance = JSSymbol("Symbol.hasInstance")
+    @JvmField val toPrimitive = JSSymbol("Symbol.toPrimitive")
+    @JvmField val toStringTag = JSSymbol("Symbol.toStringTag")
+    @JvmField val unscopables = JSSymbol("Symbol.unscopables")
+    @JvmField val species = JSSymbol("Symbol.species")
+    @JvmField val isConcatSpreadable = JSSymbol("Symbol.isConcatSpreadable")
+    @JvmField val match = JSSymbol("Symbol.match")
+    @JvmField val matchAll = JSSymbol("Symbol.matchAll")
+    @JvmField val replace = JSSymbol("Symbol.replace")
+    @JvmField val search = JSSymbol("Symbol.search")
+    @JvmField val split = JSSymbol("Symbol.split")
+}
+
 /** A JavaScript realm: global object, intrinsics, job queue. */
 class Realm {
     companion object {
         const val LAYOUT_CREDIT_NANOS = 10_000_000_000L
+        /** How long a worker's script runs before [sliceHook] lets the other tasks of the script thread in. */
+        const val SLICE_NANOS = 30_000_000L
+        /** `-Dpalladium.js.trace.errors`: every error object made (by the engine or by `new Error`) is printed with the top of its stack (desktop diagnostics). */
+        @JvmField val TRACE_ERRORS = System.getProperty("palladium.js.trace.errors") != null
         const val GRACE_NANOS = 100_000_000L
         private val tl = ThreadLocal<Realm?>()
         fun current(): Realm = tl.get() ?: throw IllegalStateException("No current JS realm")
         fun currentOrNull(): Realm? = tl.get()
+        /** Shared boxed doubles for 0..15 (function lengths and the like), so they don't cost an object each. */
+        @JvmField val SMALL_NUMBERS: Array<Any> = Array(16) { it.toDouble() }
         fun enter(r: Realm): Realm? { val p = tl.get(); tl.set(r); return p }
         fun leave(p: Realm?) { tl.set(p) }
     }
 
     val vm = VM(this)
+    /** The host's owner of this realm (the page whose window it is): lets natives find the window that called them, across frames. */
+    @JvmField var hostPage: Any? = null
+    /** Root of this realm's shape tree: shapes are per realm so that they die with it and compiled code shared between pages never reaches one. */
+    @JvmField val emptyShape: Shape = Shape.newRoot()
+    /** The shapes closures start with (names and attributes as [makeClosure] defines them), so a closure gets its slots in one go. Null with shapes off. */
+    private val closureShape: Shape? = if (Shape.ENABLED) emptyShape.add("length", PC)?.add("name", PC) else null
+    private val closureShapeWithPrototype: Shape? = closureShape?.add("prototype", PW)
+    private val prototypeObjectShape: Shape? = if (Shape.ENABLED) emptyShape.add("constructor", PWC) else null
     /** Per-realm lazily made intrinsics of builtin objects (never keep these in static maps keyed by the realm: see StringBuiltins). */
     internal val slots = HashMap<String, Any>()
 
@@ -52,23 +86,25 @@ class Realm {
     val asyncGeneratorFunctionProto = JSObject(functionProto)
     val promiseProto = JSObject(objectProto)
     val regexpProto = JSObject(objectProto)
-    val global = JSObject(objectProto)
+    val global: JSObject = if (JsDebug.undefinedGlobalRead != null) object : JSObject(objectProto) {
+        override fun get(key: Any, receiver: Any?): Any? { val v = super.get(key, receiver); if (v === Undefined && key is String) JsDebug.undefinedGlobalRead?.invoke(key); return v }
+    } else JSObject(objectProto)
     val globalLex = HashMap<String, Array<Any?>>()   // name -> [value, isConst]
 
     // well-known symbols
-    val symIterator = JSSymbol("Symbol.iterator")
-    val symAsyncIterator = JSSymbol("Symbol.asyncIterator")
-    val symHasInstance = JSSymbol("Symbol.hasInstance")
-    val symToPrimitive = JSSymbol("Symbol.toPrimitive")
-    val symToStringTag = JSSymbol("Symbol.toStringTag")
-    val symUnscopables = JSSymbol("Symbol.unscopables")
-    val symSpecies = JSSymbol("Symbol.species")
-    val symIsConcatSpreadable = JSSymbol("Symbol.isConcatSpreadable")
-    val symMatch = JSSymbol("Symbol.match")
-    val symMatchAll = JSSymbol("Symbol.matchAll")
-    val symReplace = JSSymbol("Symbol.replace")
-    val symSearch = JSSymbol("Symbol.search")
-    val symSplit = JSSymbol("Symbol.split")
+    val symIterator = WellKnownSymbols.iterator
+    val symAsyncIterator = WellKnownSymbols.asyncIterator
+    val symHasInstance = WellKnownSymbols.hasInstance
+    val symToPrimitive = WellKnownSymbols.toPrimitive
+    val symToStringTag = WellKnownSymbols.toStringTag
+    val symUnscopables = WellKnownSymbols.unscopables
+    val symSpecies = WellKnownSymbols.species
+    val symIsConcatSpreadable = WellKnownSymbols.isConcatSpreadable
+    val symMatch = WellKnownSymbols.match
+    val symMatchAll = WellKnownSymbols.matchAll
+    val symReplace = WellKnownSymbols.replace
+    val symSearch = WellKnownSymbols.search
+    val symSplit = WellKnownSymbols.split
     val symbolRegistry = HashMap<String, JSSymbol>()
 
     lateinit var evalFn: JSObject
@@ -77,19 +113,20 @@ class Realm {
     lateinit var objectCtor: JSObject
     lateinit var arrayValuesFn: JSObject
     lateinit var arrayIterNext: JSObject
-    var arrayProtoHasIndices = false
+    /** Array.prototype itself has indexed properties: holes of arrays then read through to it, so no dense-array shortcut may skip them. */
+    val arrayProtoHasIndices: Boolean get() = arrayProto.dense.isNotEmpty() || arrayProto.sparseLength >= 0
 
     // ---- job queue
     val microtasks = ArrayDeque<() -> Unit>()
     /** (promise, reason) for each rejection still unhandled when the host checks ([PromiseOps.checkUnhandled]). */
     var onUnhandledRejection: ((JSObject, Any?) -> Unit)? = null
-    var hostImport: ((String, String) -> JSObject)? = null
-    var hostImportMeta: ((String) -> JSObject)? = null
     var console: ((String, String) -> Unit)? = null
 
     init {
         functionProto.realm = this
-        Builtins.install(this)
+        // the builtins are made with this realm current, so their objects join its shape tree (not dictionary mode)
+        val prev = enter(this)
+        try { Builtins.install(this) } finally { leave(prev) }
     }
 
     // ================================================================== errors
@@ -102,8 +139,39 @@ class Realm {
     /** `stack` as V8 writes it: [head], then one "    at fn (file:line:col)" line per frame. */
     fun setStack(e: JSObject, head: String) {
         val t = vm.jsStack()
+        if (TRACE_ERRORS) System.err.println("ERR $head at " + t.take(3).joinToString(" < ") { it.toString().takeLast(90) })
         if (e is JSError) e.trace = t
         e.defineData("stack", head + if (t.isEmpty()) "\n    at <anonymous>" else t.joinToString("") { "\n    at $it" }, PWC)
+    }
+    /** How V8 names an object in an error: "#<Object>", "#<Foo>" (its constructor's name), "[object Array]". */
+    fun objectLabel(o: Any?): String = when {
+        o is JSArray -> "[object Array]"
+        o is JSFunctionBase -> "function"
+        o is JSObject -> {
+            var name = "Object"
+            try { val c = o.get("constructor", o); if (c is JSObject) { val n = c.get("name", c); if (n is String && n.isNotEmpty()) name = n } } catch (e: Throwable) {}
+            "#<$name>"
+        }
+        else -> JS.toStringSafe(o)
+    }
+    /** What V8 writes for a value that isn't callable when it has no source text for it: "number 1", `string "a"`, "object", "undefined". */
+    fun defaultCallSite(v: Any?): String = when (v) {
+        null, Undefined -> "undefined"
+        JSNull -> "object null"
+        is String -> "string \"$v\""
+        is Double, is Int, is Boolean -> JS.typeOf(v) + " " + JS.toStringSafe(v)
+        else -> JS.typeOf(v)
+    }
+    /** Why `o[key] = v` failed (strict mode): V8 has a message for each reason. */
+    fun setFailure(o: JSObject, key: Any): JSException {
+        val k = if (key is JSSymbol) JS.toStringSafe(key) else key.toString()
+        var h: JSObject? = o
+        while (h != null) {
+            val p = h.getOwnProperty(key)
+            if (p != null) return if (p.acc != null) typeError("Cannot set property $k of ${objectLabel(o)} which has only a getter") else typeError("Cannot assign to read only property '$k' of object '${objectLabel(o)}'")
+            h = h.getProto()
+        }
+        return typeError("Cannot add property $k, object is not extensible")
     }
     fun makeException(proto: JSObject, msg: String) = JSException(makeError(proto, msg))
     fun typeError(msg: String) = makeException(typeErrorProto, msg)
@@ -129,10 +197,29 @@ class Realm {
         throw typeError("${vm.describeCallee(ctor)} is not a constructor")
     }
 
-    fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default))
+    fun ordinaryCreateFromConstructor(newTarget: JSObject, default: JSObject): JSObject = JSObject(protoFromCtor(newTarget, default), emptyShape)
     fun protoFromCtor(ctor: JSObject, default: JSObject): JSObject {
         val p = ctor.get("prototype", ctor)
-        return if (p is JSObject) p else default
+        if (p is JSObject) return p
+        val other = realmOfFunction(ctor)
+        return if (other != null && other !== this) crossRealmIntrinsic(other, default) else default
+    }
+    /** The realm a function object was made in (a bound function's target's, a proxy's target's); null if it has none. A revoked proxy throws. */
+    fun realmOfFunction(f: JSObject): Realm? = when (f) {
+        is BoundFunction -> realmOfFunction(f.target)
+        is JSProxy -> { val t = f.target ?: throw typeError("Cannot perform operation on a revoked proxy"); realmOfFunction(t) }
+        is JSFunctionBase -> f.realm
+        else -> null
+    }
+    /** What [default] (a prototype of this realm) is in [other]: found through the global constructors that own it. */
+    private fun crossRealmIntrinsic(other: Realm, default: JSObject): JSObject {
+        for (k in global.ownKeys()) {
+            val v = global.getOwnData(k) as? JSObject ?: continue
+            if (v.getOwnData("prototype") === default) return ((other.global.getOwnData(k) as? JSObject)?.getOwnData("prototype") as? JSObject) ?: default
+        }
+        val pairs = listOf(generatorFunctionProto to other.generatorFunctionProto, asyncFunctionProto to other.asyncFunctionProto, asyncGeneratorFunctionProto to other.asyncGeneratorFunctionProto)
+        for ((mine, theirs) in pairs) if (mine === default) return theirs
+        return default
     }
 
     fun wrapPrimitive(v: Any?): JSObject = when (v) {
@@ -167,9 +254,9 @@ class Realm {
     // ================================================================== globals
     fun getGlobal(name: String, typeofMode: Boolean): Any? {
         globalLex[name]?.let { cell -> if (cell[0] === TDZ) throw referenceError("Cannot access '$name' before initialization"); return cell[0] }
-        val p = global.getOwnProperty(name)
-        if (p != null && !p.isAccessor) return p.value
-        if (p != null || global.hasProperty(name)) return global.get(name, global)
+        val gv = global.rawSlot(name)
+        if (gv !== Absent && gv !is Accessor) return gv
+        if (gv !== Absent || global.hasProperty(name)) return global.get(name, global)
         if (typeofMode) return Undefined
         throw referenceError("$name is not defined")
     }
@@ -179,20 +266,22 @@ class Realm {
             if (cell[1] == true) throw typeError("Assignment to constant variable.")
             cell[0] = v; return
         }
-        val p = global.getOwnProperty(name)
-        if (p != null && !p.isAccessor) { if (p.writable) p.value = v else if (strict) throw typeError("Cannot assign to read only property '$name' of object"); return }
-        if (p == null && !global.hasProperty(name)) {
+        val gf = global.rawFlags(name)
+        if (gf >= 0 && gf and 8 == 0) { if (gf and PW != 0) global.writeOwn(name, v) else if (strict) throw typeError("Cannot assign to read only property '$name' of object"); return }
+        if (gf < 0 && !global.hasProperty(name)) {
             if (strict) throw referenceError("$name is not defined")
             global.defineOwnProperty(name, Desc(v, writable = true, enumerable = true, configurable = true)); return
         }
         if (!global.set(name, v, global) && strict) throw typeError("Cannot assign to read only property '$name' of object")
     }
-    fun declareGlobalVar(name: String) {
-        if (global.getOwnProperty(name) == null) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = false))
+    /** [configurable]: a var made by `eval` can be deleted, one of a script can't. A global `let` of the same name makes it a SyntaxError. */
+    fun declareGlobalVar(name: String, configurable: Boolean = false) {
+        if (globalLex.containsKey(name)) throw syntaxError("Identifier '$name' has already been declared")
+        if (!global.hasOwn(name)) global.defineOwnProperty(name, Desc(Undefined, writable = true, enumerable = true, configurable = configurable))
     }
     fun declareGlobalFunction(name: String, fn: Any?) {
-        val p = global.getOwnProperty(name)
-        if (p == null || p.configurable) global.defineOwnProperty(name, Desc(fn, writable = true, enumerable = true, configurable = false))
+        val gf = global.ownFlags(name)
+        if (gf < 0 || gf and PC != 0) global.defineOwnProperty(name, Desc(fn, writable = true, enumerable = true, configurable = false))
         else global.set(name, fn, global)
     }
     fun declareGlobalLex(name: String, isConst: Boolean) {
@@ -205,11 +294,25 @@ class Realm {
     fun makeClosure(code: FunctionCode, scope: Scope?): Closure {
         val proto = when { code.isAsync && code.isGenerator -> asyncGeneratorFunctionProto; code.isGenerator -> generatorFunctionProto; code.isAsync -> asyncFunctionProto; else -> functionProto }
         val c = Closure(proto, code, scope, this)
+        val plain = !code.isArrow && !code.isAsync && code.kind == "normal"
+        val shape = if (code.isGenerator || plain) closureShapeWithPrototype else closureShape
+        if (shape != null && prototypeObjectShape != null) {
+            // the same names and attributes as the defineData calls below, stored at once in an array of the right size
+            val len = if (code.length in 0..15) SMALL_NUMBERS[code.length] else code.length.toDouble()
+            if (code.isGenerator) c.slots = arrayOf(len, code.name, JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto))
+            else if (plain) {
+                val p = JSObject(objectProto, prototypeObjectShape)
+                p.slots = arrayOf(c)
+                c.slots = arrayOf(len, code.name, p)
+            } else c.slots = arrayOf(len, code.name)
+            c.shape = shape
+            return c
+        }
         c.defineData("length", code.length.toDouble(), PC)
         c.defineData("name", code.name, PC)
         if (code.isGenerator) c.defineData("prototype", JSObject(if (code.isAsync) asyncGeneratorProto else generatorProto), PW)
-        else if (!code.isArrow && !code.isAsync && code.kind == "normal") {
-            val p = JSObject(objectProto)
+        else if (plain) {
+            val p = JSObject(objectProto, emptyShape)
             p.defineData("constructor", c, PWC)
             c.defineData("prototype", p, PW)
         }
@@ -219,18 +322,19 @@ class Realm {
     fun native(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, false, impl).also { it.realm = this }
     fun nativeCtor(name: String, length: Int, impl: NativeImpl): NativeFunction = NativeFunction(functionProto, name, length, true, impl).also { it.realm = this }
 
-    fun createArguments(args: Array<Any?>, fn: Closure?, strict: Boolean): JSObject {
+    fun createArguments(args: Array<Any?>, argc: Int, fn: Closure?, strict: Boolean): JSObject {
         val a = JSArguments(objectProto)
-        for ((i, v) in args.withIndex()) a.defineData(i.toString(), v, PWEC)
-        a.defineData("length", args.size.toDouble(), PWC)
+        for (i in 0 until argc) a.defineData(i.toString(), args[i], PWEC)
+        a.defineData("length", argc.toDouble(), PWC)
         a.defineData(symIterator, arrayValuesFn, PWC)
         if (!strict && fn != null) a.defineData("callee", fn, PWC)
+        else if (strict) { val t = slots["%ThrowTypeError%"]; a.defineAccessor("callee", t, t, 0) }
         return a
     }
 
     fun iterResult(v: Any?, done: Boolean): JSObject {
-        val o = JSObject(objectProto)
-        o.props["value"] = Prop(v, PWEC); o.props["done"] = Prop(done, PWEC)
+        val o = JSObject(objectProto, emptyShape)
+        o.putProp("value", Prop(v, PWEC)); o.putProp("done", Prop(done, PWEC))
         return o
     }
 
@@ -250,7 +354,13 @@ class Realm {
     }
     fun freeze(o: JSObject) {
         o.preventExtensions()
+        if (!o.exotic) { o.reflagAll { f -> if (f and 8 != 0) f and PC.inv() else f and (PC or PW).inv() }; return }
         for (k in o.ownKeys()) { val p = o.getOwnProperty(k) ?: continue; if (p.isAccessor) o.defineOwnProperty(k, Desc(configurable = false)) else o.defineOwnProperty(k, Desc(configurable = false, writable = false)) }
+    }
+    fun seal(o: JSObject) {
+        o.preventExtensions()
+        if (!o.exotic) { o.reflagAll { f -> f and PC.inv() }; return }
+        for (k in o.ownKeys()) o.defineOwnProperty(k, Desc(configurable = false))
     }
 
     lateinit var regexpFactory: (String, String) -> JSObject
@@ -276,7 +386,7 @@ class Realm {
     /** Set from another thread to abort the running script; [deadlineNanos] (0 = none) aborts it once passed. */
     @Volatile var interrupted = false
     @Volatile var deadlineNanos = 0L
-    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
+    fun setBudget(ms: Long) { deadlineNanos = System.nanoTime() + ms * 1_000_000; lastSlice = 0L; layoutCredit = minOf(3 * ms * 1_000_000, LAYOUT_CREDIT_NANOS) }
     /** A deadline [excludeTime] never moves past (the page's load deadline); 0 = none. */
     @Volatile var hardDeadlineNanos = 0L
     private var layoutCredit = 0L
@@ -318,8 +428,27 @@ class Realm {
     private val created = System.nanoTime()
     /** The page's monotonic clock in ms (`performance.now()`, `Event.timeStamp`, animation frame and observer times); the script runner swaps in its timers' clock. */
     @JvmField var nowMillis: () -> Double = { (System.nanoTime() - created) / 1e6 }
+    /**
+     * Set on a worker's realm: called from [checkInterrupt] once the script has run [SLICE_NANOS] since the last call, so the worker can let the
+     * other tasks of the shared script thread run in between (see WorkerRunner.yieldToPage). The time spent inside is not the script's:
+     * the hook calls [pauseBudget].
+     */
+    @JvmField var sliceHook: (() -> Unit)? = null
+    /**
+     * Set by the window's script runner: told after code of another realm called a function of this one. The call may have queued timers or
+     * promise jobs here, and this realm's runner only looks at its timers and microtasks after tasks of its own, so it queues a turn.
+     */
+    @JvmField var foreignWork: (() -> Unit)? = null
+    private var lastSlice = 0L
+    /** The budget does not run while something else uses the thread for [nanos] (a worker that let the page's tasks run). */
+    fun pauseBudget(nanos: Long) { if (deadlineNanos != 0L && nanos > 0) deadlineNanos += nanos }
     fun checkInterrupt() {
         if (interrupted || Thread.currentThread().isInterrupted) throw ScriptTerminated("script stopped")
+        sliceHook?.let { h ->
+            val now = System.nanoTime()
+            if (lastSlice == 0L) lastSlice = now
+            else if (now - lastSlice > SLICE_NANOS) { h(); lastSlice = System.nanoTime(); if (interrupted) throw ScriptTerminated("script stopped") }
+        }
         if (throttle > 1.0) throttleSleep()
         val d = deadlineNanos
         if (d != 0L && System.nanoTime() - d > 0) {
@@ -365,76 +494,49 @@ class Realm {
     lateinit var asyncFromSyncFactory: (IterRecord) -> JSObject
     fun createAsyncFromSyncIterator(rec: IterRecord): JSObject = asyncFromSyncFactory(rec)
 
-    fun dynamicImport(spec: Any?, referrer: String): Any? {
-        val cap = newPromiseCapability()
-        try {
-            val s = JS.toString(spec)
-            val ns = hostImport?.invoke(s, referrer) ?: throw typeError("dynamic import is not supported")
-            cap.resolve(ns)
-        } catch (e: JSException) { cap.reject(e.value) }
-        return cap.promise
-    }
-    /** `import.meta` of the module whose code came from [file]: one object per module, `url` its URL (or [file] if no module has that name). */
-    fun importMeta(file: String): JSObject = hostImportMeta?.invoke(file)
-        ?: moduleByFile[file]?.let { m -> m.meta ?: JSObject(null).also { it.defineData("url", m.url, PWEC); m.meta = it } }
-        ?: JSObject(null).also { it.defineData("url", file, PWEC) }
-
     // ================================================================== modules
-    /** The modules this realm knows, by URL (inline modules aren't in it): the module map a loader for module graphs builds on. */
-    val moduleMap = HashMap<String, ModuleRecord>()
-    private val moduleByFile = HashMap<String, ModuleRecord>()
+    val modules = ModuleSystem(this)
+    /** The modules this realm knows, by URL (inline modules aren't in it). */
+    val moduleMap: HashMap<String, ModuleRecord> get() = modules.map
+    fun dynamicImport(spec: Any?, referrer: String): Any? = modules.dynamicImport(spec, referrer)
+    fun importMeta(file: String): JSObject = modules.importMeta(file)
 
     /** Compile [src] as a module named [fileName] (what errors and stacks call it) with URL [url] ([inline]: a script's own text, which shares its document's URL and isn't in [moduleMap]); a JS SyntaxError if it doesn't parse. Doesn't run it. */
-    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord {
-        val code = try { Modules.compile(src, fileName) }
-            catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
-            catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
-        return ModuleRecord(url, fileName, code, inline)
-    }
+    fun parseModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord = modules.parse(src, fileName, url, inline)
 
-    /**
-     * Run a parsed module that needs no other module ([ModuleInfo.needsGraph] null): strict, `this` undefined, its declarations in its own
-     * environment. Throws what it throws (the record then is "errored" for good). A module runs at most once: later calls do nothing.
-     */
-    fun evaluateModule(rec: ModuleRecord) {
-        if (rec.status != "linked") return
-        rec.info.needsGraph?.let { throw typeError("Cannot evaluate module ${rec.url}: it needs the module loader ($it)") }
-        val prev = enter(this)
-        rec.status = "evaluating"
-        var ok = false
-        try {
-            val env = vm.scopeFor(rec.info.scope, null)
-            rec.environment = env
-            moduleByFile[rec.fileName] = rec
-            if (!rec.inline) moduleMap.putIfAbsent(rec.url, rec)
-            vm.runProgram(rec.code, Undefined, env)
-            ok = true
-        } catch (e: JSException) { rec.error = e.value; throw e }
-        finally { rec.status = if (ok) "evaluated" else "errored"; leave(prev) }
-    }
+    /** Link and evaluate a module whose graph is loaded; returns the evaluation promise. Throws a link error (SyntaxError for a missing export). */
+    fun evaluateModule(rec: ModuleRecord): JSObject { modules.register(rec); modules.link(rec); return modules.evaluate(rec) }
 
-    /** Parse and evaluate a module like [runScript] runs a script: uncaught exceptions are reported, microtasks run after. */
+    /** Parse, link and evaluate a module like [runScript] runs a script (no imports without a [ModuleSystem.host]): errors, also of its async part, are reported; microtasks run after. */
     fun runModule(src: String, fileName: String, url: String = fileName, inline: Boolean = false): ModuleRecord? {
         val rec = try { parseModule(src, fileName, url, inline) } catch (e: JSException) { reportError(e.value); runMicrotasks(); return null }
         runModule(rec)
         return rec
     }
     fun runModule(rec: ModuleRecord) {
-        try { evaluateModule(rec) } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
+        try {
+            val p = evaluateModule(rec)
+            awaitValue(p, {}, { e -> reportError(e) })
+        } catch (e: JSException) { reportError(e.value) } catch (e: ScriptTerminated) { microtasks.clear(); throw e }
         runMicrotasks()
     }
 
     // ================================================================== script evaluation
+    private fun compileScript(src: String, fileName: String): FunctionCode = CompiledScripts.get(fileName, src, module = false) {
+        val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
+        val an = Analyzer(prog); an.run()
+        try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
+    }
+
+    /** Parse and compile [src] as a script without running it: a JS SyntaxError if it has an early error (test262 runner: negative parse tests). */
+    fun checkScriptSyntax(src: String, fileName: String = "script") {
+        val prev = enter(this)
+        try { compileScript(src, fileName) } finally { leave(prev) }
+    }
+
     fun evalScript(src: String, fileName: String = "script"): Any? {
         val prev = enter(this)
-        try {
-            val code = CompiledScripts.get(fileName, src, module = false) {
-                val prog = try { Parser(src).parseProgram() } catch (e: SyntaxErrorEx) { throw syntaxErrorAt(e, fileName) }
-                val an = Analyzer(prog); an.run()
-                try { Compiler(an, fileName).compileProgram(prog) } catch (e: IllegalStateException) { throw syntaxError(e.message ?: "Syntax error") }
-            }
-            return vm.runProgram(code, global)
-        } finally { leave(prev) }
+        try { return vm.runProgram(compileScript(src, fileName), global) } finally { leave(prev) }
     }
 
     /** Compile and run, reporting uncaught exceptions instead of throwing. Runs microtasks after. */

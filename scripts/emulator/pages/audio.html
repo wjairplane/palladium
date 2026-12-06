@@ -1,0 +1,18 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>audio</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>audio</h1>
+<audio id=m4a src=clip.m4a controls preload=metadata></audio>
+<audio id=mp3 src=clip.mp3 controls preload=metadata></audio>
+<button id=go>play both (script)</button>
+<div id=results></div>
+<script>
+['m4a', 'mp3'].forEach(function (id) {
+  var a = document.getElementById(id);
+  a.addEventListener('loadedmetadata', function () { R(id + ' loadedmetadata', true, a.duration.toFixed(1)); });
+  a.addEventListener('playing', function () { R(id + ' playing', true); });
+  a.addEventListener('timeupdate', function once() { if (a.currentTime > 1) { R(id + ' advances', true, a.currentTime.toFixed(2)); a.removeEventListener('timeupdate', once); } });
+  a.addEventListener('error', function () { R(id + ' error', false, a.error && a.error.code + ' ' + a.error.message); });
+});
+document.getElementById('go').onclick = function () {
+  ['m4a', 'mp3'].forEach(function (id) { document.getElementById(id).play().then(function () {}, function (e) { R(id + ' play() rejected', false, e.name); }); });
+};
+</script>

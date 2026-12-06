@@ -74,8 +74,8 @@ object CollectionBuiltins {
 
         fun canBeHeldWeakly(v: Any?) = v is JSObject || (v is JSSymbol && v.registryKey == null)
 
-        fun thisMap(t: Any?, m: String): JSMap = t as? JSMap ?: throw typeError("Method Map.prototype.$m called on incompatible receiver ${JS.toStringSafe(t)}")
-        fun thisSet(t: Any?, m: String): JSSet = t as? JSSet ?: throw typeError("Method Set.prototype.$m called on incompatible receiver ${JS.toStringSafe(t)}")
+        fun thisMap(t: Any?, m: String): JSMap = t as? JSMap ?: throw typeError("Method Map.prototype.$m called on incompatible receiver ${objectLabel(t)}")
+        fun thisSet(t: Any?, m: String): JSSet = t as? JSSet ?: throw typeError("Method Set.prototype.$m called on incompatible receiver ${objectLabel(t)}")
 
         // ---------------------------------------------------------------- Map
         val M = ctor("Map", 0, mapProto) { _, a, nt ->
@@ -106,6 +106,13 @@ object CollectionBuiltins {
         }
         method(mapProto, "get", 1) { t, a, _ -> thisMap(t, "get").table.get(a.arg(0)) }
         method(mapProto, "set", 2) { t, a, _ -> thisMap(t, "set").table.put(a.arg(0), a.arg(1)); t }
+        method(mapProto, "getOrInsert", 2) { t, a, _ -> val m = thisMap(t, "getOrInsert"); val e = m.table.find(a.arg(0)); if (e != null) e.value else { m.table.put(a.arg(0), a.arg(1)); a.arg(1) } }
+        method(mapProto, "getOrInsertComputed", 2) { t, a, _ ->
+            val m = thisMap(t, "getOrInsertComputed"); if (!JS.isCallable(a.arg(1))) throw typeError("${JS.toStringSafe(a.arg(1))} is not a function")
+            val key = a.arg(0).let { if (it is Double && it == 0.0) 0.0 else it }
+            val e = m.table.find(key); if (e != null) return@method e.value
+            val v = call(a.arg(1), Undefined, arrayOf(key)); m.table.put(key, v); v
+        }
         method(mapProto, "has", 1) { t, a, _ -> thisMap(t, "has").table.has(a.arg(0)) }
         method(mapProto, "delete", 1) { t, a, _ -> thisMap(t, "delete").table.remove(a.arg(0)) }
         method(mapProto, "clear", 0) { t, _, _ -> thisMap(t, "clear").table.clear(); Undefined }
@@ -122,7 +129,7 @@ object CollectionBuiltins {
         mapProto.defineData(symToStringTag, "Map", PC)
 
         fun iterNext(kindIsMap: Boolean) = { t: Any?, _: Array<Any?>, _: JSObject? ->
-            val it = t as? JSCollectionIterator ?: throw typeError("next method called on incompatible receiver ${JS.toStringSafe(t)}")
+            val it = t as? JSCollectionIterator ?: throw typeError("next method called on incompatible receiver ${objectLabel(t)}")
             val cur = it.cursor
             if (cur == null) iterResult(Undefined, true)
             else {
@@ -182,12 +189,12 @@ object CollectionBuiltins {
             return SetLike(v, size, has, keys)
         }
         fun otherKeys(o: SetLike, f: (Any?) -> Boolean) {
-            val it = call(o.keys, o.obj, emptyArray()) as? JSObject ?: throw typeError("keys() result is not an object")
+            val it = call(o.keys, o.obj, NO_ARGS) as? JSObject ?: throw typeError("keys() result is not an object")
             val next = it.get("next", it)
             while (true) {
-                val res = call(next, it, emptyArray()) as? JSObject ?: throw typeError("Iterator result is not an object")
+                val res = call(next, it, NO_ARGS) as? JSObject ?: throw typeError("Iterator result is not an object")
                 if (JS.toBoolean(res.get("done", res))) return
-                if (!f(res.get("value", res))) { val rt = it.get("return", it); if (!JS.isNullish(rt)) call(rt, it, emptyArray()); return }
+                if (!f(res.get("value", res))) { val rt = it.get("return", it); if (!JS.isNullish(rt)) call(rt, it, NO_ARGS); return }
             }
         }
         fun newSet(keys: Collection<Any?>): JSSet { val s = JSSet(setProto); for (k in keys) s.table.put(k, k); return s }
@@ -241,8 +248,15 @@ object CollectionBuiltins {
             }
             m
         }
-        fun thisWM(t: Any?) = t as? JSWeakMap ?: throw typeError("Method WeakMap.prototype method called on incompatible receiver ${JS.toStringSafe(t)}")
+        fun thisWM(t: Any?) = t as? JSWeakMap ?: throw typeError("Method WeakMap.prototype method called on incompatible receiver ${objectLabel(t)}")
         method(wmProto, "get", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (k == null || !canBeHeldWeakly(k)) Undefined else if (m.map.containsKey(k!!)) m.map[k] else Undefined }
+        method(wmProto, "getOrInsert", 2) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key"); if (m.map.containsKey(k!!)) m.map[k] else { m.map[k] = a.arg(1); a.arg(1) } }
+        method(wmProto, "getOrInsertComputed", 2) { t, a, _ ->
+            val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key")
+            if (!JS.isCallable(a.arg(1))) throw typeError("${JS.toStringSafe(a.arg(1))} is not a function")
+            if (m.map.containsKey(k!!)) return@method m.map[k]
+            val v = call(a.arg(1), Undefined, arrayOf(k)); m.map[k] = v; v
+        }
         method(wmProto, "set", 2) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used as weak map key"); m.map[k!!] = a.arg(1); t }
         method(wmProto, "has", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); canBeHeldWeakly(k) && m.map.containsKey(k!!) }
         method(wmProto, "delete", 1) { t, a, _ -> val m = thisWM(t); val k = a.arg(0); canBeHeldWeakly(k) && m.map.containsKey(k!!).also { if (it) m.map.remove(k) } }
@@ -259,7 +273,7 @@ object CollectionBuiltins {
             }
             s
         }
-        fun thisWS(t: Any?) = t as? JSWeakSet ?: throw typeError("Method WeakSet.prototype method called on incompatible receiver ${JS.toStringSafe(t)}")
+        fun thisWS(t: Any?) = t as? JSWeakSet ?: throw typeError("Method WeakSet.prototype method called on incompatible receiver ${objectLabel(t)}")
         method(wsProto, "add", 1) { t, a, _ -> val s = thisWS(t); val k = a.arg(0); if (!canBeHeldWeakly(k)) throw typeError("Invalid value used in weak set"); s.map[k!!] = true; t }
         method(wsProto, "has", 1) { t, a, _ -> val s = thisWS(t); val k = a.arg(0); canBeHeldWeakly(k) && s.map.containsKey(k!!) }
         method(wsProto, "delete", 1) { t, a, _ -> val s = thisWS(t); val k = a.arg(0); canBeHeldWeakly(k) && (s.map.remove(k!!) != null) }

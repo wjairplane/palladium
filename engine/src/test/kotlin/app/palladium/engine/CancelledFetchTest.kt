@@ -14,7 +14,7 @@ import kotlin.test.*
 /** Leaving a page cancels its downloads: that is not an error to log, leaves no partial entry in the cache and does not break what shares the connection. */
 @Timeout(60)
 class CancelledFetchTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer { override fun width(text: String, font: FontSpec) = text.length * 8.0; override fun ascent(font: FontSpec) = 12.0; override fun descent(font: FontSpec) = 4.0 }
         override fun decodeImage(bytes: ByteArray, mime: String): ImageInfo? = ImageInfo(10.0, 10.0, Any())
@@ -61,5 +61,29 @@ class CancelledFetchTest {
         release.countDown()
         assertFailsWith<java.io.IOException> { http.fetch(Request("$base/slow.png")) }
         assertNull(http.cache.get("$base/slow.png"))
+    }
+}
+
+/** `flushCancelled` drains the counters while fetch threads still note cancellations: iterating with `toList()` (size, then `first()`) threw NoSuchElementException. */
+class CancelledFlushRaceTest {
+    private val platform = object : app.palladium.engine.page.Platform {
+        override val measurer = object : app.palladium.engine.layout.TextMeasurer {
+            override fun width(text: String, font: app.palladium.engine.layout.FontSpec) = text.length * 8.0
+            override fun ascent(font: app.palladium.engine.layout.FontSpec) = 12.0
+            override fun descent(font: app.palladium.engine.layout.FontSpec) = 4.0
+        }
+        override fun decodeImage(bytes: ByteArray, mime: String): app.palladium.engine.layout.ImageInfo? = null
+        override fun log(msg: String) {}
+    }
+    @Test fun notingWhileFlushingNeverThrows() {
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        repeat(300) {
+            val p = app.palladium.engine.page.Page(platform, app.palladium.engine.net.HttpClient())
+            p.shutdown()
+            val go = java.util.concurrent.CountDownLatch(1)
+            val ts = (0 until 3).map { n -> Thread { go.await(); try { repeat(200) { i -> p.noteCancelled("k${(i + n) % 3}"); p.flushCancelled() } } catch (e: Throwable) { errors.add(e) } }.also { it.start() } }
+            go.countDown(); ts.forEach { it.join() }
+        }
+        assertTrue(errors.isEmpty(), "flushCancelled threw: ${errors.firstOrNull()}")
     }
 }

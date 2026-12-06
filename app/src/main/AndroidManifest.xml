@@ -4,8 +4,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
         android:label="Palladium"
-        android:icon="@drawable/ic_launcher"
-        android:roundIcon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true"
         android:largeHeap="true"
@@ -38,5 +38,11 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <!-- the self-test's report zip, for the share sheet (see SelfTestProvider) -->
+        <provider
+            android:name=".SelfTestProvider"
+            android:authorities="${applicationId}.selftest"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

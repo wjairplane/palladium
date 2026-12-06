@@ -2,6 +2,7 @@
   'use strict';
   const N = g.__net;
   delete g.__net;
+  const baseURL = () => (g.document ? g.document.URL : N.base());   // a worker has no document: its creator's URL
   const def = (o, props) => { for (const k of Object.keys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: false }); };
 
   // ---------------------------------------------------------------- errors
@@ -37,6 +38,10 @@
     arrayBuffer() { return Promise.resolve(BYTES.get(this).buffer.slice(0)); }
     slice(s = 0, e = this.size, t = '') { const b = new Blob([], { type: t }); BYTES.set(b, BYTES.get(this).slice(s, e)); return b; }
   }
+  if (g.URL) def(g.URL, {
+    createObjectURL(b) { if (!(b instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed."); return N.blobUrl(BYTES.get(b), b.type); },
+    revokeObjectURL(u) { N.blobRevoke(String(u)); },
+  });
   class File extends Blob {
     constructor(parts, name, opts = {}) { super(parts, opts); this.name = String(name); this.lastModified = opts.lastModified === undefined ? Date.now() : opts.lastModified; }
   }
@@ -63,7 +68,7 @@
   // ---------------------------------------------------------------- FormData
   class FormData {
     #e = [];
-    constructor() {}
+    constructor(form) { if (form !== undefined) for (const [k, v] of N.formEntries(form)) this.#e.push([k, v]); }
     append(k, v, fn) { this.#e.push([String(k), v instanceof Blob ? v : String(v), fn]); }
     set(k, v, fn) { k = String(k); const i = this.#e.findIndex((e) => e[0] === k); if (i < 0) this.append(k, v, fn); else { this.#e[i] = [k, v instanceof Blob ? v : String(v), fn]; this.#e = this.#e.filter((e, j) => j <= i || e[0] !== k); } }
     get(k) { const e = this.#e.find((x) => x[0] === String(k)); return e ? e[1] : null; }
@@ -105,7 +110,20 @@
     const b = BODY.get(o);
     if (b.used) return Promise.reject(new TypeError('Body has already been consumed.'));
     b.used = true;
-    return Promise.resolve(b.bytes || new Uint8Array(0));
+    const bytes = b.bytes;
+    // a consumed response never needs its bytes again (clone() refuses, nothing else reads them): don't keep a large body alive for as long as the response object is
+    if (o instanceof Response) b.bytes = null;
+    return Promise.resolve(bytes || new Uint8Array(0));
+  };
+  const mkStream = g.__bodyStream; delete g.__bodyStream;
+  // Response.body / Request.body: a ReadableStream of the bytes (one chunk); reading it uses the body up
+  const bodyStream = (o) => {
+    const b = BODY.get(o);
+    if (b.stream) return b.stream;
+    if (!b.bytes) return null;
+    const bytes = b.bytes;
+    b.stream = mkStream(bytes, () => { b.used = true; if (o instanceof Response) b.bytes = null; });
+    return b.stream;
   };
   const bodyMethods = {
     text() { return consume(this).then((b) => N.decode(b)); },
@@ -139,11 +157,12 @@
       this.statusText = init.statusText === undefined ? '' : String(init.statusText);
       this.headers = new Headers(init.headers);
       if (eb && eb.type && !this.headers.has('content-type')) this.headers.set('content-type', eb.type);
-      this.url = ''; this.redirected = false; this.type = 'default'; this.body = null;
+      this.url = ''; this.redirected = false; this.type = 'default';
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     get bodyUsed() { return BODY.get(this).used; }
-    clone() { const b = BODY.get(this); if (b.used) throw new TypeError('Body has already been consumed.'); const r = new Response(b.bytes, { status: this.status, statusText: this.statusText, headers: this.headers }); r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
+    get body() { return bodyStream(this); }
+    clone() { const b = BODY.get(this); if (b.used) throw new TypeError('Body has already been consumed.'); const r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers }); BODY.get(r).bytes = b.bytes; /* shared: a response's bytes are never changed or handed out (arrayBuffer() and blob() copy) */ r.url = this.url; r.type = this.type; r.redirected = this.redirected; return r; }
     static error() { const r = new Response(null, { status: 0 }); r.type = 'error'; return r; }
     static json(data, init = {}) { const r = new Response(JSON.stringify(data), init); if (!r.headers.has('content-type')) r.headers.set('content-type', 'application/json'); return r; }
   }
@@ -151,7 +170,7 @@
     constructor(input, init = {}) {
       init = init || {};
       const src = input instanceof Request ? input : null;
-      this.url = new URL(String(src ? src.url : input), g.document.URL).href;
+      this.url = new URL(String(src ? src.url : input), baseURL()).href;
       this.method = String(init.method || (src && src.method) || 'GET').toUpperCase();
       this.headers = new Headers(init.headers !== undefined ? init.headers : src && src.headers);
       this.credentials = init.credentials || (src && src.credentials) || 'same-origin';
@@ -163,9 +182,9 @@
       if (eb && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError('Request with GET/HEAD method cannot have body.');
       BODY.set(this, { bytes: eb ? eb.bytes : null, used: false });
       if (eb && eb.type && !this.headers.has('content-type')) this.headers.set('content-type', eb.type);
-      this.body = null;
     }
     get bodyUsed() { return BODY.get(this).used; }
+    get body() { return bodyStream(this); }
     clone() { return new Request(this); }
   }
   for (const C of [Request, Response]) for (const k of Object.keys(bodyMethods)) Object.defineProperty(C.prototype, k, { value: bodyMethods[k], writable: true, configurable: true, enumerable: false });
@@ -178,7 +197,8 @@
       const done = (err, r) => {
         if (err !== null) { reject(new TypeError(err)); return; }
         if (req.signal && req.signal.aborted) { reject(req.signal.reason); return; }
-        const res = r.opaque ? new Response(null, { status: 0 }) : new Response(r.body, { status: r.status, statusText: r.statusText, headers: r.headers });
+        const res = r.opaque ? new Response(null, { status: 0 }) : new Response(null, { status: r.status, statusText: r.statusText, headers: r.headers });
+        if (!r.opaque) BODY.get(res).bytes = r.body;   // the bytes are new (made by the native fetch for this response only): no copy
         res.url = r.url; res.redirected = !r.opaque && r.url !== req.url; res.type = r.opaque ? 'opaque' : r.cors ? 'cors' : 'basic';
         resolve(res);
       };
@@ -197,7 +217,7 @@
       this._h = new Headers(); this._rh = new Headers(); this._aborted = false;
     }
     open(method, url, async = true) {
-      this._method = String(method).toUpperCase(); this._url = new URL(String(url), g.document.URL).href; this._async = async !== false;
+      this._method = String(method).toUpperCase(); this._url = new URL(String(url), baseURL()).href; this._async = async !== false;
       this._h = new Headers(); this._aborted = false; this._setState(1);
     }
     setRequestHeader(k, v) { if (this.readyState !== 1) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError'); this._h.append(k, v); }
@@ -207,6 +227,8 @@
     send(body = null) {
       if (this.readyState !== 1) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError');
       const fail = () => { this._setState(4); this._fire('error'); this._fire('loadend'); };
+      // a blob: URL names its data when send() is called (revoking it right after is fine), not when the deferred run gets its turn
+      const pre = this._async && /^blob:/i.test(this._url) ? N.blobRead(this._url) : null;
       const run = () => {
         if (this._aborted) return;
         let eb;
@@ -216,6 +238,7 @@
           this._fire('loadstart');
         } catch (e) { fail(); return; }
         const args = [this._method, this._url, this._h._pairs(), eb ? eb.bytes : null, this.withCredentials ? 'include' : 'same-origin'];
+        if (pre) { received(pre); return; }
         if (!this._async) { let r; try { r = N.fetch(...args); } catch (e) { fail(); return; } received(r); return; }
         try { N.fetchAsync(...args, (err, r) => { if (this._aborted) return; if (err !== null) fail(); else received(r); }); } catch (e) { fail(); }
       };
@@ -308,5 +331,65 @@
     def(g, { MediaError, Audio });
   }
 
+  // ---------------------------------------------------------------- crypto.subtle.digest (SHA-1/256/384/512; no keys or ciphers)
+  // NYT's Apollo persisted queries hash the query with it; without it every GraphQL request failed before it was sent.
+  if (g.crypto && !g.crypto.subtle) {
+    const toBytes = (d) => {
+      if (d instanceof ArrayBuffer) return new Uint8Array(d);
+      if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+      throw new TypeError("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type '(ArrayBuffer or ArrayBufferView)'.");
+    };
+    const subtle = {
+      digest(alg, data) {
+        try {
+          const name = String(alg && typeof alg === 'object' ? alg.name : alg).toUpperCase();
+          if (name !== 'SHA-1' && name !== 'SHA-256' && name !== 'SHA-384' && name !== 'SHA-512') throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+          const out = N.digest(name, toBytes(data));
+          return Promise.resolve(out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+        } catch (e) { return Promise.reject(e); }
+      },
+    };
+    Object.defineProperty(g.crypto, 'subtle', { value: subtle, configurable: true, enumerable: true });
+  }
+
+  // ---------------------------------------------------------------- MessageChannel / MessagePort / MessageEvent
+  // Same-realm only (no workers or frames): a message posted on one port is delivered to the other as a macrotask, in order.
+  // Schedulers (React's, Google's reCAPTCHA) use it as a "run soon" primitive.
+  if (!g.MessageEvent) {
+    class MessageEvent extends Event {
+      constructor(type, init = {}) { super(type, init); def(this, { data: init.data === undefined ? null : init.data, origin: init.origin || '', lastEventId: init.lastEventId || '', source: init.source || null, ports: init.ports || [] }); }
+    }
+    def(g, { MessageEvent });
+  }
+  class MessagePort extends EventTarget {
+    #other = null; #queue = []; #started = false; #closed = false; #onmessage = null; #fwd = null;
+    constructor(key) { super(); if (key !== PORT_KEY) throw new TypeError('Illegal constructor'); }
+    get onmessage() { return this.#onmessage; }
+    set onmessage(f) { this.#onmessage = typeof f === 'function' ? f : null; if (this.#onmessage) this.start(); }
+    postMessage(data) {
+      const o = this.#other; if (!o || this.#closed) return;
+      let v = data; try { if (typeof g.structuredClone === 'function') v = g.structuredClone(data); } catch (e) { throw e; }
+      o._deliver(v);
+    }
+    _deliver(v) { if (this.#fwd) { this.#fwd(v); return; } this.#queue.push(v); if (this.#started) this.#flush(); }
+    // a port sent to another window (a frame): this one forwards what reaches it, and relays what the new port sends to its own peer
+    _forward(f) { this.#fwd = f; }
+    _peerDeliver(v) { const o = this.#other; if (o) o._deliver(v); }
+    _link(p) { this.#other = p; }
+    // dispatchEvent also runs the onmessage handler
+    #flush() { setTimeout(() => { const q = this.#queue; this.#queue = []; for (const v of q) { if (this.#closed) break; const ev = new g.MessageEvent('message', { data: v }); this.dispatchEvent(ev); } }, 0); }
+    start() { if (this.#started) return; this.#started = true; if (this.#queue.length) this.#flush(); }
+    close() { this.#closed = true; this.#queue = []; }
+  }
+  const PORT_KEY = {};
+  class MessageChannel {
+    constructor() {
+      const a = new MessagePort(PORT_KEY), b = new MessagePort(PORT_KEY);
+      a._link(b); b._link(a);
+      def(this, { port1: a, port2: b });
+    }
+  }
+
+  def(g, { MessagePort, MessageChannel });
   def(g, { DOMException, TextEncoder, TextDecoder, Blob, File, Headers, FormData, AbortSignal, AbortController, Request, Response, ProgressEvent, XMLHttpRequest, fetch: fetchImpl });
 })(globalThis);

@@ -9,6 +9,14 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
     private val stack = ArrayList<State>()
     private var cur = State(doubleArrayOf(1.0, 0.0, 0.0, 1.0, 0.0, 0.0), false)
     var hit: Any? = null
+    /** Where in the hit area's local coordinates the point lies, when it was last set (the seek bar of a media element needs it). */
+    var hitLocalX = 0.0
+    /** False: a point inside an iframe gives the `<iframe>` element itself, not a node of its document. */
+    var intoFrames = true
+    /** The hit point in the current local coordinates, or null if the transform cannot be inverted (what frames hit-test with). */
+    fun localPoint(): Pair<Double, Double>? = local()
+    /** A clip already excluded the point. */
+    val clippedNow: Boolean get() = cur.clipped
 
     override fun save() { stack.add(State(cur.m.copyOf(), cur.clipped)) }
     override fun restore() { if (stack.isNotEmpty()) cur = stack.removeAt(stack.size - 1) }
@@ -51,7 +59,7 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
         // pointer-events:none lets the point through to what is below: for inline content that is the enclosing inline element, whose box contains it
         // (Wikipedia's reference number is `<a><span style="pointer-events:none">1</span></a>`: the tap belongs to the link)
         val t = if (target is Element && pointerNone(target)) (passThrough(target) ?: return) else target
-        if (inside(x, y, w, h)) hit = t
+        if (inside(x, y, w, h)) { hit = t; hitLocalX = local()?.first ?: 0.0 }
     }
     var pointerNone: (Element) -> Boolean = { false }
     /** For an inline element that takes no pointer events: the nearest enclosing inline element that does, else null. */
@@ -59,9 +67,13 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
 }
 
 object HitTest {
+    /** The media control the last [at] call found under the point (null if it did not hit one): the tap that follows reads it. */
+    @Volatile var lastMedia: app.palladium.engine.media.MediaHit? = null
+
     /** Returns the topmost DOM node at document-viewport point (x,y) (viewport coords, scroll applied by painter options). */
-    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false): Node? {
+    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false, intoFrames: Boolean = true): Node? {
         val g = HitGfx(x, y)
+        g.intoFrames = intoFrames
         g.pointerNone = { e -> tree.styles[e]?.pointerEvents == "none" }
         g.passThrough = { e ->
             var cur: Element = e; var found: Element? = null
@@ -74,6 +86,13 @@ object HitTest {
         }
         // [full]: really paint into the hit Gfx (the slow way, for comparing against the fast path in tests and the HitCompare harness)
         painterFactory().also { if (!full) { it.hitOnly = true; it.hitX = x; it.hitY = y } }.paint(g)
-        return g.hit as? Node
+        val h = g.hit
+        if (h is app.palladium.engine.media.MediaControlTarget) {
+            val f = if (h.seekW > 0) ((g.hitLocalX - h.seekX) / h.seekW).coerceIn(0.0, 1.0) else 0.0
+            lastMedia = app.palladium.engine.media.MediaHit(h.element, h.kind, f)
+            return h.element
+        }
+        lastMedia = null
+        return h as? Node
     }
 }

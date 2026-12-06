@@ -9,16 +9,33 @@ import java.awt.image.BufferedImage
 import java.awt.image.ConvolveOp
 import java.awt.image.Kernel
 import java.util.concurrent.ConcurrentHashMap
+import app.palladium.engine.font.WebFontKey
 import kotlin.math.*
 
 object AwtFonts {
     private val cache = ConcurrentHashMap<FontSpec, Font>()
     private val available: Set<String> by lazy { GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.map { it.lowercase() }.toSet() }
+    /** Web fonts by the id the engine registered them under ([WebFontKey]); the JDK keeps its own copy of the bytes. */
+    private val web = ConcurrentHashMap<Long, Font>()
+    fun registerWeb(id: Long, sfnt: ByteArray): Boolean = try { web[id] = Font.createFont(Font.TRUETYPE_FONT, java.io.ByteArrayInputStream(sfnt)); true } catch (e: Exception) { false }
+    fun unregisterWeb(id: Long) { web.remove(id); cache.keys.removeIf { f -> f.families.firstOrNull()?.let { WebFontKey.parse(it)?.id == id } == true } }
+    private fun mapFamily(l: String, n: String): String? = when (l) { "serif", "times", "times new roman", "georgia" -> "Serif"; "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "roboto", "segoe ui", "ui-sans-serif" -> "SansSerif"; "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco" -> "Monospaced"; else -> if (l in available) n else null }
+    fun isWeb(f: FontSpec) = f.families.firstOrNull()?.let { WebFontKey.isKey(it) } == true
+    fun hasLocal(name: String) = mapFamily(name.lowercase(), name) != null
+    /** Variable fonts draw at their default instance here (java.awt has no variation axes); synthetic bold and italic come from the style flags. */
+    private fun webFont(k: WebFontKey, size: Double): Font? {
+        val base = web[k.id] ?: return null
+        val wght = k.axes.firstOrNull { it.first == "wght" }?.second ?: 400.0
+        val style = (if (k.fakeBold || wght >= 600) Font.BOLD else 0) or (if (k.fakeItalic) Font.ITALIC else 0)
+        // kerning on, as browsers have it
+        return base.deriveFont(mapOf(java.awt.font.TextAttribute.SIZE to size.toFloat(), java.awt.font.TextAttribute.KERNING to java.awt.font.TextAttribute.KERNING_ON)).deriveFont(style)
+    }
     fun font(f: FontSpec): Font = cache.getOrPut(f) {
+        f.families.firstOrNull()?.let { WebFontKey.parse(it) }?.let { k -> webFont(k, f.size)?.let { return@getOrPut it } }
         var family = "SansSerif"
         for (n in f.families) {
             val l = n.lowercase()
-            val mapped = when (l) { "serif", "times", "times new roman", "georgia" -> "Serif"; "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "roboto", "segoe ui", "ui-sans-serif" -> "SansSerif"; "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco" -> "Monospaced"; else -> if (l in available) n else null }
+            val mapped = mapFamily(l, n)
             if (mapped != null) { family = mapped; break }
         }
         val style = (if (f.weight >= 600) Font.BOLD else 0) or (if (f.italic) Font.ITALIC else 0)
@@ -32,12 +49,16 @@ object AwtMeasurer : TextMeasurer {
     /** PALLADIUM_MEASURE_US=n: every platform measure call also spins n microseconds, roughly a phone's JNI `Paint` call, so call counts show as time. */
     private val slowNs = (System.getenv("PALLADIUM_MEASURE_US")?.toLongOrNull() ?: 0L) * 1000
     private fun spin() { if (slowNs > 0) { val end = System.nanoTime() + slowNs; while (System.nanoTime() < end) Thread.onSpinWait() } }
-    private val cache = MeasureCache({ text, font -> spin(); synchronized(this) { g.getFontMetrics(AwtFonts.font(font)).getStringBounds(text, g).width } },
+    // web fonts are measured at 8x size and scaled down: at small sizes the JDK's hinting rounds each advance to whole pixels, which no browser's layout does
+    private val cache = MeasureCache({ text, font -> spin(); synchronized(this) { val f = AwtFonts.font(font); if (AwtFonts.isWeb(font)) g.getFontMetrics(f.deriveFont(f.size2D * 8)).getStringBounds(text, g).width / 8 else g.getFontMetrics(f).getStringBounds(text, g).width } },
         { font -> spin(); synchronized(this) { val m = g.getFontMetrics(AwtFonts.font(font)); doubleArrayOf(min(m.ascent.toDouble(), font.size * 0.95), min(m.descent.toDouble(), font.size * 0.3)) } })
     override val stats get() = cache.stats
     override fun width(text: String, font: FontSpec): Double = cache.width(text, font)
     override fun ascent(font: FontSpec) = cache.metrics(font)[0]
     override fun descent(font: FontSpec) = cache.metrics(font)[1]
+    override fun registerFont(id: Long, sfnt: ByteArray) = AwtFonts.registerWeb(id, sfnt)
+    override fun unregisterFont(id: Long) = AwtFonts.unregisterWeb(id)
+    override fun hasLocalFont(name: String) = AwtFonts.hasLocal(name)
 }
 
 class AwtGfx(private var g: Graphics2D, private val w: Int, private val h: Int) : Gfx {

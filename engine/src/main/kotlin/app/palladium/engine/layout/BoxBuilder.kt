@@ -54,8 +54,8 @@ class BoxBuilder(
         // ::before
         pseudo(e, cs, "before")?.let { items.addAll(it) }
         if (e.isHtml("details") && !e.hasAttribute("open")) {
-            for (c in e.children) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
-        } else for (c in e.children) {
+            for (c in e.flatChildren()) if (c is Element && c.isHtml("summary")) { items.addAll(childBoxes(c, cs, container)) ; break }
+        } else for (c in e.flatChildren()) {
             when (c) {
                 is Text -> if (c.data.isNotEmpty()) items.add(TextBox(textStyle(cs), c, c.data))
                 is Element -> items.addAll(childBoxes(c, cs, container))
@@ -74,9 +74,9 @@ class BoxBuilder(
         if (disp == "contents") {
             val out = ArrayList<Box>()
             val saved = enterCounters(c, cs)
-            for (g in c.children) when (g) {
+            for (g in c.flatChildren()) when (g) {
                 is Text -> if (g.data.isNotEmpty()) out.add(TextBox(textStyle(cs), g, g.data))
-                is Element -> out.addAll(childBoxes(g, cs, container))
+                is Element -> out.addAll(childBoxes(g, parentStyle, container))   // the children of a display:contents box are boxes of its parent: a grid item stays one
                 else -> {}
             }
             leaveCounters(c, saved)
@@ -211,7 +211,15 @@ class BoxBuilder(
         }
         if (kind == ReplacedKind.CANVAS) { rb.intrinsicW = (c.getAttribute("width")?.toDoubleFast() ?: 300.0); rb.intrinsicH = (c.getAttribute("height")?.toDoubleFast() ?: 150.0) }
         if (kind == ReplacedKind.IFRAME) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
-        if (kind == ReplacedKind.VIDEO) { rb.intrinsicW = c.getAttribute("width")?.toDoubleFast() ?: 300.0; rb.intrinsicH = c.getAttribute("height")?.toDoubleFast() ?: 150.0 }
+        if (kind == ReplacedKind.VIDEO) {
+            // the size of the picture once the player knows it (a poster-less video is 300 x 150 until then); width/height attributes win, a missing one follows the picture's ratio
+            val vs = res.videoSize(c)
+            val aw = c.getAttribute("width")?.toDoubleFast(); val ah = c.getAttribute("height")?.toDoubleFast()
+            if (vs != null && vs.first > 0 && vs.second > 0) {
+                rb.intrinsicW = aw ?: if (ah != null) ah * vs.first / vs.second else vs.first
+                rb.intrinsicH = ah ?: if (aw != null) aw * vs.second / vs.first else vs.second
+            } else { rb.intrinsicW = aw ?: 300.0; rb.intrinsicH = ah ?: 150.0 }
+        }
         if (kind == ReplacedKind.SVG) {
             val vb = c.getAttribute("viewbox")?.trim()?.let { Scan.splitWsComma(it) }?.mapNotNull { it.toDoubleFast() }
             val w = c.getAttribute("width")?.let { Scan.leadingNumber(it)?.toDoubleFast() }
@@ -219,6 +227,7 @@ class BoxBuilder(
             rb.intrinsicW = w ?: vb?.getOrNull(2)?.takeIf { h == null || true && vb.size == 4 && cs.width is Len.Auto }?.let { if (w == null && h != null && vb[3] != 0.0) h * vb[2] / vb[3] else it } ?: 300.0
             rb.intrinsicH = h ?: vb?.getOrNull(3)?.let { if (w != null && vb[2] != 0.0) w * vb[3] / vb[2] else it } ?: 150.0
             if (w == null && h == null && vb == null) { rb.intrinsicW = 300.0; rb.intrinsicH = 150.0 }
+            rb.ratioOnly = w == null && h == null && vb != null && vb.size == 4 && vb[2] > 0.0 && vb[3] > 0.0
         }
         if (kind == ReplacedKind.IMAGE && rb.image == null && rb.intrinsicW == null) {
             // not loaded (yet): width/height attributes give its aspect ratio, as in browsers, so its box keeps its place when it arrives

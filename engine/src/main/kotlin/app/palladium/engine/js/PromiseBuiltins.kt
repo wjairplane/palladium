@@ -229,7 +229,7 @@ object PromiseBuiltins {
         }
 
         method(proto, "then", 2) { t, a, _ ->
-            val p = t as? JSPromise ?: throw typeError("Method Promise.prototype.then called on incompatible receiver ${JS.toStringSafe(t)}")
+            val p = t as? JSPromise ?: throw typeError("Method Promise.prototype.then called on incompatible receiver ${objectLabel(t)}")
             val c = ops.speciesConstructor(p, P)
             val cap = if (c === P) ops.newCapability() else ops.newCapabilityFor(c)
             ops.performThen(p, PromiseOps.Reaction(cap, a.arg(0), a.arg(1)))
@@ -248,13 +248,13 @@ object PromiseBuiltins {
             else {
                 thenF = native("", 1) { _, aa, _ ->
                     val value = aa.arg(0)
-                    val res = call(onFinally, Undefined, emptyArray())
+                    val res = call(onFinally, Undefined, NO_ARGS)
                     val pr = ops.promiseResolve(c, res)
                     call(pr.get("then", pr), pr, arrayOf(native("", 0) { _, _, _ -> value }))
                 }
                 catchF = native("", 1) { _, aa, _ ->
                     val reason = aa.arg(0)
-                    val res = call(onFinally, Undefined, emptyArray())
+                    val res = call(onFinally, Undefined, NO_ARGS)
                     val pr = ops.promiseResolve(c, res)
                     call(pr.get("then", pr), pr, arrayOf(native("", 0) { _, _, _ -> throw JSException(reason) }))
                 }
@@ -264,7 +264,7 @@ object PromiseBuiltins {
         proto.defineData(symToStringTag, "Promise", PC)
         method(global, "queueMicrotask", 1) { _, a, _ ->
             val fn = a.arg(0); if (!JS.isCallable(fn)) throw typeError("The callback provided as parameter 1 is not a function")
-            enqueueMicrotask { call(fn, Undefined, emptyArray()) }; Undefined
+            enqueueMicrotask { call(fn, Undefined, NO_ARGS) }; Undefined
         }
     }
 

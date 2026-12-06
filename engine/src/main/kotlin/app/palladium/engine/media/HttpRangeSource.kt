@@ -1,0 +1,147 @@
+package app.palladium.engine.media
+
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.Request
+
+/**
+ * The bytes of a progressive media file, fetched through the page's own [HttpClient] (cookies, headers and referrer rules of the page) with
+ * `Range` requests of [BLOCK] bytes. Blocks stay in memory up to [MAX_BLOCKS] (least recently used go first and are fetched again if needed),
+ * and a background thread reads ahead of the player. A server that ignores `Range` and sends the whole file is kept whole (up to [WHOLE_MAX]).
+ */
+class HttpRangeSource private constructor(
+    private val http: HttpClient, private val url: String, private val referrer: String?, private val policy: String, private val dest: String,
+) : ByteSource {
+    @Volatile override var size = -1L; private set
+    @Volatile override var contentType = ""; private set
+    private val blocks = object : LinkedHashMap<Long, ByteArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<Long, ByteArray>): Boolean = !whole && this.size > MAX_BLOCKS
+    }
+    @Volatile private var whole = false
+    @Volatile private var closed = false
+    private val readers = java.util.concurrent.ConcurrentHashMap.newKeySet<Thread>()   // threads inside a network request now
+    /** One lock per block: the player, the read-ahead and the tail prefetch fetch different blocks at the same time, never the same one twice. */
+    private val blockLocks = java.util.concurrent.ConcurrentHashMap<Long, Any>()
+    @Volatile var fetchMs = 0L; private set
+    @Volatile private var wantFrom = 0L
+    @Volatile private var wantEnd = 0L
+    private var worker: Thread? = null
+    @Volatile var requests = 0; private set
+    @Volatile var bytesFetched = 0L; private set
+    @Volatile private var maxEnd = 0L
+
+    private fun request(start: Long, endIncl: Long) = Request(url, "GET", mapOf("Range" to "bytes=$start-$endIncl", "Accept" to "*/*"), null, referrer,
+        credentials = true, mode = "no-cors", destination = dest, referrerPolicy = policy)
+
+    /** Fetches block [idx] and stores it. Returns false past the end. */
+    private fun fetch(idx: Long): Boolean {
+        synchronized(blockLocks.computeIfAbsent(idx) { Any() }) {
+            if (closed) throw java.io.IOException("closed")
+            if (synchronized(blocks) { blocks.containsKey(idx) }) return true
+            val start = idx * BLOCK
+            if (size in 0..start) return false
+            val me = Thread.currentThread(); readers.add(me)
+            val t0 = System.nanoTime()
+            val r = try { http.fetch(request(start, start + BLOCK - 1)) } finally { readers.remove(me) }
+            fetchMs += (System.nanoTime() - t0) / 1_000_000
+            requests++
+            when (r.status) {
+                206 -> {
+                    val total = r.header("content-range")?.substringAfter('/', "")?.trim()?.toLongOrNull()
+                    if (total != null) size = total
+                    if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
+                    bytesFetched += r.body.size; maxEnd = maxOf(maxEnd, start + r.body.size)
+                    // the server may send a different length than asked: keep what came, as a block when it is whole
+                    synchronized(blocks) { blocks[idx] = r.body }
+                    return r.body.isNotEmpty()
+                }
+                200 -> {
+                    if (r.body.size > WHOLE_MAX) throw java.io.IOException("the server ignores Range and the file is large")
+                    size = r.body.size.toLong(); if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
+                    bytesFetched += r.body.size
+                    synchronized(blocks) { var i = 0L; var p = 0; while (p < r.body.size) { val n = minOf(BLOCK.toInt(), r.body.size - p); blocks[i++] = r.body.copyOfRange(p, p + n); p += n }; whole = true }
+                    return idx * BLOCK < size
+                }
+                416 -> { if (size < 0) size = maxEnd; return false }   // past the end: the file is as long as what was read
+                else -> throw java.io.IOException("HTTP ${r.status}")
+            }
+        }
+    }
+
+    override fun read(pos: Long, buf: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (pos < 0 || (size >= 0 && pos >= size)) return -1
+        wantFrom = pos
+        val idx = pos / BLOCK
+        var b = synchronized(blocks) { blocks[idx] }
+        if (b == null) { if (!fetch(idx)) return -1; b = synchronized(blocks) { blocks[idx] } ?: return -1 }
+        val inBlock = (pos - idx * BLOCK).toInt()
+        if (inBlock >= b.size) return -1
+        val n = minOf(len, b.size - inBlock)
+        System.arraycopy(b, inBlock, buf, off, n)
+        return n
+    }
+
+    override fun describe(): String = "$requests range requests, ${bytesFetched / 1024} KB, ${fetchMs} ms in the network"
+
+    /** A file whose index sits at the end (MP4 `moov`): its last block is fetched at once, in parallel with the start, so the extractor's first seek there is a cache hit. */
+    fun prefetchTail() {
+        val sz = size
+        if (sz <= BLOCK * 2 || closed) return
+        val idx = (sz - 1) / BLOCK
+        Thread({ try { fetch(idx) } catch (e: Exception) {} }, "palladium-media-tail").also { it.isDaemon = true; it.start() }
+    }
+
+    override fun cached(): List<LongArray> {
+        val keys = synchronized(blocks) { blocks.entries.map { it.key to it.value.size }.sortedBy { it.first } }
+        val out = ArrayList<LongArray>()
+        for ((i, n) in keys) {
+            val s = i * BLOCK; val e = s + n
+            if (out.isNotEmpty() && out.last()[1] == s) out.last()[1] = e else out.add(longArrayOf(s, e))
+        }
+        return out
+    }
+
+    override fun prefetch(pos: Long, bytes: Long) {
+        wantFrom = pos; wantEnd = maxOf(wantEnd, pos + bytes)
+        if (closed) return
+        synchronized(this) {
+            if (worker != null) return
+            worker = Thread({ readAhead() }, "palladium-media-fetch").also { it.isDaemon = true; it.start() }
+        }
+    }
+
+    private fun readAhead() {
+        try {
+            while (!closed) {
+                val from = wantFrom / BLOCK
+                var next = -1L
+                var i = from
+                while (i * BLOCK < wantEnd && (size < 0 || i * BLOCK < size)) { if (!synchronized(blocks) { blocks.containsKey(i) }) { next = i; break }; i++ }
+                if (next < 0) { synchronized(this) { worker = null }; return }
+                try { if (!fetch(next)) { synchronized(this) { worker = null }; return } } catch (e: java.io.IOException) { synchronized(this) { worker = null }; return }
+            }
+        } catch (e: InterruptedException) {}
+    }
+
+    override fun close() {
+        closed = true
+        val t = synchronized(this) { worker }
+        t?.interrupt(); t?.let { http.abort(it) }
+        for (r in readers) http.abort(r)   // a read the player is waiting in ends now
+        synchronized(blocks) { blocks.clear() }
+    }
+
+    companion object {
+        const val BLOCK = 1024L * 1024
+        const val MAX_BLOCKS = 24
+        const val WHOLE_MAX = 64 * 1024 * 1024
+
+        /** Fetches the first block (blocking); throws [java.io.IOException] if the resource cannot be read. */
+        fun open(http: HttpClient, url: String, referrer: String?, policy: String = "", dest: String = "video"): HttpRangeSource {
+            val s = HttpRangeSource(http, url, referrer, policy, dest)
+            if (!s.fetch(0)) throw java.io.IOException("empty resource")
+            s.prefetchTail()
+            return s
+        }
+    }
+}

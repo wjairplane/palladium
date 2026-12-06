@@ -43,6 +43,21 @@ class JsTest {
     /** Number-to-string, rounding methods and number parsing against Node 22: the digits must not depend on the JVM's Double.toString. */
     @Test fun numberFormattingAndParsingMatchNode() = matchesNode("numbers")
 
+    /** Key order, attributes, accessors, prototype changes after warm-up, freeze/seal, Proxy, calls, arguments, numbers, strings and arrays against Node 22 (props.expected). */
+    @Test fun propertiesCallsNumbersStringsArraysMatchNode() = matchesNode("props")
+
+    /** Every way an attribute, a property's kind or its presence can change under warm caches (attributes live in the shape) against Node 22 (attrs.expected). */
+    @Test fun attributeTransitionsMatchNode() = matchesNode("attrs")
+
+    /** eval / Function scoping (var hoisting out of eval, closures made by nested eval, this/arguments/new.target in eval, indirect and strict eval, Annex B functions, shadowed eval) against Node 22 (eval.expected). */
+    @Test fun evalAndFunctionScopingMatchNode() = matchesNode("eval")
+
+    /** V8's error texts for TypeError / RangeError / SyntaxError / ReferenceError, JSON.parse and RegExp errors against Node 22 (errors.expected). */
+    @Test fun errorMessagesMatchNode() = matchesNode("errors")
+
+    /** The fused and specialised interpreter ops (integer-constant operators, bit operators, constant array literals, constant indexes, runs of parameters) against Node 22 (fusion.expected). */
+    @Test fun fusedOpsMatchNode() = matchesNode("fusion")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()

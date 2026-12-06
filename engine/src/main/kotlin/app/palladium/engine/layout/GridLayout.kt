@@ -380,7 +380,8 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
                     fraction = if (remFr < 1.0 && remFr > 0) rem / 1.0 else if (remFr > 0) rem / remFr else 0.0
                     var changed = false
                     for (i in frIdx) if (i !in fixedFr) {
-                        val minC = (items.filter { (if (horizontal) it.colStart <= i && i < it.colEnd && it.colSpan == 1 else it.rowStart <= i && i < it.rowEnd && it.rowSpan == 1) }.maxOfOrNull { contribution(it, horizontal, "min", colSizes) } ?: 0.0)
+                        // only a track whose minimum is auto (a plain `1fr`) is held at its items' min-content; minmax(0, 1fr) may shrink below it
+                        val minC = if (!tracks[i].autoMin && !tracks[i].minContentMin) tracks[i].base else (items.filter { (if (horizontal) it.colStart <= i && i < it.colEnd && it.colSpan == 1 else it.rowStart <= i && i < it.rowEnd && it.rowSpan == 1) }.maxOfOrNull { contribution(it, horizontal, "min", colSizes) } ?: 0.0)
                         val sz = tracks[i].fr * fraction
                         if (sz < minC) { sizes[i] = minC; fixedFr.add(i); rem -= minC; remFr -= tracks[i].fr; changed = true }
                     }

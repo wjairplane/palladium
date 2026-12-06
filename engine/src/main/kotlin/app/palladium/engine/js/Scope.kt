@@ -4,6 +4,10 @@ class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
     var captured = false
     var slot = -1
     var used = false
+    /** A `var` only because Annex B hoists a block-level function declaration into the function scope: a let/const/class of the same name wins and nothing is hoisted. */
+    var annexB = false
+    /** The shared [Analyzer.Resolution] of each kind for this variable (a reference to it need not allocate one). */
+    @JvmField var res0: Analyzer.Resolution? = null; @JvmField var res1: Analyzer.Resolution? = null; @JvmField var res2: Analyzer.Resolution? = null
     val lexical get() = kind == "let" || kind == "const" || kind == "class"
     val isConst get() = kind == "const" || kind == "fnname-const"
 }
@@ -14,9 +18,13 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
     var fn: FuncNode? = fn; private set
     /** Kind of that function ("derivedConstructor", ...), kept for the runtime after the tree is dropped. */
     var fnKind: String? = fn?.kind
+    /** Whether that function is an arrow (a direct eval inside it takes `super`, `new.target` and `arguments` rules from the function around the arrow). */
+    var fnIsArrow = fn?.isArrow ?: false
     val vars = LinkedHashMap<String, VarInfo>()
     /** Name-based (dynamic) access required: direct eval or with in scope. */
     var dynamic = false
+    /** Sloppy direct eval: the var/function names it declares in the caller's variable environment (they are not bindings of the eval's own scope). */
+    var evalVars: List<String> = emptyList()
     var runtime = false
     var size = 0
     val funcDecls = ArrayList<FuncNode>()
@@ -27,6 +35,8 @@ class ScopeInfo(val kind: String, val parent: ScopeInfo?, fn: FuncNode?) {
     fun declare(name: String, kind: String): VarInfo {
         val ex = vars[name]
         if (ex != null) {
+            if (ex.annexB && (kind == "let" || kind == "const" || kind == "class")) { ex.kind = kind; ex.annexB = false; return ex }
+            if (ex.annexB && kind == "function") ex.annexB = false
             if (kind == "function" && (ex.kind == "var" || ex.kind == "function" || ex.kind == "param")) { ex.kind = if (ex.kind == "param") "param" else "function"; return ex }
             return ex
         }
@@ -44,7 +54,7 @@ open class Scope(@JvmField val parent: Scope?, @JvmField val slots: Array<Any?>,
     var extra: HashMap<String, Any?>? = null
     fun copy(): Scope = Scope(parent, slots.copyOf(), info).also { it.extra = extra?.let { e -> HashMap(e) } }
 }
-class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, emptyArray(), null)
+class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, NO_ARGS, null)
 
 /**
  * Scope analysis: declarations, resolution, captured-variable marking.
@@ -62,6 +72,11 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         program.scope = root
         hoistVars(program.body, root)
         declareLexical(program.body, root)
+        if (kind == "eval" && !root.strict) {
+            // `eval("var b = 1")` creates b in the CALLER's variable environment: the eval's own scope has no binding for it, so every use is by name
+            val names = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
+            root.evalVars = names; names.forEach { root.vars.remove(it) }; root.dynamic = true
+        }
         for (s in program.body) visit(s, root)
         resolveAll()
         return root
@@ -79,21 +94,33 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 else -> {}
             }
         }
-        fun walk(n: Node?, topLevel: Boolean) {
+        /** let/const/class (and block function) names of the blocks around the statement being walked: Annex B.3.3 does not hoist a block function whose name one of them declares. */
+        val lexStack = ArrayList<Set<String>>()
+        fun lexNames(list: List<Node>): Set<String> {
+            val out = HashSet<String>()
+            for (st in list) { var x = st; while (x is Labeled) x = x.body
+                when (x) { is VarDecl -> if (x.kind != "var") x.decls.forEach { d -> val l = ArrayList<String>(); boundNames(d.target, l); out.addAll(l) }; is ClassDecl -> x.cls.name?.let { out.add(it) }; is FuncDecl -> x.fn.name?.let { out.add(it) }; else -> {} } }
+            return out
+        }
+        fun walk(n: Node?, topLevel: Boolean, direct: Boolean = false) {
             when (n) {
                 null -> {}
                 is VarDecl -> if (n.kind == "var") n.decls.forEach { d -> val names = ArrayList<String>(); boundNames(d.target, names); names.forEach { fnScope.declare(it, "var") } }
-                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null) fnScope.declare(n.fn.name!!, "var") // Annex B block function
+                is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null && !n.fn.isAsync && !n.fn.isGenerator) {
+                    val nm = n.fn.name!!
+                    val outer = if (direct && lexStack.isNotEmpty()) lexStack.subList(0, lexStack.size - 1) else lexStack
+                    if (outer.none { nm in it }) { val fresh = !fnScope.vars.containsKey(nm); fnScope.declare(nm, "var").also { if (fresh) it.annexB = true } } // Annex B block function
+                }
                 is If -> { walk(n.cons, false); walk(n.alt, false) }
-                is For -> { walk(n.init, false); walk(n.body, false) }
-                is ForIn -> { walk(n.left, false); walk(n.body, false) }
-                is ForOf -> { walk(n.left, false); walk(n.body, false) }
+                is For -> { val ln = (n.init as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.init, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
+                is ForIn -> { val ln = (n.left as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.left, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
+                is ForOf -> { val ln = (n.left as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.left, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
                 is While -> walk(n.body, false)
                 is DoWhile -> walk(n.body, false)
-                is Block -> n.body.forEach { walk(it, false) }
-                is Try -> { walk(n.block, false); walk(n.handler, false); walk(n.finalizer, false) }
-                is Switch -> n.cases.forEach { c -> c.body.forEach { walk(it, false) } }
-                is Labeled -> walk(n.body, topLevel)
+                is Block -> { lexStack.add(lexNames(n.body)); n.body.forEach { walk(it, false, true) }; lexStack.removeAt(lexStack.size - 1) }
+                is Try -> { walk(n.block, false); val pn = n.param?.let { p -> val l = ArrayList<String>(); boundNames(p, l); if (p is Ident) emptySet() else l.toSet() }; if (pn != null) lexStack.add(pn); walk(n.handler, false); if (pn != null) lexStack.removeAt(lexStack.size - 1); walk(n.finalizer, false) }
+                is Switch -> { lexStack.add(lexNames(n.cases.flatMap { it.body })); n.cases.forEach { c -> c.body.forEach { walk(it, false, true) } }; lexStack.removeAt(lexStack.size - 1) }
+                is Labeled -> walk(n.body, topLevel, direct)
                 is With -> walk(n.body, false)
                 is ExportNamed -> walk(n.decl, topLevel)
                 else -> {}
@@ -125,7 +152,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 is VarDecl -> if (n.kind != "var") n.decls.forEach { d -> boundNames(d.target).forEach { s.declare(it, n.kind) } }
                 is ClassDecl -> n.cls.name?.let { s.declare(it, "class") }
                 is FuncDecl -> { val nm = n.fn.name ?: continue; if (s.isFunctionScope) s.declare(nm, "function") else s.declare(nm, "let").kind = "blockfn"; s.funcDecls.add(n.fn) }
-                is ImportDecl -> n.specs.forEach { s.declare(it.local, "import") }
+                is ImportDecl -> n.specs.forEach { s.declare(it.local, if (it.imported == "*") "const" else "import") }
                 else -> {}
             }
         }
@@ -323,7 +350,14 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
     private fun markDirectEval(s: ScopeInfo) {
         var x: ScopeInfo? = s
         while (x != null) { x.dynamic = true; x = x.parent }
+        // the eval's code may name `arguments`, `this`, `new.target` and `super` of the nearest non-arrow function: bind them
+        x = s
+        while (x != null) {
+            if (x.kind == "function" && x.fn?.isArrow == false) { for (n in PSEUDO_NAMES) x.vars[n]?.used = true; break }
+            x = x.parent
+        }
     }
+    private val PSEUDO_NAMES = arrayOf("this", "new.target", "%home", "arguments")
     private fun markDynamic(s: ScopeInfo) {
         // variables of enclosing scopes must be addressable by name from within the with body
         var x: ScopeInfo? = s
@@ -332,6 +366,15 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
 
     // ------------------------------------------------------------------ resolution
     class Resolution(val kind: Int, val v: VarInfo?) // kind 0=var 1=global 2=dynamic
+    private val noVar1 = Resolution(1, null); private val noVar2 = Resolution(2, null)
+    private fun res(kind: Int, v: VarInfo?): Resolution {
+        if (v == null) return if (kind == 2) noVar2 else noVar1
+        return when (kind) {
+            0 -> v.res0 ?: Resolution(0, v).also { v.res0 = it }
+            1 -> v.res1 ?: Resolution(1, v).also { v.res1 = it }
+            else -> v.res2 ?: Resolution(2, v).also { v.res2 = it }
+        }
+    }
     val resolutions = java.util.IdentityHashMap<Ident, Resolution>()
 
     private fun resolveAll() {
@@ -349,15 +392,15 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             if (v != null && inParams != null && s in inParams && v.kind != "param" && v.kind != "this" && v.kind != "arguments" && !v.kind.startsWith("fnname")) v = null
             if (v != null) {
                 if (mark) v.used = true
-                if (s.kind == "global") return Resolution(if (dynamic) 2 else 1, v)
+                if (s.kind == "global") return res(if (dynamic) 2 else 1, v)
                 if (mark && (crossedFn || dynamic || s.dynamic)) v.captured = true
-                return if (dynamic) Resolution(2, v) else Resolution(0, v)
+                return if (dynamic) res(2, v) else res(0, v)
             }
             if (s.dynamic && (s.kind == "function" || s.kind == "eval")) dynamic = true
             if (s.kind == "function") crossedFn = true
             s = s.parent
         }
-        return Resolution(if (dynamic) 2 else 1, null)
+        return res(if (dynamic) 2 else 1, null)
     }
 
     /** Assign registers (per function) and runtime slots (per scope). */

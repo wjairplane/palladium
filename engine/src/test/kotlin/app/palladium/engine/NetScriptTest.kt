@@ -54,6 +54,25 @@ class NetScriptTest {
                 ".then(a=>fetch('/missing').then(r=>a.concat(r.status,r.ok))).then(a=>document.title=a.join('|'))"))
     }
 
+    /** Response bodies are shared between a response and its clone and dropped once read; none of that may show: each reader gets its own copy. */
+    @Test fun responseCloneAndBodyReadsStayIndependent() {
+        val base = server { ex -> ex.reply("hello world", type = "text/plain") }
+        val out = title(base, """
+            fetch('/x').then(async r => {
+              const c = r.clone(), c2 = c.clone();
+              const ab = await r.arrayBuffer();
+              new Uint8Array(ab)[0] = 88;                       // changing what arrayBuffer() returned must not touch the clones
+              const used = r.bodyUsed, t = await c.text();
+              let again = 'no'; try { await r.text(); } catch (e) { again = e.constructor.name; }
+              let cl = 'no'; try { r.clone(); } catch (e) { cl = e.constructor.name; }
+              const bl = await c2.blob(); const ab2 = await bl.arrayBuffer();
+              new Uint8Array(ab2)[1] = 89;                       // and a blob's bytes are its own
+              const t2 = await c2.headers.get('content-type');
+              return [new TextDecoder().decode(ab), used, t, again, cl, bl.size, await bl.text(), t2, c.bodyUsed, c2.bodyUsed].join('|');
+            }).then(s => document.title = s, e => document.title = 'ERR ' + e)""")
+        assertEquals("Xello world|true|hello world|TypeError|TypeError|11|hello world|text/plain|true|true", out)
+    }
+
     @Test fun xhrAndCookies() {
         val base = server { ex ->
             when (ex.requestURI.path) {

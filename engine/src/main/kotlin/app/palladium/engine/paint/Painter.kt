@@ -15,14 +15,19 @@ class PaintOptions(
     var darkMode: Boolean = false,
     /** the host shows a native editor over the focused text control, so don't paint the control's own text, caret and ring */
     var hideFocusedControl: Boolean = false,
+    /** A frame's document paints no white canvas of its own: what its page does not cover shows what is behind the frame. */
+    var transparent: Boolean = false,
 )
 
 /** Host-provided rendering of special content. */
 interface PaintHost {
     fun image(url: String): Any? = null
     fun canvas(e: Element): Any? = null
-    fun paintFrame(e: Element, g: Gfx, w: Double, h: Double) {}
+    /** Paints (or, for a hit-testing [Gfx], hit-tests) the document of the `<iframe>`/`<object>` [e]; [g]'s origin is the content box, [w] x [h] its size. */
+    fun paintFrame(e: Element, g: Gfx, w: Double, h: Double, opts: PaintOptions) {}
     fun svgImage(url: String): Element? = null
+    /** The playback state of the `<video>`/`<audio>` [e] (made when [create]); null where the page has no media support. */
+    fun media(e: Element, create: Boolean): app.palladium.engine.media.MediaElementState? = null
 }
 
 class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, private val host: PaintHost, val opts: PaintOptions) {
@@ -58,13 +63,15 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         // canvas background
         val rootStyle = root.style
         var bgColor = rootStyle.backgroundColor
+        // a frame's canvas is transparent: the UA's white `canvas` background of the root is not painted, and a body's background still propagates to the canvas
+        if (opts.transparent && bgColor == Color.WHITE && rootStyle.backgrounds.isEmpty()) bgColor = Color.TRANSPARENT
         var bgBox: Box = root
         if (bgColor == Color.TRANSPARENT && rootStyle.backgrounds.isEmpty()) {
             val body = root.children.firstOrNull { (it.element)?.isHtml("body") == true }
             if (body != null) { bgColor = body.style.backgroundColor; bgBox = body; rootBgFromBody = true }
         }
         val canvasW = max(opts.viewportW, root.scrollW); val canvasH = max(opts.viewportH, root.scrollH)
-        if (!hitOnly) g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
+        if (!hitOnly && !opts.transparent) g.fillRect(opts.scrollX - 0.0, opts.scrollY, opts.viewportW, opts.viewportH, if (opts.darkMode) 0xFF121212.toInt() else Color.WHITE)
         if (!hitOnly && bgColor != Color.TRANSPARENT) g.fillRect(0.0, 0.0, canvasW, canvasH, bgColor)
         if (!hitOnly && bgBox.style.backgrounds.isNotEmpty()) paintBgImages(g, bgBox.style, 0.0, 0.0, canvasW, canvasH, 0.0, 0.0, canvasW, canvasH, null, bgBox)
         g.hitArea(0.0, 0.0, canvasW, canvasH, root.element)
@@ -119,7 +126,18 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                     val useClips = if (c.style.position == "fixed") emptyList() else if (c.style.position == "absolute") filterClipsFor(c, clips, scrollers) else clips
                     val (adx, ady) = scrollAdjust(c, scrollers)
                     out.add(Layer(c, cx + adx, cy + ady, useClips, order++))
-                    if (!createsSC(c)) walk(c, cx + c.x + c.relX + adx, cy + c.y + c.relY + ady, useClips, scrollers)
+                    if (!createsSC(c)) {
+                        // a positioned box with overflow clipping (a carousel's `position: relative; overflow: hidden`) clips the layers inside it, too
+                        var nClips = useClips; var nScrollers = scrollers; var sx = 0.0; var sy = 0.0
+                        if (c is BlockBox && c.style.clipsOverflow) {
+                            val el = c.element
+                            if (el != null) scrollEls.add(el)
+                            sx = el?.scrollLeft ?: 0.0; sy = el?.scrollTop ?: 0.0
+                            val rect = doubleArrayOf(cx + adx + c.x + c.relX + c.bl, cy + ady + c.y + c.relY + c.bt, c.w - c.bl - c.br, c.h - c.bt - c.bb)
+                            nClips = useClips + listOf(rect); nScrollers = scrollers + listOf(c to doubleArrayOf(sx, sy, rect[0], rect[1], rect[2], rect[3]))
+                        }
+                        walk(c, cx + c.x + c.relX + adx - sx, cy + c.y + c.relY + ady - sy, nClips, nScrollers)
+                    }
                     continue
                 }
                 if (c is BlockBox && c.style.clipsOverflow) {
@@ -131,7 +149,11 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 } else walk(c, cx + c.x + c.relX, cy + c.y + c.relY, clips, scrollers)
             }
         }
-        walk(sc, 0.0, 0.0, emptyList(), emptyList())
+        // the stacking context's own overflow clip applies to its layers too (they are painted outside its contents), except those whose containing block is outside it
+        if (sc is BlockBox && sc.style.clipsOverflow && sc.parent != null) {
+            val rect = doubleArrayOf(sc.bl, sc.bt, sc.w - sc.bl - sc.br, sc.h - sc.bt - sc.bb)
+            walk(sc, 0.0, 0.0, listOf(rect), listOf(sc to doubleArrayOf(0.0, 0.0, rect[0], rect[1], rect[2], rect[3])))
+        } else walk(sc, 0.0, 0.0, emptyList(), emptyList())
         return out
     }
     private fun filterClipsFor(c: Box, clips: List<DoubleArray>, scrollers: List<Pair<Box, DoubleArray>>): List<DoubleArray> {
@@ -146,6 +168,14 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         var dx = 0.0; var dy = 0.0
         for ((a, r) in scrollers) if (cb == null || !isAncestorOrSelf(a, cb)) { dx += r[0]; dy += r[1] }
         return dx to dy
+    }
+    /** An outer box shadow is only seen outside the border box (CSS Backgrounds 3: it is clipped inside it): `box-shadow: -2px 0 0 #000` on a link is a bar at its left edge, not a black box behind it. */
+    private fun outerShadow(g: Gfx, shadow: PathData, box: PathData, sh: app.palladium.engine.css.Shadow) {
+        g.save()
+        val frame = PathData().rect(-1e5, -1e5, 2e5, 2e5); frame.ops.addAll(box.ops); frame.evenOdd = true
+        g.clipPath(frame)
+        g.drawShadow(shadow, sh.color, sh.blur)
+        g.restore()
     }
     private fun isAncestorOrSelf(a: Box, b: Box): Boolean { var x: Box? = b; while (x != null) { if (x === a) return true; x = x.parent }; return false }
 
@@ -178,6 +208,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (transformed) noCull++
         applyTransform(g, b)
         if (s.clipPath != "none") clipPathFor(b)?.let { g.clipPath(it) }
+        if (s.clip != "auto") legacyClip(b)?.let { g.clipRect(it[0], it[1], it[2], it[3]) }
         val cm = if (hitOnly) null else filterMatrix(s.filter)
         val blur = if (hitOnly) 0.0 else filterBlur(s.filter)
         val alpha = if (hitOnly) 1.0 else s.opacity * filterOpacity(s.filter)   // opacity, filters and masks change pixels, not what a point hits
@@ -249,6 +280,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 if (l.box.isFixedPos) g.translate(opts.scrollX, opts.scrollY)
                 g.translate(l.box.x + l.box.relX, l.box.y + l.box.relY)
                 shifted(fx + l.box.x + l.box.relX, fy + l.box.y + l.box.relY) {
+                    if (l.box.style.clip != "auto") legacyClip(l.box)?.let { g.clipRect(it[0], it[1], it[2], it[3]) }
                     paintDecorations(g, l.box, false)
                     paintContents(g, l.box)
                     if (!hitOnly) paintOutline(g, l.box)
@@ -261,7 +293,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     /** Paint b's children (normal flow) with g's origin at b's border-box origin. */
     private fun paintContents(g: Gfx, b: Box) {
-        if (b is ReplacedBox) { if (!hitOnly) paintReplaced(g, b); return }   // its box took the hit in paintDecorations
+        if (b is ReplacedBox) { if (!hitOnly) paintReplaced(g, b) else if (b.kind == ReplacedKind.IFRAME && b.style.visibility == "visible") paintFrameBox(g, b) else if ((b.kind == ReplacedKind.VIDEO || b.kind == ReplacedKind.AUDIO) && b.style.visibility == "visible") controlHits(g, b, b.bl + b.pl, b.bt + b.pt, b.contentW, b.contentH); return }   // its box took the hit in paintDecorations
         if (b !is BlockBox) return
         val s = b.style
         var scrolledBy: Element? = null
@@ -386,7 +418,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         if (s.visibility == "visible") g.hitArea(x, f.y, w, f.h, b.element)   // hidden boxes take no taps (Wikipedia's invisible full-screen menu mask)
         if (s.visibility != "visible" || hitOnly) return
         val radii = radiiFor(s, w, f.h)
-        for (sh in s.boxShadow) if (!sh.inset) g.drawShadow(PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), sh.color, sh.blur)
+        for (sh in s.boxShadow) if (!sh.inset) outerShadow(g, PathData().rrect(x + sh.x - sh.spread, f.y + sh.y - sh.spread, w + sh.spread * 2, f.h + sh.spread * 2, radii), PathData().rrect(x, f.y, w, f.h, radii), sh)
         if (s.backgroundColor != Color.TRANSPARENT) g.fillPath(PathData().rrect(x, f.y, w, f.h, radii), Paint.Solid(s.backgroundColor))
         if (s.backgrounds.isNotEmpty()) paintBgImages(g, s, x, f.y, w, f.h, x, f.y, w, f.h, PathData().rrect(x, f.y, w, f.h, radii), b)
         val bw = doubleArrayOf(b.bt, if (f.last) b.br else 0.0, b.bb, if (f.first) b.bl else 0.0)
@@ -409,7 +441,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
 
     private fun paintText(g: Gfx, f: TextFragment) {
         val s = f.style
-        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent ?: f.box.node)
+        if (s.visibility == "visible") g.hitArea(f.x, f.y, f.w, f.ascent + s.fontSize * 0.25, f.node?.parent.let { if (it is app.palladium.engine.dom.ShadowRoot) it.host else it } ?: f.box.node)
         if (s.visibility != "visible" || hitOnly) return
         val font = fontOf(s)
         val baseline = f.y + f.ascent
@@ -505,7 +537,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val shape = PathData().rrect(0.0, 0.0, w, h, radii)
         for (sh in s.boxShadow.reversed()) if (!sh.inset) {
             val rr = DoubleArray(8) { if (radii[it] > 0) radii[it] + sh.spread else radii[it] }
-            g.drawShadow(PathData().rrect(sh.x - sh.spread, sh.y - sh.spread, w + sh.spread * 2, h + sh.spread * 2, rr), sh.color, sh.blur)
+            outerShadow(g, PathData().rrect(sh.x - sh.spread, sh.y - sh.spread, w + sh.spread * 2, h + sh.spread * 2, rr), shape, sh)
         }
         val skipBg = isRoot || (rootBgFromBody && b.element?.isHtml("body") == true)
         if (!skipBg) {
@@ -787,6 +819,23 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         return m
     }
 
+    /**
+     * The legacy `clip: rect(top, right, bottom, left)` of an absolutely positioned box, as x, y, w, h in its border box: sites hide
+     * text for screen readers only with `position: absolute; clip: rect(0 0 0 0)` (NYT's "Skip to content" showed as "SK" without it).
+     * `auto` is the box's own edge. Null if it doesn't apply (not absolute or fixed, or not a rect()).
+     */
+    private fun legacyClip(b: Box): DoubleArray? {
+        if (b.style.position != "absolute" && b.style.position != "fixed") return null
+        val v = b.style.clip.trim()
+        if (!v.startsWith("rect(") || !v.endsWith(")")) return null
+        val parts = v.substring(5, v.length - 1).split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size != 4) return null
+        val u = UnitCtx(b.style.fontSize, 16.0, opts.viewportW, opts.viewportH)
+        fun len(t: String, auto: Double) = if (t == "auto") auto else LenParser.parse(t, u)?.resolve(0.0) ?: auto
+        val top = len(parts[0], 0.0); val right = len(parts[1], b.w); val bottom = len(parts[2], b.h); val left = len(parts[3], 0.0)
+        return doubleArrayOf(left, top, max(0.0, right - left), max(0.0, bottom - top))
+    }
+
     private fun clipPathFor(b: Box): PathData? {
         val v = b.style.clipPath.trim()
         val w = b.w; val h = b.h
@@ -826,16 +875,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
             }
             ReplacedKind.SVG -> { g.save(); g.clipRect(cx, cy, cw, ch); SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, e!!, cx, cy, cw, ch); g.restore() }
             ReplacedKind.CANVAS -> { val c = host.canvas(e!!); if (c != null) { val sz = g.imageSize(c) ?: return; g.drawImage(c, 0.0, 0.0, sz.first, sz.second, cx, cy, cw, ch) } }
-            ReplacedKind.VIDEO -> {
-                val poster = e?.getAttribute("poster")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }
-                val psz = poster?.let { g.imageSize(it) }   // null for a Gfx that cannot size images (hit testing) or a handle it does not know
-                if (poster != null && psz != null) { val sz = psz; drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) } }
-                else g.fillRect(cx, cy, cw, ch, Color.BLACK)
-                val tri = PathData().moveTo(cx + cw / 2 - 12, cy + ch / 2 - 15).lineTo(cx + cw / 2 + 16, cy + ch / 2).lineTo(cx + cw / 2 - 12, cy + ch / 2 + 15).close()
-                g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
-            }
-            ReplacedKind.AUDIO -> { g.fillPath(PathData().rrect(cx, cy, cw, ch, DoubleArray(8) { ch / 2 }), Paint.Solid(0xFFF1F3F4.toInt())); g.fillPath(PathData().moveTo(cx + 20, cy + ch / 2 - 7).lineTo(cx + 32, cy + ch / 2).lineTo(cx + 20, cy + ch / 2 + 7).close(), Paint.Solid(Color.BLACK)) }
-            ReplacedKind.IFRAME, ReplacedKind.OBJECT -> { g.save(); g.clipRect(cx, cy, cw, ch); g.translate(cx, cy); if (e != null) host.paintFrame(e, g, cw, ch); g.restore() }
+            ReplacedKind.VIDEO -> paintVideo(g, r, cx, cy, cw, ch)
+            ReplacedKind.AUDIO -> paintAudio(g, r, cx, cy, cw, ch)
+            ReplacedKind.IFRAME, ReplacedKind.OBJECT -> paintFrameBox(g, r)
             ReplacedKind.INPUT -> paintInput(g, r)
             ReplacedKind.TEXTAREA -> paintTextArea(g, r)
             ReplacedKind.SELECT -> paintSelect(g, r)
@@ -848,6 +890,116 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 g.fillPath(PathData().rrect(cx, cy, cw, ch, rad), Paint.Solid(0xFFE6E6E6.toInt()))
                 if (frac > 0) { g.save(); g.clipPath(PathData().rrect(cx, cy, cw, ch, rad)); g.fillRect(cx, cy, cw * frac, ch, if (r.kind == ReplacedKind.METER) 0xFF2EA043.toInt() else (s.accentColor ?: 0xFF1A73E8.toInt())); g.restore() }
             }
+        }
+    }
+
+    /** An iframe's (or object's) document, clipped to the content box, with the origin at its corner; hit testing goes through here too. */
+    private fun paintFrameBox(g: Gfx, r: ReplacedBox) {
+        val e = r.element ?: return
+        val cx = r.bl + r.pl; val cy = r.bt + r.pt
+        g.save(); g.clipRect(cx, cy, r.contentW, r.contentH); g.translate(cx, cy)
+        host.paintFrame(e, g, r.contentW, r.contentH, opts)
+        g.restore()
+    }
+
+
+    // ------------------------------------------------------------------ <video> and <audio>
+    private val controlFont = FontSpec(listOf("sans-serif"), 12.0, 400, false)
+
+    /** Hit areas of the native controls, on top of the element's own box (the hit test turns the one under the point into a MediaHit). */
+    private fun controlHits(g: Gfx, r: ReplacedBox, cx: Double, cy: Double, cw: Double, ch: Double) {
+        val e = r.element ?: return
+        if (!e.hasAttribute("controls")) return
+        val audio = r.kind == ReplacedKind.AUDIO
+        val l = app.palladium.engine.media.MediaControls.layout(cw, ch, audio)
+        val K = app.palladium.engine.media.MediaControls.Kind.values()
+        fun area(rc: app.palladium.engine.media.MediaControls.Rect, k: app.palladium.engine.media.MediaControls.Kind, seek: Boolean = false) =
+            g.hitArea(cx + rc.x, cy + rc.y, rc.w, rc.h, app.palladium.engine.media.MediaControlTarget(e, k, if (seek) cx + rc.x else 0.0, if (seek) rc.w else 1.0))
+        if (!audio) g.hitArea(cx, cy, cw, ch - l.bar.h, app.palladium.engine.media.MediaControlTarget(e, K[0]))
+        g.hitArea(cx + l.bar.x, cy + l.bar.y, l.bar.w, l.bar.h, app.palladium.engine.media.MediaControlTarget(e, K[0]))
+        area(l.play, K[1]); area(l.seek, K[2], seek = true); l.mute?.let { area(it, K[3]) }
+    }
+
+    private fun paintVideo(g: Gfx, r: ReplacedBox, cx: Double, cy: Double, cw: Double, ch: Double) {
+        val e = r.element
+        val st = if (e != null) host.media(e, true) else null
+        val frame = st?.frame()
+        g.save(); g.clipRect(cx, cy, cw, ch)
+        if (frame != null && frame.width > 0 && frame.height > 0) {
+            g.fillRect(cx, cy, cw, ch, Color.BLACK)
+            val sz = frame.width.toDouble() to frame.height.toDouble()
+            drawObjectFit(g, r, sz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(frame.handle, 0.0, 0.0, sz.first, sz.second, dx, dy, dw, dh) }
+        } else {
+            val poster = e?.getAttribute("poster")?.let { host.image(UrlUtil.resolve(tree.doc.url, it)) }
+            val psz = poster?.let { g.imageSize(it) }   // null for a Gfx that cannot size images (hit testing) or a handle it does not know
+            if (poster != null && psz != null) { g.fillRect(cx, cy, cw, ch, Color.BLACK); drawObjectFit(g, r, psz, cx, cy, cw, ch) { dx, dy, dw, dh -> g.drawImage(poster, 0.0, 0.0, psz.first, psz.second, dx, dy, dw, dh) } }
+            else g.fillRect(cx, cy, cw, ch, Color.BLACK)
+        }
+        val controls = e != null && e.hasAttribute("controls")
+        if (st == null) {
+            // no player on this platform: the old look, a play button that does nothing
+            val tri = PathData().moveTo(cx + cw / 2 - 12, cy + ch / 2 - 15).lineTo(cx + cw / 2 + 16, cy + ch / 2).lineTo(cx + cw / 2 - 12, cy + ch / 2 + 15).close()
+            g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
+        } else {
+            if (st.errorCode != 0 && frame == null) {
+                val msg = "This video can't be played"
+                g.drawText(msg, cx + (cw - measurer.width(msg, controlFont)) / 2, cy + ch / 2, controlFont, Color.WHITE)
+            } else if (controls && st.paused && frame == null || controls && st.paused && st.currentTime == 0.0) {
+                val tri = PathData().moveTo(cx + cw / 2 - 10, cy + ch / 2 - 14).lineTo(cx + cw / 2 + 16, cy + ch / 2).lineTo(cx + cw / 2 - 10, cy + ch / 2 + 14).close()
+                g.fillPath(PathData().ellipse(cx + cw / 2, cy + ch / 2, 28.0, 28.0), Paint.Solid(0x99000000.toInt())); g.fillPath(tri, Paint.Solid(Color.WHITE))
+            }
+            if (controls) drawControls(g, r, st, cx, cy, cw, ch, audio = false)
+        }
+        g.restore()
+        if (controls && st != null) controlHits(g, r, cx, cy, cw, ch)
+    }
+
+    private fun paintAudio(g: Gfx, r: ReplacedBox, cx: Double, cy: Double, cw: Double, ch: Double) {
+        val e = r.element
+        val st = if (e != null) host.media(e, true) else null
+        if (st == null) {
+            g.fillPath(PathData().rrect(cx, cy, cw, ch, DoubleArray(8) { ch / 2 }), Paint.Solid(0xFFF1F3F4.toInt())); g.fillPath(PathData().moveTo(cx + 20, cy + ch / 2 - 7).lineTo(cx + 32, cy + ch / 2).lineTo(cx + 20, cy + ch / 2 + 7).close(), Paint.Solid(Color.BLACK))
+            return
+        }
+        g.save(); g.clipPath(PathData().rrect(cx, cy, cw, ch, DoubleArray(8) { ch / 2 }))
+        g.fillRect(cx, cy, cw, ch, 0xFFF1F3F4.toInt())
+        drawControls(g, r, st, cx, cy, cw, ch, audio = true)
+        g.restore()
+        controlHits(g, r, cx, cy, cw, ch)
+    }
+
+    private fun drawControls(g: Gfx, r: ReplacedBox, st: app.palladium.engine.media.MediaElementState, cx: Double, cy: Double, cw: Double, ch: Double, audio: Boolean) {
+        val l = app.palladium.engine.media.MediaControls.layout(cw, ch, audio, st.duration.let { it.isFinite() && it >= 3600 })
+        val fg = if (audio) 0xFF202124.toInt() else Color.WHITE
+        fun withAlpha(c: Int, a: Double) = (c and 0xFFFFFF) or ((((c ushr 24) and 0xFF) * a).toInt().coerceIn(0, 255) shl 24)
+        if (!audio) {
+            val barTop = cy + l.bar.y - 16
+            g.fillPath(PathData().rect(cx, barTop, cw, ch - (barTop - cy)), Paint.Linear(0.0, barTop, 0.0, barTop + ch - (barTop - cy), doubleArrayOf(0.0, 1.0), intArrayOf(0x00000000, 0xB3000000.toInt()), false))
+        }
+        // play / pause
+        val px = cx + l.play.x; val py = cy + l.play.y
+        if (st.paused) g.fillPath(PathData().moveTo(px + 6, py + 3).lineTo(px + 20, py + 12).lineTo(px + 6, py + 21).close(), Paint.Solid(fg))
+        else { g.fillRect(px + 5, py + 3, 5.0, 18.0, fg); g.fillRect(px + 14, py + 3, 5.0, 18.0, fg) }
+        val dur = st.duration; val cur = st.currentTime
+        l.time?.let { t -> val text = app.palladium.engine.media.MediaControls.format(cur) + " / " + app.palladium.engine.media.MediaControls.format(dur); g.drawText(text, cx + t.x, cy + t.y + 17, controlFont, fg) }
+        // seek bar: buffered, played, thumb
+        val sx = cx + l.seek.x; val sy = cy + l.seek.y + l.seek.h / 2; val sw = l.seek.w
+        if (sw > 12) {
+            g.fillPath(PathData().rrect(sx, sy - 2, sw, 4.0, DoubleArray(8) { 2.0 }), Paint.Solid(withAlpha(fg, 0.3)))
+            if (dur.isFinite() && dur > 0) {
+                val b = st.buffered().lastOrNull { cur >= it[0] - 0.5 && cur <= it[1] + 0.5 }?.get(1) ?: 0.0
+                if (b > 0) g.fillPath(PathData().rrect(sx, sy - 2, sw * (b / dur).coerceIn(0.0, 1.0), 4.0, DoubleArray(8) { 2.0 }), Paint.Solid(withAlpha(fg, 0.5)))
+                val f = (cur / dur).coerceIn(0.0, 1.0)
+                g.fillPath(PathData().rrect(sx, sy - 2, sw * f, 4.0, DoubleArray(8) { 2.0 }), Paint.Solid(fg))
+                g.fillPath(PathData().ellipse(sx + sw * f, sy, 6.0, 6.0), Paint.Solid(fg))
+            }
+        }
+        // mute: a speaker, with waves or a slash
+        l.mute?.let { m ->
+            val mx = cx + m.x; val my = cy + m.y
+            g.fillPath(PathData().moveTo(mx + 4, my + 9).lineTo(mx + 8, my + 9).lineTo(mx + 13, my + 5).lineTo(mx + 13, my + 19).lineTo(mx + 8, my + 15).lineTo(mx + 4, my + 15).close(), Paint.Solid(fg))
+            if (st.muted || st.volume == 0.0) g.strokePath(PathData().moveTo(mx + 16, my + 8).lineTo(mx + 22, my + 16).moveTo(mx + 22, my + 8).lineTo(mx + 16, my + 16), Paint.Solid(fg), Stroke(2.0, "round"))
+            else g.strokePath(PathData().moveTo(mx + 16, my + 8).quadTo(mx + 20, my + 12, mx + 16, my + 16).moveTo(mx + 18, my + 5).quadTo(mx + 25, my + 12, mx + 18, my + 19), Paint.Solid(fg), Stroke(1.8, "round"))
         }
     }
 

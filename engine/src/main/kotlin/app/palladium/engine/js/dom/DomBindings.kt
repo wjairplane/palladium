@@ -8,6 +8,7 @@ import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.DocumentFragment
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
+import app.palladium.engine.dom.ShadowRoot
 import app.palladium.engine.dom.Text
 import app.palladium.engine.html.Html
 import app.palladium.engine.layout.UrlUtil
@@ -27,7 +28,7 @@ object DomBindings {
     private fun esc(s: String, attr: Boolean) = s.replace("&", "&amp;").replace("\u00a0", "&nbsp;").let { if (attr) it.replace("\"", "&quot;") else it.replace("<", "&lt;").replace(">", "&gt;") }
 
     fun serialize(n: Node): String = StringBuilder().also { write(n, it) }.toString()
-    fun serializeChildren(n: Node): String = StringBuilder().also { sb -> n.children.forEach { write(it, sb) } }.toString()
+    fun serializeChildren(n: Node): String = StringBuilder().also { sb -> ((n as? Element)?.templateContent ?: n).children.forEach { write(it, sb) } }.toString()
     private fun write(n: Node, sb: StringBuilder) {
         when (n) {
             is Text -> sb.append(if ((n.parent as? Element)?.localName in RAW) n.data else esc(n.data, false))
@@ -36,7 +37,7 @@ object DomBindings {
                 sb.append('<').append(n.localName)
                 for ((k, v) in n.attrs) sb.append(' ').append(k).append("=\"").append(esc(v, true)).append('"')
                 sb.append('>')
-                if (n.localName !in VOID) { n.children.forEach { write(it, sb) }; sb.append("</").append(n.localName).append('>') }
+                if (n.localName !in VOID) { (n.templateContent ?: n).children.forEach { write(it, sb) }; sb.append("</").append(n.localName).append('>') }
             }
             else -> n.children.forEach { write(it, sb) }
         }
@@ -55,8 +56,14 @@ object DomBindings {
     }
 
     class Host(val hub: EventHub, val wrap: (Node?) -> Any?, val layout: ScriptLayout = NoLayout) {
+        /** Inside a frame: the frame's WindowProxy (what `window`, `self` and `document.defaultView` give). */
+        @JvmField var windowSelf: (() -> Any?)? = null
         var readyState = "loading"; var currentScript: Element? = null
         var log: (String) -> Unit = {}
+        /** A script submitted a form / clicked a control whose default action the tab performs (see Page.onSubmit, onActivate). */
+        var submitForm: (Element, Element?) -> Unit = { _, _ -> }
+        var activate: (Element) -> Unit = {}
+        var docUrl: () -> String = { "about:blank" }
         /** document.write from a parser script inserted these `<script>`s (already in the tree, marked started): the runner runs them next. */
         var onWrite: (List<Element>) -> Unit = {}
         /** The CSSStyleSheet object of a `<style>` or `<link rel=stylesheet>` (see ElementApis). */
@@ -65,6 +72,10 @@ object DomBindings {
         val geo = GeoCache(layout)
         var rects: DomRects? = null
         var images: ImageApi = NoImages
+        /** True for a frame's document: `document.open()`/`write()`/`close()` after load replace its content (ad scripts fill the blank frame they made this way). */
+        var rewritable = false
+        /** The browsing contexts of this document's iframes (`contentWindow`, `contentDocument`); set by the page. */
+        var frames: FrameBridge? = null
     }
 
     fun install(r: Realm, doc: Document, layout: ScriptLayout = NoLayout): Host = with(r) {
@@ -72,11 +83,13 @@ object DomBindings {
         val elementProto = JSObject(nodeProto)
         val textProto = JSObject(nodeProto)
         val docProto = JSObject(nodeProto)
+        val fragProto = JSObject(nodeProto)
+        val shadowProto = JSObject(fragProto)
 
         fun wrap(n: Node?): Any? {
             if (n == null) return JSNull
             (n.userData as? NodeObj)?.let { return it }
-            val proto = when (n) { is Element -> elementProto; is Document -> docProto; else -> textProto }
+            val proto = when (n) { is Element -> elementProto; is Document -> docProto; is ShadowRoot -> shadowProto; is DocumentFragment -> fragProto; else -> textProto }
             return NodeObj(proto, n).also { n.userData = it }
         }
         fun nodeOf(v: Any?): Node = (v as? NodeObj)?.node ?: throw typeError("Argument is not a Node")
@@ -88,15 +101,17 @@ object DomBindings {
         fun selectors(q: String) = (try { CssParser.parseSelectorList(q) } catch (e: Exception) { emptyList() }).ifEmpty { throw makeException(syntaxErrorProto, "'$q' is not a valid selector") }
         fun select(root: Node, q: String): List<Element> {
             val sels = selectors(q)
-            val all = when (root) { is Element -> root.descendants(); else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
+            val all = when (root) { is Element -> root.descendants(); is DocumentFragment -> root.children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }; else -> (root as? Document)?.documentElement?.let { sequenceOf(it) + it.descendants() } ?: emptySequence() }
             return all.filter { e -> sels.any { it.matches(e) } }.toList()
         }
 
+        val ce = CustomElementsImpl(r, doc, elementProto, ::wrap)
         val hub = EventHub(r, ::wrap)
         hub.install()
         hub.installTargetMethods(nodeProto)
         // Object.prototype.toString says what a node is, as on the web: Vue's reactive() leaves "HTMLElement" alone but wraps a plain "Object" in a Proxy (which getComputedStyle then refuses)
-        getter(nodeProto, symToStringTag) { t, _, _ -> when (val n = (t as? NodeObj)?.node) { is Element -> if (n.namespace == Element.HTML_NS) "HTMLElement" else if (n.namespace == Element.SVG_NS) "SVGElement" else "Element"; is Text -> "Text"; is Comment -> "Comment"; is Document -> "HTMLDocument"; is DocumentFragment -> "DocumentFragment"; else -> Undefined } }
+        val tagNames = HashMap<String, String>()   // img -> HTMLImageElement, filled below with the interface list
+        getter(nodeProto, symToStringTag) { t, _, _ -> when (val n = (t as? NodeObj)?.node) { is Element -> if (n.namespace == Element.HTML_NS) (tagNames[n.localName] ?: "HTMLElement") else if (n.namespace == Element.SVG_NS) "SVGElement" else "Element"; is Text -> "Text"; is Comment -> "Comment"; is Document -> "HTMLDocument"; is DocumentFragment -> "DocumentFragment"; else -> Undefined } }
         val host = Host(hub, ::wrap, layout)
         ElementApis.install(r, elementProto, { wrap(it) as JSObject }, hub, host)
 
@@ -128,8 +143,24 @@ object DomBindings {
         method(nodeProto, "appendChild", 1) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), null); a.arg(0) }
         method(nodeProto, "removeChild", 1) { t, a, _ -> self(t).removeChild(nodeOf(a.arg(0))); a.arg(0) }
         method(nodeProto, "insertBefore", 2) { t, a, _ -> insert(self(t), nodeOf(a.arg(0)), if (JS.isNullish(a.arg(1))) null else nodeOf(a.arg(1))); a.arg(0) }
-        method(nodeProto, "replaceChild", 2) { t, a, _ -> val old = nodeOf(a.arg(1)); doc.batch { insert(self(t), nodeOf(a.arg(0)), old); self(t).removeChild(old) }; a.arg(1) }
+        // the old child goes first, then the new one is inserted where it was (the DOM's order: custom element reactions see it that way)
+        method(nodeProto, "replaceChild", 2) { t, a, _ ->
+            val old = nodeOf(a.arg(1)); val n = nodeOf(a.arg(0)); var ref = old.nextSibling; if (ref === n) ref = n.nextSibling
+            doc.batch { self(t).removeChild(old); insert(self(t), n, ref) }; a.arg(1)
+        }
         method(nodeProto, "contains", 1) { t, a, _ -> self(t).contains(a.arg(0).let { if (JS.isNullish(it)) null else nodeOf(it) }) }
+        // Node.compareDocumentPosition (DOM Standard): a bit mask of where `other` is relative to this node
+        method(nodeProto, "compareDocumentPosition", 1) { t, a, _ ->
+            val me = self(t); val o = a.arg(0).let { if (JS.isNullish(it)) throw typeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.") else nodeOf(it) }
+            if (me === o) return@method 0.0
+            fun chain(n: Node): List<Node> { val l = ArrayList<Node>(); var c: Node? = n; while (c != null) { l.add(c); c = c.parent }; l.reverse(); return l }
+            val a1 = chain(me); val b1 = chain(o)
+            if (a1[0] !== b1[0]) return@method (1 or 32 or (if (System.identityHashCode(a1[0]) < System.identityHashCode(b1[0])) 4 else 2)).toDouble()   // disconnected: a consistent but arbitrary order
+            var i = 0; while (i < a1.size && i < b1.size && a1[i] === b1[i]) i++
+            if (i == b1.size) return@method (8 or 2).toDouble()   // other is an ancestor: it contains this and precedes it
+            if (i == a1.size) return@method (16 or 4).toDouble()  // other is a descendant
+            (if (b1[i].indexIn(b1[i - 1]) < a1[i].indexIn(a1[i - 1])) 2 else 4).toDouble()
+        }
         method(nodeProto, "isSameNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && nodeOf(it) === self(t) } }
         // structural equality (DOM spec "equals"): same type and name, same data or attributes (any order), pairwise-equal children
         fun equalNodes(x: Node, y: Node): Boolean {
@@ -142,7 +173,8 @@ object DomBindings {
         }
         method(nodeProto, "isEqualNode", 1) { t, a, _ -> a.arg(0).let { !JS.isNullish(it) && equalNodes(self(t), nodeOf(it)) } }
         method(nodeProto, "hasChildNodes", 0) { t, _, _ -> self(t).children.isNotEmpty() }
-        method(nodeProto, "cloneNode", 1) { t, a, _ -> wrap(self(t).cloneNode(JS.toBoolean(a.arg(0)))) }
+        method(nodeProto, "cloneNode", 1) { t, a, _ -> val c = self(t).cloneNode(JS.toBoolean(a.arg(0))); ce.upgradeTree(c); wrap(c) }
+        getter(nodeProto, "isConnected") { t, _, _ -> self(t).isConnected }
 
         // ---- CharacterData (Text, Comment): what clocks and counters write to; each change bumps the document version (redraw)
         fun dataOf(n: Node): String? = when (n) { is Text -> n.data; is Comment -> n.data; else -> null }
@@ -301,8 +333,8 @@ object DomBindings {
         // width/height: the attribute if it has one, else the image's own size; set, they write the attribute
         for (dim in listOf("width", "height")) accessor(elementProto, dim, { t, _, _ ->
             val e = el(t)
-            if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
-        }) { t, a, _ -> val e = el(t); if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
+            if (e.isHtml("iframe", "frame", "embed", "object", "canvas")) (e.getAttribute(dim) ?: "") else if (!e.isHtml("img", "video")) Undefined else (e.getAttribute(dim)?.let { Scan.leadingNumber(it)?.toDoubleOrNull() } ?: if (e.isHtml("video")) 0.0 else host.images.natural(e).let { if (dim == "width") it.first else it.second }).let { Math.floor(it) }
+        }) { t, a, _ -> val e = el(t); if (e.isHtml("iframe", "frame", "embed", "object", "canvas")) e.setAttribute(dim, str(a.arg(0))) else if (e.isHtml("img", "video")) e.setAttribute(dim, JS.toNumber(a.arg(0)).let { if (it.isNaN() || it < 0) 0 else it.toLong() }.toString()) else (t as JSObject).defineData(dim, a.arg(0), PWEC); Undefined }
         val typed = setOf("script", "link", "style", "source", "ol", "a", "embed", "object")
         accessor(elementProto, "type", { t, _, _ ->
             val e = el(t)
@@ -321,25 +353,78 @@ object DomBindings {
             if (v is String && v.lowercase() == "until-found") e.setAttribute("hidden", "until-found") else if (JS.toBoolean(v)) e.setAttribute("hidden", "") else e.removeAttribute("hidden")
             Undefined
         }
+        // <dialog>: `open` reflects the attribute; show() and showModal() open it (a modal one is fixed and centred by the UA sheet), close() shuts it and fires `close`
+        fun dlg(t: Any?): Element = el(t).takeIf { it.isHtml("dialog") } ?: throw typeError("Illegal invocation")
+        accessor(elementProto, "open", { t, _, _ -> el(t).let { e -> if (e.isHtml("dialog", "details")) e.hasAttribute("open") else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("dialog", "details")) { if (JS.toBoolean(a.arg(0))) e.setAttribute("open", "") else e.removeAttribute("open") } else (t as JSObject).defineData("open", a.arg(0), PWEC) }; Undefined
+        }
+        method(elementProto, "show", 0) { t, _, _ -> dlg(t).setAttribute("open", ""); Undefined }
+        method(elementProto, "showModal", 0) { t, _, _ ->
+            val e = dlg(t); if (e.hasAttribute("open")) throw domError("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute.", "InvalidStateError")
+            if (!e.isConnected) throw domError("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a document.", "InvalidStateError")
+            e.setAttribute("data-pd-modal", ""); e.setAttribute("open", ""); Undefined
+        }
+        method(elementProto, "close", 0) { t, a, _ ->
+            val e = dlg(t)
+            if (e.hasAttribute("open")) {
+                if (a.arg(0) !== Undefined) (t as JSObject).defineData("returnValue", str(a.arg(0)), PWEC)
+                e.removeAttribute("open"); e.removeAttribute("data-pd-modal")
+                hub.dispatch(wrap(e) as JSObject, hub.create("close", false, false))
+            }
+            Undefined
+        }
+        // element.attributes: an array of Attr-like objects (name, value, ...) with length, item and getNamedItem; a snapshot, not a live NamedNodeMap
+        val attrProto = JSObject(objectProto)
+        class AttrObj(val owner: Element, val key: String) : JSObject(attrProto)
+        fun attr(t: Any?) = t as? AttrObj ?: throw typeError("Illegal invocation")
+        for (n in listOf("name", "localName", "nodeName")) getter(attrProto, n) { t, _, _ -> attr(t).key }
+        accessor(attrProto, "value", { t, _, _ -> attr(t).owner.getAttribute(attr(t).key) ?: "" }) { t, a, _ -> attr(t).owner.setAttribute(attr(t).key, str(a.arg(0))); Undefined }
+        accessor(attrProto, "nodeValue", { t, _, _ -> attr(t).owner.getAttribute(attr(t).key) ?: "" }) { t, a, _ -> attr(t).owner.setAttribute(attr(t).key, str(a.arg(0))); Undefined }
+        getter(attrProto, "ownerElement") { t, _, _ -> wrap(attr(t).owner) }
+        getter(attrProto, "namespaceURI") { _, _, _ -> JSNull }
+        getter(attrProto, "prefix") { _, _, _ -> JSNull }
+        getter(attrProto, "specified") { _, _, _ -> true }
+        attrProto.defineData(symToStringTag, "Attr", PC)
+        val itemFn = native("item", 1) { t, a, _ -> (t as? JSArray)?.getIndex(JS.toNumber(a.arg(0)).toInt()) ?: JSNull }
+        val namedFn = native("getNamedItem", 1) { t, a, _ -> val k = str(a.arg(0)).lowercase(); (t as? JSArray)?.let { arr -> (0 until arr.length.toInt()).map { arr.getIndex(it) }.firstOrNull { (it as? AttrObj)?.key == k } } ?: JSNull }
+        getter(elementProto, "attributes") { t, _, _ ->
+            val e = el(t)
+            newArray(e.attrs.keys.map { AttrObj(e, it) }).also { it.defineData("item", itemFn, PWC); it.defineData("getNamedItem", namedFn, PWC) }
+        }
+        reflect("httpEquiv", setOf("meta"), "http-equiv")
         method(elementProto, "getAttribute", 1) { t, a, _ -> el(t).getAttribute(str(a.arg(0))) ?: JSNull }
         method(elementProto, "setAttribute", 2) { t, a, _ -> el(t).setAttribute(str(a.arg(0)), str(a.arg(1))); Undefined }
         method(elementProto, "removeAttribute", 1) { t, a, _ -> el(t).removeAttribute(str(a.arg(0))); Undefined }
         method(elementProto, "hasAttribute", 1) { t, a, _ -> el(t).hasAttribute(str(a.arg(0))) }
+        method(elementProto, "hasAttributes", 0) { t, _, _ -> el(t).attrs.isNotEmpty() }
+        method(elementProto, "toggleAttribute", 1) { t, a, _ ->
+            val e = el(t); val n = str(a.arg(0)); val has = e.hasAttribute(n)
+            val want = if (a.arg(1) === Undefined) !has else JS.toBoolean(a.arg(1))
+            if (want && !has) e.setAttribute(n, "") else if (!want && has) e.removeAttribute(n)
+            want
+        }
+        // the namespaced forms treat the local name as the attribute's name (no attribute here lives in a namespace)
+        method(elementProto, "getAttributeNS", 2) { t, a, _ -> el(t).getAttribute(str(a.arg(1)).substringAfter(':')) ?: JSNull }
+        method(elementProto, "setAttributeNS", 3) { t, a, _ -> el(t).setAttribute(str(a.arg(1)), str(a.arg(2))); Undefined }
+        method(elementProto, "removeAttributeNS", 2) { t, a, _ -> el(t).removeAttribute(str(a.arg(1)).substringAfter(':')); Undefined }
+        method(elementProto, "hasAttributeNS", 2) { t, a, _ -> el(t).hasAttribute(str(a.arg(1)).substringAfter(':')) }
         method(elementProto, "getAttributeNames", 0) { t, _, _ -> newArray(el(t).attrs.keys.toList()) }
         accessor(elementProto, "innerHTML", { t, _, _ -> serializeChildren(el(t)) }) { t, a, _ ->
             val e = el(t)
-            e.children.toList().forEach { e.removeChild(it) }
+            val tgt: Node = e.templateContent ?: e   // a template's innerHTML is its content's
+            tgt.children.toList().forEach { tgt.removeChild(it) }
             val src = str(a.arg(0))
             // the fragment is parsed for the element's own kind: a script's, style's or noscript's content is text, not markup (`<` in code), a textarea's or title's text has character references
             if (e.namespace == Element.HTML_NS && e.localName in RAW_TEXT_CONTEXTS) { if (src.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(src)) }
             else if (e.namespace == Element.HTML_NS && (e.localName == "textarea" || e.localName == "title")) Html.rcdataText(src, e.localName).let { if (it.isNotEmpty()) e.appendChild((e.document ?: doc).createTextNode(it)) }
-            else Html.fragment(src).forEach { e.appendChild(it) }
+            else { val nodes = if (e.templateContent != null || e.isHtml("tr", "tbody", "thead", "tfoot", "table", "colgroup")) Html.templateFragment(src) else Html.fragment(src); (e.document ?: doc).batch { nodes.forEach { tgt.appendChild(it) } } }
             Undefined
         }
         accessor(elementProto, "outerHTML", { t, _, _ -> serialize(el(t)) }) { t, a, _ ->
             val e = el(t); val p = e.parent ?: return@accessor Undefined
-            Html.fragment(str(a.arg(0))).forEach { p.insertBefore(it, e) }
-            p.removeChild(e); Undefined
+            val nodes = Html.fragment(str(a.arg(0)))
+            val ref = e.nextSibling
+            doc.batch { p.removeChild(e); nodes.forEach { p.insertBefore(it, ref) } }; Undefined
         }
         // innerText: read as the text content (no rendering-aware whitespace); written, line breaks become <br>
         accessor(elementProto, "innerText", { t, _, _ -> el(t).textContent }) { t, a, _ ->
@@ -359,7 +444,7 @@ object DomBindings {
             }
             return true
         }
-        method(elementProto, "insertAdjacentHTML", 2) { t, a, _ -> insertAdjacent(el(t), a.arg(0), Html.fragment(str(a.arg(1)))); Undefined }
+        method(elementProto, "insertAdjacentHTML", 2) { t, a, _ -> val nodes = Html.fragment(str(a.arg(1))); doc.batch { insertAdjacent(el(t), a.arg(0), nodes) }; Undefined }
         method(elementProto, "insertAdjacentText", 2) { t, a, _ -> val e = el(t); insertAdjacent(e, a.arg(0), listOf((e.document ?: doc).createTextNode(str(a.arg(1))))); Undefined }
         method(elementProto, "insertAdjacentElement", 2) { t, a, _ -> val n = nodeOf(a.arg(1)) as? Element ?: throw typeError("Argument is not an Element"); if (insertAdjacent(el(t), a.arg(0), listOf(n))) a.arg(1) else JSNull }
         method(elementProto, "getElementsByClassName", 1) { t, a, _ -> val want = str(a.arg(0)).split(' ').filter { it.isNotEmpty() }; list(el(t).descendants().filter { e -> want.isNotEmpty() && want.all { it in e.classList } }.toList()) }
@@ -372,7 +457,25 @@ object DomBindings {
             while (x is Element && sels.none { it.matches(x as Element) }) x = x.parent
             wrap(x as? Element)
         }
-        method(elementProto, "remove", 0) { t, _, _ -> self(t).let { it.parent?.removeChild(it) }; Undefined }
+        method(nodeProto, "remove", 0) { t, _, _ -> self(t).let { it.parent?.removeChild(it) }; Undefined }
+
+        // ---- DocumentFragment (a ParentNode) and <template>
+        fun frag(t: Any?): DocumentFragment = self(t) as? DocumentFragment ?: throw typeError("Illegal invocation")
+        getter(fragProto, "children") { t, _, _ -> list(frag(t).children.filterIsInstance<Element>()) }
+        getter(fragProto, "childElementCount") { t, _, _ -> frag(t).children.count { it is Element }.toDouble() }
+        getter(fragProto, "firstElementChild") { t, _, _ -> wrap(frag(t).children.firstOrNull { it is Element }) }
+        getter(fragProto, "lastElementChild") { t, _, _ -> wrap(frag(t).children.lastOrNull { it is Element }) }
+        method(fragProto, "querySelector", 1) { t, a, _ -> wrap(select(frag(t), str(a.arg(0))).firstOrNull()) }
+        method(fragProto, "querySelectorAll", 1) { t, a, _ -> list(select(frag(t), str(a.arg(0)))) }
+        method(fragProto, "getElementById", 1) { t, a, _ -> val id = str(a.arg(0)); wrap(frag(t).children.asSequence().filterIsInstance<Element>().flatMap { sequenceOf(it) + it.descendants() }.firstOrNull { it.id == id }) }
+        for (n in listOf("append", "prepend")) fragProto.defineData(n, elementProto.get(n, elementProto), PWC)
+        val shadow = ShadowApis(r, doc, host, ::wrap)
+        shadow.install(nodeProto, elementProto, fragProto, shadowProto, docProto, hub, ::select, ::list)
+        doc.documentElement?.let { root -> (sequenceOf(root) + root.deepDescendants()).forEach { e -> e.shadow?.let { shadow.adopt(it) } } }   // roots made by the parser (declarative shadow DOM)
+        // template.content: the fragment the parser (and innerHTML) filled; other elements read undefined, as on the web
+        accessor(elementProto, "content", { t, _, _ -> el(t).let { e -> e.templateContent?.let { wrap(it) } ?: if (e.isHtml("meta")) e.getAttribute("content") ?: "" else Undefined } }) { t, a, _ ->
+            el(t).let { e -> if (e.isHtml("meta")) e.setAttribute("content", str(a.arg(0))) else (t as JSObject).defineData("content", a.arg(0), PWEC) }; Undefined
+        }
 
         // ---- Document
         getter(docProto, "documentElement") { t, _, _ -> wrap((self(t) as Document).documentElement) }
@@ -397,10 +500,14 @@ object DomBindings {
         getter(docProto, "compatMode") { t, _, _ -> if ((self(t) as Document).quirks) "BackCompat" else "CSS1Compat" }
         getter(docProto, "hidden") { _, _, _ -> false }
         getter(docProto, "visibilityState") { _, _, _ -> "visible" }
-        getter(docProto, "defaultView") { _, _, _ -> global }
+        getter(docProto, "defaultView") { _, _, _ -> host.windowSelf?.invoke() ?: global }
         getter(docProto, "scrollingElement") { t, _, _ -> (self(t) as Document).let { d -> wrap(if (d.quirks) d.body ?: d.documentElement else d.documentElement) } }
         GeometryApis.installDocument(r, docProto, host) { wrap(it) }
-        getter(docProto, "activeElement") { t, _, _ -> wrap((self(t) as Document).body) }
+        Traversal.install(r, docProto, ::wrap) { (it as? NodeObj)?.node }
+        Serialization.install(r, doc.url, ::wrap) { (it as? NodeObj)?.node }
+        getter(docProto, "activeElement") { t, _, _ -> val d = self(t) as Document; val f = d.focusedElement
+            val root = f?.treeRoot(); wrap(if (f != null && root === d) f else if (f != null && root is ShadowRoot && root.host.treeRoot() === d) root.host else d.body) }
+        method(docProto, "hasFocus", 0) { _, _, _ -> true }
         getter(docProto, "forms") { t, _, _ -> list(collect(self(t)) { it.isHtml("form") }) }
         getter(docProto, "images") { t, _, _ -> list(collect(self(t)) { it.isHtml("img") }) }
         getter(docProto, "links") { t, _, _ -> list(collect(self(t)) { it.isHtml("a", "area") && it.hasAttribute("href") }) }
@@ -414,8 +521,11 @@ object DomBindings {
         // Only while a parser script runs (the whole document is parsed before scripts run here, so this is the common case of
         // a script writing markup after itself): the markup goes in right after that script, and `<script>`s in it run next, as
         // parser scripts. Anywhere else it does nothing: after load it would wipe the page, and browsers ignore it from async scripts.
+        var writeBuf: StringBuilder? = null
+        fun openDoc() { writeBuf = StringBuilder(); doc.children.toList().forEach { doc.removeChild(it) }; host.readyState = "loading" }
         fun write(t: Any?, a: Array<Any?>) {
             val cs = host.currentScript
+            if ((cs == null || !cs.parserInserted || host.readyState != "loading") && host.rewritable && self(t) === doc) { if (writeBuf == null) openDoc(); writeBuf!!.append(a.joinToString("") { str(it) }); return }
             if (cs == null || !cs.parserInserted || host.readyState != "loading") { host.log("document.write ignored (only supported from a parser script while loading)"); return }
             val parent = cs.parent ?: return
             val ref = cs.nextSibling
@@ -425,6 +535,18 @@ object DomBindings {
                 parent.insertBefore(n, ref)
             }
             if (written.isNotEmpty()) host.onWrite(written)
+        }
+        method(docProto, "open", 0) { t, _, _ -> if (host.rewritable && self(t) === doc) openDoc(); t }
+        // closing parses what was written; its scripts run as the nodes go in (the page's insertion hook), in order
+        method(docProto, "close", 0) { t, _, _ ->
+            val buf = writeBuf
+            if (buf != null && self(t) === doc) {
+                writeBuf = null
+                val tmp = Html.parse(buf.toString(), doc.url)
+                doc.batch { for (c in tmp.children.toList()) { tmp.removeChild(c); doc.appendChild(c) } }
+                host.readyState = "complete"
+            }
+            Undefined
         }
         method(docProto, "write", 1) { t, a, _ -> write(t, a); Undefined }
         method(docProto, "writeln", 1) { t, a, _ -> write(t, arrayOf<Any?>(*a, "\n")); Undefined }
@@ -441,11 +563,15 @@ object DomBindings {
         method(docProto, "createEvent", 1) { _, a, _ -> hub.create("", false, false, JS.toStringSafe(a.arg(0)).removeSuffix("s").let { if (it == "Event" || it == "Events") "Event" else it }) }
         method(docProto, "getElementById", 1) { t, a, _ -> wrap((self(t) as Document).getElementById(str(a.arg(0)))) }
         method(docProto, "getElementsByTagName", 1) { t, a, _ -> list((self(t) as Document).getElementsByTagName(str(a.arg(0)))) }
-        method(docProto, "createElement", 1) { t, a, _ -> wrap((self(t) as Document).createElement(str(a.arg(0)))) }
+        method(docProto, "createElement", 1) { t, a, _ -> val d = self(t) as Document; val name = str(a.arg(0)); (if (d === doc) ce.createElement(name) else null) ?: wrap(d.createElement(name)) }
+        // the node is the page's own: there is one document, so importing is cloning and adopting is detaching
+        method(docProto, "importNode", 1) { _, a, _ -> val c = nodeOf(a.arg(0)).cloneNode(JS.toBoolean(a.arg(1))); ce.upgradeTree(c); wrap(c) }
+        method(docProto, "adoptNode", 1) { _, a, _ -> val n = nodeOf(a.arg(0)); n.parent?.removeChild(n); wrap(n) }
         // an element in a namespace (Vue and Codex build SVG icons with it); HTML names fold to lower case, others keep theirs
         method(docProto, "createElementNS", 2) { t, a, _ ->
             val d = self(t) as Document; val ns = a.arg(0).let { if (JS.isNullish(it)) Element.HTML_NS else str(it) }; val q = str(a.arg(1)).substringAfter(':')
-            wrap(if (ns == Element.HTML_NS) d.createElement(q) else Element(q, ns).also { it.document = d })
+            if (ns == Element.HTML_NS && d === doc) ce.createElement(q) ?: wrap(d.createElement(q))
+            else wrap(if (ns == Element.HTML_NS) d.createElement(q) else Element(q, ns).also { it.document = d })
         }
         method(docProto, "createTextNode", 1) { t, a, _ -> wrap((self(t) as Document).createTextNode(str(a.arg(0)))) }
         method(docProto, "querySelector", 1) { t, a, _ -> wrap(select(self(t), str(a.arg(0))).firstOrNull()) }
@@ -457,14 +583,23 @@ object DomBindings {
         for ((k, v) in listOf("ELEMENT_NODE" to 1, "ATTRIBUTE_NODE" to 2, "TEXT_NODE" to 3, "CDATA_SECTION_NODE" to 4, "PROCESSING_INSTRUCTION_NODE" to 7, "COMMENT_NODE" to 8,
                 "DOCUMENT_NODE" to 9, "DOCUMENT_TYPE_NODE" to 10, "DOCUMENT_FRAGMENT_NODE" to 11, "DOCUMENT_POSITION_DISCONNECTED" to 1, "DOCUMENT_POSITION_PRECEDING" to 2,
                 "DOCUMENT_POSITION_FOLLOWING" to 4, "DOCUMENT_POSITION_CONTAINS" to 8, "DOCUMENT_POSITION_CONTAINED_BY" to 16)) { nodeCtor.defineData(k, v.toDouble(), 0); nodeProto.defineData(k, v.toDouble(), 0) }
-        for (n in listOf("Element", "HTMLElement")) ctor(n, 0, elementProto, illegal)
+        ce.install()   // Element, HTMLElement (constructible by custom element classes), customElements
         // specific element interfaces share that prototype; `instanceof` checks the tag (React: `x instanceof win.HTMLIFrameElement`)
         for ((n, tags) in listOf("HTMLIFrameElement" to setOf("iframe"), "HTMLInputElement" to setOf("input"), "HTMLAnchorElement" to setOf("a"), "HTMLDivElement" to setOf("div"),
                 "HTMLImageElement" to setOf("img"), "HTMLScriptElement" to setOf("script"), "HTMLFormElement" to setOf("form"), "HTMLButtonElement" to setOf("button"),
                 "HTMLSelectElement" to setOf("select"), "HTMLTextAreaElement" to setOf("textarea"), "HTMLLinkElement" to setOf("link"), "HTMLStyleElement" to setOf("style"),
                 "HTMLCanvasElement" to setOf("canvas"), "HTMLVideoElement" to setOf("video"), "HTMLAudioElement" to setOf("audio"), "HTMLMediaElement" to setOf("video", "audio"),
                 "HTMLSpanElement" to setOf("span"), "HTMLBodyElement" to setOf("body"), "HTMLTemplateElement" to setOf("template"), "HTMLOptionElement" to setOf("option"),
-                "HTMLLabelElement" to setOf("label"), "HTMLParagraphElement" to setOf("p"), "HTMLHeadingElement" to setOf("h1", "h2", "h3", "h4", "h5", "h6"))) {
+                "HTMLLabelElement" to setOf("label"), "HTMLParagraphElement" to setOf("p"), "HTMLHeadingElement" to setOf("h1", "h2", "h3", "h4", "h5", "h6"),
+                "HTMLMetaElement" to setOf("meta"), "HTMLHeadElement" to setOf("head"), "HTMLHtmlElement" to setOf("html"), "HTMLTitleElement" to setOf("title"), "HTMLBaseElement" to setOf("base"),
+                "HTMLUListElement" to setOf("ul"), "HTMLOListElement" to setOf("ol"), "HTMLLIElement" to setOf("li"), "HTMLTableElement" to setOf("table"), "HTMLTableRowElement" to setOf("tr"),
+                "HTMLTableCellElement" to setOf("td", "th"), "HTMLTableSectionElement" to setOf("tbody", "thead", "tfoot"), "HTMLTableCaptionElement" to setOf("caption"), "HTMLPreElement" to setOf("pre"),
+                "HTMLBRElement" to setOf("br"), "HTMLHRElement" to setOf("hr"), "HTMLObjectElement" to setOf("object"), "HTMLEmbedElement" to setOf("embed"), "HTMLSourceElement" to setOf("source"),
+                "HTMLPictureElement" to setOf("picture"), "HTMLDialogElement" to setOf("dialog"), "HTMLDetailsElement" to setOf("details"), "HTMLSlotElement" to setOf("slot"),
+                "HTMLOptGroupElement" to setOf("optgroup"), "HTMLFieldSetElement" to setOf("fieldset"), "HTMLLegendElement" to setOf("legend"), "HTMLProgressElement" to setOf("progress"),
+                "HTMLMeterElement" to setOf("meter"), "HTMLTrackElement" to setOf("track"), "HTMLQuoteElement" to setOf("blockquote", "q"), "HTMLDataElement" to setOf("data"),
+                "HTMLTimeElement" to setOf("time"), "HTMLMapElement" to setOf("map"), "HTMLAreaElement" to setOf("area"), "HTMLOutputElement" to setOf("output"), "HTMLDataListElement" to setOf("datalist"))) {
+            for (tg in tags) tagNames.putIfAbsent(tg, n)
             val c = nativeCtor(n, 0, illegal); c.defineData("prototype", elementProto, 0)
             c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, a, _ -> ((a.arg(0) as? NodeObj)?.node as? Element)?.let { it.namespace == Element.HTML_NS && it.localName in tags } ?: false }, 0)
             global.defineData(n, c, PWC)
@@ -475,7 +610,7 @@ object DomBindings {
         // the interface exists (`x instanceof DocumentType`, `DocumentType.prototype.remove`) though no document has a doctype node here
         global.defineData("DocumentType", nativeCtor("DocumentType", 0, illegal).also { c -> c.defineData("prototype", JSObject(nodeProto), 0); c.defineData(symHasInstance, native("[Symbol.hasInstance]", 1) { _, _, _ -> false }, 0) }, PWC)
         ctor("Text", 0, textProto) { _, a, _ -> wrap(doc.createTextNode(if (a.arg(0) === Undefined) "" else str(a.arg(0)))) }
-        ctor("DocumentFragment", 0, textProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
+        ctor("DocumentFragment", 0, fragProto) { _, _, _ -> wrap(DocumentFragment().also { it.document = doc }) }
         for (n in listOf("Document", "HTMLDocument")) ctor(n, 0, docProto, illegal)
 
         global.defineData("document", wrap(doc), PWC)

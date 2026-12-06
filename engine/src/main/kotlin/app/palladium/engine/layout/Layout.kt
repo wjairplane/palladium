@@ -337,6 +337,12 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (h.hasPct) { val pp = p.parent as? BlockBox ?: return h.resolve(vh); return explicitHeightOf(pp)?.let { h.resolve(it) } }
         return h.resolve(0.0).let { if (p.style.borderBoxSizing) it - p.pt - p.pb - p.bt - p.bb else it }
     }
+    /** The definite height a percentage `height` of [box] is a percentage of (its parent's own height), or null while that is auto. */
+    internal fun definitePercentBase(box: Box): Double? {
+        if (box.isOutOfFlow) return null
+        val p = box.parent as? BlockBox ?: return null
+        return explicitHeightOf(p)
+    }
     private fun percentBaseHeight(box: Box): Double {
         if (box.isOutOfFlow) return (box.containingBlock?.let { cb -> cb.h - cb.bt - cb.bb } ?: vh)
         val p = box.parent as? BlockBox ?: return vh
@@ -663,6 +669,10 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         var w: Double? = if (wSpec is Len.Auto || wSpec is Len.Keyword) null else wSpec.resolve(cbW).let { if (s.borderBoxSizing) it - extraH else it }
         var h: Double? = if (hSpec is Len.Auto || hSpec is Len.Keyword || hSpec.hasPct && !percentHeightResolvable(r)) null else hSpec.resolve(percentBaseHeight(r)).let { if (s.borderBoxSizing) it - extraV else it }
         val ratio = s.aspectRatio ?: (if (iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
+        if (w == null && h == null && r.ratioOnly && cbW > 0.0 && s.aspectRatio == null && !inShrinkToFit(r)) {
+            // viewBox only: the ratio is known, the size is not: as wide as the containing block, as in browsers
+            w = max(0.0, cbW - r.ml - r.mr - extraH)
+        }
         if (w == null && h == null) {
             w = iw; h = ih
             if (w == null && h != null && ratio != null) w = h * ratio
@@ -685,6 +695,24 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (wSpec is Len.Auto) ww *= k }
         // auto-width replaced in a narrower container (block-level images with max-width:100% done by CSS)
         r.w = ww + extraH; r.h = hh + extraV
+        // `position: relative` on an image (reCAPTCHA's challenge tiles are one big image shifted by percentages inside a clipping box)
+        applyRelative(r, cbW)
+    }
+
+    /** True if [r] sits (at any depth) in a box whose width comes from its content: a table cell, a float, an absolutely positioned or inline-level box, a flex or grid item. */
+    private fun inShrinkToFit(r: Box): Boolean {
+        var c: Box = r
+        while (true) {
+            val p = c.parent ?: return false
+            if (p is BlockBox) {
+                val st = p.style
+                if (p.kind == Kind.TABLE_CELL || p.kind == Kind.FLEX || p.kind == Kind.GRID && c === r) return true
+                if (st.float != "none" || st.position == "absolute" || st.position == "fixed" || st.display.startsWith("inline")) return true
+                val pp = p.parent
+                if (pp is BlockBox && (pp.kind == Kind.FLEX || pp.kind == Kind.GRID)) return true
+            }
+            c = p
+        }
     }
 
     fun controlSize(r: ReplacedBox): Pair<Double, Double> {
@@ -717,6 +745,9 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     fun outerMin(b: Box): Double { resolveBox(b, 0.0); return minContentOuter(b, true) }
     fun outerMax(b: Box): Double { resolveBox(b, 0.0); return minContentOuter(b, false) }
     private fun minContentOuter(b: Box, min: Boolean): Double {
+        // padding, borders and margins must be resolved before they are read: a child measured through its parent's intrinsic size
+        // (computeIntrinsic) had not been resolved yet, so its padding was missing from the parent's width until some earlier pass had resolved it
+        resolveBox(b, 0.0)
         val s = b.style
         val extra = b.pl + b.pr + b.bl + b.br + (if (s.marginLeft.isAuto) 0.0 else s.marginLeft.resolve(0.0)) + (if (s.marginRight.isAuto) 0.0 else s.marginRight.resolve(0.0))
         val wSpec = s.width

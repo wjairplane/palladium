@@ -12,7 +12,7 @@ import kotlin.test.*
 /** `<script type=module>` scripts that need no module graph: ordering, `nomodule`, the legacy fallback, MIME and CORS, errors; against a local server. */
 @Timeout(60)
 class ModuleScriptsTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -24,7 +24,7 @@ class ModuleScriptsTest {
     }
     private val servers = ArrayList<HttpServer>()
     private val pages = ArrayList<Page>()
-    private val seen = java.util.Collections.synchronizedList(ArrayList<String>())   // "path origin=<Origin> cookie=<Cookie>" per request
+    private val seen = java.util.concurrent.CopyOnWriteArrayList<String>()   // "path origin=<Origin> cookie=<Cookie>" per request
     @AfterTest fun stop() { pages.forEach { it.shutdown() }; servers.forEach { it.stop(0) } }
 
     /** Serves /<name>.js as `log.push('<name>')`, with [type] as its Content-Type, unless [routes] has the path ([body] to type); [extra] adds response headers. */
@@ -132,31 +132,97 @@ class ModuleScriptsTest {
         assertTrue(seen.none { it.startsWith("/n1.js") }, "a nomodule script next to running modules is not even downloaded: $seen")
     }
 
-    @Test fun aModuleThatNeedsImportsIsSkippedAndTheDocumentFallsBackToNomodule() = both { live ->
-        val base = server(routes = mapOf("/imp.js" to ("import x from './x.js'; log.push('never')" to "text/javascript"), "/reexp.js" to ("export * from './x.js'" to "text/javascript"), "/tla.js" to ("await 1; log.push('never')" to "text/javascript")))
-        val p = page(base, "<script type=module src=/imp.js></script><script type=module src=/m1.js></script><script type=module src=/reexp.js></script><script type=module src=/tla.js></script>" +
-            "<script type=module>import './nothing.js'</script><script nomodule src=/n1.js></script><script nomodule>log.push('inline nomodule')</script>" + finish, live)
-        // legacy fallback: the runnable module m1 is skipped too, the nomodule scripts run in order
-        assertEquals("n1,inline nomodule", title(p), "live=$live")
-        assertTrue(logs.contains("js: module skipped (static import): $base/imp.js"), logs.toString())
-        assertTrue(logs.contains("js: module skipped (re-export): $base/reexp.js"), logs.toString())
-        assertTrue(logs.contains("js: module skipped (top-level await): $base/tla.js"), logs.toString())
-        assertTrue(logs.contains("js: module skipped (static import): inline-module#1"), logs.toString())
-        assertTrue(logs.contains("js: module skipped (legacy fallback): $base/m1.js"), logs.toString())
-        assertTrue(summary().contains("4 skipped (module imports)") && summary().contains("1 skipped (module fallback)"), summary())
+    private val js = "text/javascript"
+    private fun routes(vararg r: Pair<String, String>) = r.associate { it.first to (it.second to js as String?) }
+
+    @Test fun aModuleGraphRunsInDependencyOrderEachFileOnce() = both { live ->
+        val base = server(routes = routes(
+            "/main.js" to "import { a } from './a.js'; import { b } from './lib/b.js'; import './a.js'; log.push('main ' + a + b)",
+            "/a.js" to "import { shared } from './lib/shared.js'; log.push('a'); export const a = 'A' + shared",
+            "/lib/b.js" to "import { shared } from './shared.js'; import { a } from '../a.js'; log.push('b'); export const b = 'B' + shared + a",
+            "/lib/shared.js" to "log.push('shared'); export const shared = 'S'"))
+        val p = page(base, "<script type=module src=/main.js></script><script type=module>import { a } from './a.js'; log.push('inline ' + a)</script>" + finish, live)
+        assertEquals("shared,a,b,main ASBSAS,inline AS", title(p), "live=$live")
+        assertEquals(1, seen.count { it.startsWith("/a.js") } + 0, "one fetch per URL: $seen")
+        assertTrue(summary().contains("2 run (2 modules)") || summary().contains("(2 modules)"), summary())
+        assertTrue(summary().contains("4 module files"), summary())
     }
 
-    @Test fun withoutNomodulePagesRunTheRunnableModulesAndSkipOnlyTheOthers() = both { live ->
-        val base = server(routes = mapOf("/imp.js" to ("import x from './x.js'" to "text/javascript")))
-        val p = page(base, "<script type=module src=/imp.js></script><script type=module src=/m1.js></script>" + finish, live)
-        assertEquals("m1", title(p), "live=$live")
-        assertTrue(summary().contains("1 skipped (module imports)") && !summary().contains("fallback"), summary())
+    @Test fun importedBindingsAreLiveAcrossFilesAndCycles() = both { live ->
+        val base = server(routes = routes(
+            "/main.js" to "import { n, bump } from './c.js'; import * as ns from './c.js'; log.push(n); bump(); log.push(n + ':' + ns.n); import './x.js'",
+            "/c.js" to "export let n = 0; export function bump() { n++ }",
+            "/x.js" to "import { y, readX } from './y.js'; log.push('x ' + typeof readX + y); export const x = 'X'",
+            "/y.js" to "import { x } from './x.js'; export const y = 'Y'; export function readX() { return x }; try { x } catch (e) { log.push(e.name) }"))
+        val p = page(base, "<script type=module src=/main.js></script>" + finish, live)
+        assertEquals("ReferenceError,x functionY,0,1:1", title(p), "live=$live")
     }
 
-    @Test fun aModuleThatFailsToFetchOrParseDoesNotMakeTheDocumentLegacy() = both { live ->
-        val base = server(routes = mapOf("/bad.js" to ("let x = ;" to "text/javascript")))
-        val p = page(base, "<script type=module src=/404.js onerror=\"log.push('error event')\"></script><script type=module src=/bad.js></script><script type=module src=/m1.js></script><script nomodule src=/n1.js></script>" + finish, live)
-        assertEquals("error event,m1", title(p), "live=$live")
+    @Test fun modulesRunAfterClassicScriptsAndWithDeferScriptsInDocumentOrder() = both { live ->
+        val base = server(routes = routes(
+            "/m1.js" to "import './dep.js'; log.push('m1')", "/dep.js" to "log.push('dep')",
+            "/ma.js" to "import './dep2.js'; log.push('ma')", "/dep2.js" to "log.push('dep2')", "/d1.js" to "log.push('d1')", "/c2.js" to "log.push('c2')"))
+        val p = page(base, "<script>log.push('c1')</script><script type=module src=/m1.js></script><script defer src=/d1.js></script>" +
+            "<script type=module>import './dep.js'; log.push('mi')</script><script async type=module src=/ma.js></script><script src=/c2.js></script>" +
+            "<script>document.addEventListener('DOMContentLoaded', function () { log.push('DCL') })</script>" + finish, live)
+        assertEquals("c1,dep2,ma,c2,dep,m1,d1,mi,DCL", title(p), "live=$live")
+    }
+
+    @Test fun aFailedDependencyFailsThatModuleScriptOnlyAndTheLogSaysWhy() = both { live ->
+        val base = server(routes = routes(
+            "/missing.js" to "import './404.js'; log.push('never')", "/syn.js" to "import './bad.js'; log.push('never')", "/bad.js" to "let x = ;",
+            "/bare.js" to "import 'lodash'; log.push('never')", "/ok.js" to "log.push('ok')"))
+        val p = page(base, "<script type=module src=/missing.js onerror=\"log.push('e1')\"></script><script type=module src=/syn.js onerror=\"log.push('e2')\"></script>" +
+            "<script type=module src=/bare.js onerror=\"log.push('e3')\"></script><script type=module src=/ok.js></script>" + finish, live)
+        assertEquals("e1,e2,e3,ok", title(p), "live=$live")
+        assertTrue(logs.any { it.startsWith("js: fetch failed $base/404.js") }, logs.toString())
+        assertTrue(logs.any { it.startsWith("js error: SyntaxError") && it.contains("$base/bad.js") }, logs.toString())
+        assertTrue(logs.any { it.startsWith("js: module failed") && it.contains("lodash") }, logs.toString())
+        assertTrue(summary().contains("3 modules failed"), summary())
+    }
+
+    @Test fun aMissingExportIsASyntaxErrorAtLinkTimeAndNothingOfTheGraphRuns() = both { live ->
+        val base = server(routes = routes("/m.js" to "import { nope } from './lib.js'; log.push('never')", "/lib.js" to "log.push('lib ran'); export const yes = 1"))
+        val p = page(base, "<script>window.onerror = function (m) { log.push(String(m).slice(0, 60)) }</script><script type=module src=/m.js></script>" + finish, live)
+        assertEquals("Uncaught SyntaxError: The requested module './lib.js' does n", title(p), "live=$live")
+    }
+
+    @Test fun importMapsResolveBareSpecifiersAndScopes() = both { live ->
+        val base = server(routes = routes(
+            "/m.js" to "import { v } from 'lib'; import { w } from 'pkg/deep.js'; import { s } from './scoped/user.js'; log.push(v + w + s)",
+            "/real/lib.js" to "export const v = 'L'", "/pkg-dir/deep.js" to "export const w = 'W'",
+            "/scoped/user.js" to "import { t } from 'lib'; export const s = t", "/scoped-lib.js" to "export const t = 'T'"))
+        val p = page(base, "<script type=importmap>{\"imports\": {\"lib\": \"/real/lib.js\", \"pkg/\": \"/pkg-dir/\"}, \"scopes\": {\"/scoped/\": {\"lib\": \"/scoped-lib.js\"}}}</script>" +
+            "<script type=module src=/m.js></script>" + finish, live)
+        assertEquals("LWT", title(p), "live=$live")
+    }
+
+    @Test fun dynamicImportResolvesAgainstTheCallingScriptAndReturnsTheSameInstance() = both { live ->
+        val base = server(routes = routes(
+            "/sub/m.js" to "log.push('sub m ran'); export const v = 'subv'; export function load(n) { return import(n) }",
+            "/sub/other.js" to "export default 'other'", "/other.js" to "export default 'root other'",
+            "/boom.js" to "throw new Error('boom')", "/inc.js" to "window.count = (window.count || 0) + 1; export default window.count"))
+        val p = page(base, "<script>import('/sub/m.js').then(function (m) { log.push('classic ' + m.v); return m.load('./other.js') }).then(function (o) { log.push(o.default) });" +
+            "import('/inc.js'); import('/inc.js').then(function (m) { log.push('inc' + m.default) }); import('/boom.js').catch(function (e) { log.push('boom ' + e.message) }); import('/404.js').catch(function (e) { log.push(e.name) })</script>" +
+            "<script type=module>const m = await import('/sub/m.js'); log.push('module ' + (m === (await import('/sub/m.js'))))</script>" + finish, live)
+        val parts = title(p).split(',').toSet()
+        assertEquals(setOf("classic subv", "sub m ran", "other", "inc1", "boom boom", "TypeError", "module true"), parts, "live=$live: ${title(p)} $logs")
+    }
+
+    @Test fun topLevelAwaitHoldsBackItsDependentsButNotTheOtherScripts() = both { live ->
+        val base = server(routes = routes(
+            "/slow.js" to "log.push('slow start'); await Promise.resolve(); await null; log.push('slow end'); export const s = 'S'",
+            "/dep.js" to "import { s } from './slow.js'; log.push('dep ' + s)", "/sibling.js" to "log.push('sibling')"))
+        val p = page(base, "<script type=module src=/dep.js></script><script type=module src=/sibling.js></script>" + finish, live)
+        // awaits on resolved promises finish in the microtask checkpoint after the script, before the next script runs
+        assertEquals("slow start,slow end,dep S,sibling", title(p), "live=$live")
+    }
+
+    @Test fun modulepreloadPrefetchesTheGraph() = both { live ->
+        val base = server(routes = routes("/pre.js" to "import './pre2.js'; log.push('pre')", "/pre2.js" to "log.push('pre2')"))
+        val p = page(base, "<link rel=modulepreload href=/pre.js><script type=module src=/pre.js></script>" + finish, live)
+        assertEquals("pre2,pre", title(p))
+        assertEquals(1, seen.count { it.startsWith("/pre.js") }, seen.toString())
     }
 
     @Test fun moduleScriptsMustBeServedAsJavaScript() = both { live ->
@@ -218,12 +284,6 @@ class ModuleScriptsTest {
         val p = page(base, "<script type=module src=/loop.js></script><script type=module>log.push('after loop')</script>" + finish) { it.scriptBudgetMs = 300 }
         assertEquals("after loop", title(p))
         assertTrue(summary().contains("1 stopped by the time budget"), summary())
-    }
-
-    @Test fun dynamicImportRejectsWithATypeErrorAndLogsOneLine() = both { live ->
-        val p = page(server(), "<script type=module>import('./a.js').catch(function (e) { log.push(e.name + ': ' + e.message) }); import('./b.js').catch(function () { log.push('b') })</script>" + finish, live)
-        assertEquals("TypeError: dynamic import is not supported,b", title(p))
-        assertEquals(1, logs.count { it.startsWith("js: import() is not supported yet") }, logs.toString())
     }
 
     @Test fun domContentLoadedWaitsForModulesAndLoadForAsyncOnes() = both { live ->

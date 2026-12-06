@@ -1,0 +1,312 @@
+"https://example.com" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://example.com/" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"HTTPS://EXAMPLE.COM:443/a/b?x=1#h" => "https://example.com/a/b?x=1#h" "https:" "" "" "example.com" "example.com" "" "/a/b" "?x=1" "#h" "https://example.com" canParse=true
+"http://example.com:80/" => "http://example.com/" "http:" "" "" "example.com" "example.com" "" "/" "" "" "http://example.com" canParse=true
+"http://example.com:8080/p" => "http://example.com:8080/p" "http:" "" "" "example.com:8080" "example.com" "8080" "/p" "" "" "http://example.com:8080" canParse=true
+"https://user:pa ss@example.com/" => "https://user:pa%20ss@example.com/" "https:" "user" "pa%20ss" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://user@example.com/" => "https://user@example.com/" "https:" "user" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://:pw@example.com/" => "https://:pw@example.com/" "https:" "" "pw" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://u:p@h:1/" => "https://u:p@h:1/" "https:" "u" "p" "h:1" "h" "1" "/" "" "" "https://h:1" canParse=true
+"https://a@b@c.com/" => "https://a%40b@c.com/" "https:" "a%40b" "" "c.com" "c.com" "" "/" "" "" "https://c.com" canParse=true
+"sveltekit-internal://" => "sveltekit-internal://" "sveltekit-internal:" "" "" "" "" "" "" "" "" "null" canParse=true
+"sveltekit-internal://x/y" => "sveltekit-internal://x/y" "sveltekit-internal:" "" "" "x" "x" "" "/y" "" "" "null" canParse=true
+"sveltekit-internal:/x" => "sveltekit-internal:/x" "sveltekit-internal:" "" "" "" "" "" "/x" "" "" "null" canParse=true
+"foo://" => "foo://" "foo:" "" "" "" "" "" "" "" "" "null" canParse=true
+"foo://host" => "foo://host" "foo:" "" "" "host" "host" "" "" "" "" "null" canParse=true
+"foo://host/" => "foo://host/" "foo:" "" "" "host" "host" "" "/" "" "" "null" canParse=true
+"foo://HOST:80/Path" => "foo://HOST:80/Path" "foo:" "" "" "HOST:80" "HOST" "80" "/Path" "" "" "null" canParse=true
+"foo:/a/b" => "foo:/a/b" "foo:" "" "" "" "" "" "/a/b" "" "" "null" canParse=true
+"foo:a/b" => "foo:a/b" "foo:" "" "" "" "" "" "a/b" "" "" "null" canParse=true
+"foo:" => "foo:" "foo:" "" "" "" "" "" "" "" "" "null" canParse=true
+"blob:https://example.com/uuid-1234" => "blob:https://example.com/uuid-1234" "blob:" "" "" "" "" "" "https://example.com/uuid-1234" "" "" "https://example.com" canParse=true
+"blob:null/abc" => "blob:null/abc" "blob:" "" "" "" "" "" "null/abc" "" "" "null" canParse=true
+"blob:ftp://x.com/a" => "blob:ftp://x.com/a" "blob:" "" "" "" "" "" "ftp://x.com/a" "" "" "null" canParse=true
+"blob:" => "blob:" "blob:" "" "" "" "" "" "" "" "" "null" canParse=true
+"data:text/plain,hello world" => "data:text/plain,hello world" "data:" "" "" "" "" "" "text/plain,hello world" "" "" "null" canParse=true
+"data:text/html;base64,SGk=" => "data:text/html;base64,SGk=" "data:" "" "" "" "" "" "text/html;base64,SGk=" "" "" "null" canParse=true
+"data:," => "data:," "data:" "" "" "" "" "" "," "" "" "null" canParse=true
+"data:text/plain,a#b" => "data:text/plain,a#b" "data:" "" "" "" "" "" "text/plain,a" "" "#b" "null" canParse=true
+"about:blank" => "about:blank" "about:" "" "" "" "" "" "blank" "" "" "null" canParse=true
+"about:blank#x" => "about:blank#x" "about:" "" "" "" "" "" "blank" "" "#x" "null" canParse=true
+"about:srcdoc" => "about:srcdoc" "about:" "" "" "" "" "" "srcdoc" "" "" "null" canParse=true
+"javascript:alert(1)" => "javascript:alert(1)" "javascript:" "" "" "" "" "" "alert(1)" "" "" "null" canParse=true
+"javascript:alert(1)//a b" => "javascript:alert(1)//a b" "javascript:" "" "" "" "" "" "alert(1)//a b" "" "" "null" canParse=true
+"mailto:a@b.com?subject=x y" => "mailto:a@b.com?subject=x%20y" "mailto:" "" "" "" "" "" "a@b.com" "?subject=x%20y" "" "null" canParse=true
+"tel:+1-555" => "tel:+1-555" "tel:" "" "" "" "" "" "+1-555" "" "" "null" canParse=true
+"urn:isbn:0451450523" => "urn:isbn:0451450523" "urn:" "" "" "" "" "" "isbn:0451450523" "" "" "null" canParse=true
+"file:///etc/passwd" => "file:///etc/passwd" "file:" "" "" "" "" "" "/etc/passwd" "" "" "null" canParse=true
+"file:///C:/dir/f.txt" => "file:///C:/dir/f.txt" "file:" "" "" "" "" "" "/C:/dir/f.txt" "" "" "null" canParse=true
+"file://host/share/x" => "file://host/share/x" "file:" "" "" "host" "host" "" "/share/x" "" "" "null" canParse=true
+"file://localhost/x" => "file:///x" "file:" "" "" "" "" "" "/x" "" "" "null" canParse=true
+"file:///C|/x" => "file:///C:/x" "file:" "" "" "" "" "" "/C:/x" "" "" "null" canParse=true
+"file:" => "file:///" "file:" "" "" "" "" "" "/" "" "" "null" canParse=true
+"file:///" => "file:///" "file:" "" "" "" "" "" "/" "" "" "null" canParse=true
+"file:///a/../b" => "file:///b" "file:" "" "" "" "" "" "/b" "" "" "null" canParse=true
+"ws://example.com:80/" => "ws://example.com/" "ws:" "" "" "example.com" "example.com" "" "/" "" "" "ws://example.com" canParse=true
+"wss://example.com:443/s" => "wss://example.com/s" "wss:" "" "" "example.com" "example.com" "" "/s" "" "" "wss://example.com" canParse=true
+"ws://example.com:81/" => "ws://example.com:81/" "ws:" "" "" "example.com:81" "example.com" "81" "/" "" "" "ws://example.com:81" canParse=true
+"ftp://example.com:21/f" => "ftp://example.com/f" "ftp:" "" "" "example.com" "example.com" "" "/f" "" "" "ftp://example.com" canParse=true
+"ftp://example.com:22/f" => "ftp://example.com:22/f" "ftp:" "" "" "example.com:22" "example.com" "22" "/f" "" "" "ftp://example.com:22" canParse=true
+"https://example.com/a/./b/../c" => "https://example.com/a/c" "https:" "" "" "example.com" "example.com" "" "/a/c" "" "" "https://example.com" canParse=true
+"https://example.com/a/b/.." => "https://example.com/a/" "https:" "" "" "example.com" "example.com" "" "/a/" "" "" "https://example.com" canParse=true
+"https://example.com/a//b" => "https://example.com/a//b" "https:" "" "" "example.com" "example.com" "" "/a//b" "" "" "https://example.com" canParse=true
+"https://example.com/%2e%2E/x" => "https://example.com/x" "https:" "" "" "example.com" "example.com" "" "/x" "" "" "https://example.com" canParse=true
+"https://example.com/a b/c d" => "https://example.com/a%20b/c%20d" "https:" "" "" "example.com" "example.com" "" "/a%20b/c%20d" "" "" "https://example.com" canParse=true
+"https://example.com/ü/é" => "https://example.com/%C3%BC/%C3%A9" "https:" "" "" "example.com" "example.com" "" "/%C3%BC/%C3%A9" "" "" "https://example.com" canParse=true
+"https://example.com/a?b c#d e" => "https://example.com/a?b%20c#d%20e" "https:" "" "" "example.com" "example.com" "" "/a" "?b%20c" "#d%20e" "https://example.com" canParse=true
+"https://example.com/?q=\"x\"<y>" => "https://example.com/?q=%22x%22%3Cy%3E" "https:" "" "" "example.com" "example.com" "" "/" "?q=%22x%22%3Cy%3E" "" "https://example.com" canParse=true
+"https://example.com/?it's" => "https://example.com/?it%27s" "https:" "" "" "example.com" "example.com" "" "/" "?it%27s" "" "https://example.com" canParse=true
+"foo://example.com/?it's" => "foo://example.com/?it's" "foo:" "" "" "example.com" "example.com" "" "/" "?it's" "" "null" canParse=true
+"https://example.com/#a`b\"c<d>" => "https://example.com/#a%60b%22c%3Cd%3E" "https:" "" "" "example.com" "example.com" "" "/" "" "#a%60b%22c%3Cd%3E" "https://example.com" canParse=true
+"https://example.com/{a}|^`" => "https://example.com/%7Ba%7D|^%60" "https:" "" "" "example.com" "example.com" "" "/%7Ba%7D|^%60" "" "" "https://example.com" canParse=true
+"https://example.com\\a\\b" => "https://example.com/a/b" "https:" "" "" "example.com" "example.com" "" "/a/b" "" "" "https://example.com" canParse=true
+"https:\\\\example.com\\a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com" canParse=true
+"https:example.com" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https:/example.com" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https:///example.com" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"http://" => threw TypeError canParse=false
+"http://[::1]/" => "http://[::1]/" "http:" "" "" "[::1]" "[::1]" "" "/" "" "" "http://[::1]" canParse=true
+"http://[::1]:8080/" => "http://[::1]:8080/" "http:" "" "" "[::1]:8080" "[::1]" "8080" "/" "" "" "http://[::1]:8080" canParse=true
+"http://[2001:db8::ff00:42:8329]/" => "http://[2001:db8::ff00:42:8329]/" "http:" "" "" "[2001:db8::ff00:42:8329]" "[2001:db8::ff00:42:8329]" "" "/" "" "" "http://[2001:db8::ff00:42:8329]" canParse=true
+"http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/" => "http://[2001:db8::ff00:42:8329]/" "http:" "" "" "[2001:db8::ff00:42:8329]" "[2001:db8::ff00:42:8329]" "" "/" "" "" "http://[2001:db8::ff00:42:8329]" canParse=true
+"http://[::ffff:1.2.3.4]/" => "http://[::ffff:102:304]/" "http:" "" "" "[::ffff:102:304]" "[::ffff:102:304]" "" "/" "" "" "http://[::ffff:102:304]" canParse=true
+"http://[1:0:0:2:0:0:0:3]/" => "http://[1:0:0:2::3]/" "http:" "" "" "[1:0:0:2::3]" "[1:0:0:2::3]" "" "/" "" "" "http://[1:0:0:2::3]" canParse=true
+"http://[1::2::3]/" => threw TypeError canParse=false
+"http://[::1" => threw TypeError canParse=false
+"http://[12345::]/" => threw TypeError canParse=false
+"http://192.168.0.1/" => "http://192.168.0.1/" "http:" "" "" "192.168.0.1" "192.168.0.1" "" "/" "" "" "http://192.168.0.1" canParse=true
+"http://0x7f.1/" => "http://127.0.0.1/" "http:" "" "" "127.0.0.1" "127.0.0.1" "" "/" "" "" "http://127.0.0.1" canParse=true
+"http://0300.0250.0.1/" => "http://192.168.0.1/" "http:" "" "" "192.168.0.1" "192.168.0.1" "" "/" "" "" "http://192.168.0.1" canParse=true
+"http://2130706433/" => "http://127.0.0.1/" "http:" "" "" "127.0.0.1" "127.0.0.1" "" "/" "" "" "http://127.0.0.1" canParse=true
+"http://1.2.3/" => "http://1.2.0.3/" "http:" "" "" "1.2.0.3" "1.2.0.3" "" "/" "" "" "http://1.2.0.3" canParse=true
+"http://1.2.3.4.5/" => threw TypeError canParse=false
+"http://256.1.1.1/" => threw TypeError canParse=false
+"http://1.2.3.256/" => threw TypeError canParse=false
+"http://0x/" => "http://0.0.0.0/" "http:" "" "" "0.0.0.0" "0.0.0.0" "" "/" "" "" "http://0.0.0.0" canParse=true
+"http://1.2.3.4./" => "http://1.2.3.4/" "http:" "" "" "1.2.3.4" "1.2.3.4" "" "/" "" "" "http://1.2.3.4" canParse=true
+"http://a.1/" => threw TypeError canParse=false
+"http://a.0x1/" => threw TypeError canParse=false
+"http://EXAMPLE.com./" => "http://example.com./" "http:" "" "" "example.com." "example.com." "" "/" "" "" "http://example.com." canParse=true
+"http://exa mple.com/" => threw TypeError canParse=false
+"http://exa%41mple.com/" => "http://exaample.com/" "http:" "" "" "exaample.com" "exaample.com" "" "/" "" "" "http://exaample.com" canParse=true
+"http://a_b.com/" => "http://a_b.com/" "http:" "" "" "a_b.com" "a_b.com" "" "/" "" "" "http://a_b.com" canParse=true
+"http://a<b/" => threw TypeError canParse=false
+"http://a|b/" => threw TypeError canParse=false
+"http://%zz/" => threw TypeError canParse=false
+"http://ex%2Fample/" => threw TypeError canParse=false
+"http://ünicode.example/" => "http://xn--nicode-2ya.example/" "http:" "" "" "xn--nicode-2ya.example" "xn--nicode-2ya.example" "" "/" "" "" "http://xn--nicode-2ya.example" canParse=true
+"http://xn--nicode-2ya.example/" => "http://xn--nicode-2ya.example/" "http:" "" "" "xn--nicode-2ya.example" "xn--nicode-2ya.example" "" "/" "" "" "http://xn--nicode-2ya.example" canParse=true
+"http://例え.jp/" => "http://xn--r8jz45g.jp/" "http:" "" "" "xn--r8jz45g.jp" "xn--r8jz45g.jp" "" "/" "" "" "http://xn--r8jz45g.jp" canParse=true
+"http://Ａ.com/" => "http://a.com/" "http:" "" "" "a.com" "a.com" "" "/" "" "" "http://a.com" canParse=true
+"http://a。b/" => "http://a.b/" "http:" "" "" "a.b" "a.b" "" "/" "" "" "http://a.b" canParse=true
+"foo://exa mple/" => threw TypeError canParse=false
+"foo://EXAMPLE.com/" => "foo://EXAMPLE.com/" "foo:" "" "" "EXAMPLE.com" "EXAMPLE.com" "" "/" "" "" "null" canParse=true
+"foo://a%41b/" => "foo://a%41b/" "foo:" "" "" "a%41b" "a%41b" "" "/" "" "" "null" canParse=true
+"foo://[::1]/" => "foo://[::1]/" "foo:" "" "" "[::1]" "[::1]" "" "/" "" "" "null" canParse=true
+"foo://a<b/" => threw TypeError canParse=false
+"foo://ü/" => "foo://%C3%BC/" "foo:" "" "" "%C3%BC" "%C3%BC" "" "/" "" "" "null" canParse=true
+"https://example.com:99999/" => threw TypeError canParse=false
+"https://example.com:65535/" => "https://example.com:65535/" "https:" "" "" "example.com:65535" "example.com" "65535" "/" "" "" "https://example.com:65535" canParse=true
+"https://example.com:65536/" => threw TypeError canParse=false
+"https://example.com:0/" => "https://example.com:0/" "https:" "" "" "example.com:0" "example.com" "0" "/" "" "" "https://example.com:0" canParse=true
+"https://example.com:00080/" => "https://example.com:80/" "https:" "" "" "example.com:80" "example.com" "80" "/" "" "" "https://example.com:80" canParse=true
+"https://example.com:/" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://example.com:a/" => threw TypeError canParse=false
+"  https://example.com/  " => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"\thttps://exa\nmple.com/\r" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"https://example.com/\u0000" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com" canParse=true
+"ht\ttps://x/" => "https://x/" "https:" "" "" "x" "x" "" "/" "" "" "https://x" canParse=true
+"1http://x" => threw TypeError canParse=false
+"http" => threw TypeError canParse=false
+"://x" => threw TypeError canParse=false
+"" => threw TypeError canParse=false
+" " => threw TypeError canParse=false
+"#x" => threw TypeError canParse=false
+"?x" => threw TypeError canParse=false
+"/x" => threw TypeError canParse=false
+"x" => threw TypeError canParse=false
+"a+b-c.d://x" => "a+b-c.d://x" "a+b-c.d:" "" "" "x" "x" "" "" "" "" "null" canParse=true
+"a b://x" => threw TypeError canParse=false
+"+a://x" => threw TypeError canParse=false
+"a1://x" => "a1://x" "a1:" "" "" "x" "x" "" "" "" "" "null" canParse=true
+"http://x/?" => "http://x/?" "http:" "" "" "x" "x" "" "/" "" "" "http://x" canParse=true
+"http://x/#" => "http://x/#" "http:" "" "" "x" "x" "" "/" "" "" "http://x" canParse=true
+"http://x/?#" => "http://x/?#" "http:" "" "" "x" "x" "" "/" "" "" "http://x" canParse=true
+"foo:?#" => "foo:?#" "foo:" "" "" "" "" "" "" "" "" "null" canParse=true
+"foo:#x" => "foo:#x" "foo:" "" "" "" "" "" "" "" "#x" "null" canParse=true
+"foo:?q" => "foo:?q" "foo:" "" "" "" "" "" "" "?q" "" "null" canParse=true
+"http://x/a%2fb" => "http://x/a%2fb" "http:" "" "" "x" "x" "" "/a%2fb" "" "" "http://x" canParse=true
+"http://x/%7Efoo" => "http://x/%7Efoo" "http:" "" "" "x" "x" "" "/%7Efoo" "" "" "http://x" canParse=true
+"http://x/%zz" => "http://x/%zz" "http:" "" "" "x" "x" "" "/%zz" "" "" "http://x" canParse=true
+"http://x/%" => "http://x/%" "http:" "" "" "x" "x" "" "/%" "" "" "http://x" canParse=true
+"http://x/%4" => "http://x/%4" "http:" "" "" "x" "x" "" "/%4" "" "" "http://x" canParse=true
+"http://x/?%zz=%" => "http://x/?%zz=%" "http:" "" "" "x" "x" "" "/" "?%zz=%" "" "http://x" canParse=true
+"http://x/a;b=c" => "http://x/a;b=c" "http:" "" "" "x" "x" "" "/a;b=c" "" "" "http://x" canParse=true
+"http://x/a@b" => "http://x/a@b" "http:" "" "" "x" "x" "" "/a@b" "" "" "http://x" canParse=true
+"http://x/a:b" => "http://x/a:b" "http:" "" "" "x" "x" "" "/a:b" "" "" "http://x" canParse=true
+"non-special://a:b@host:8080/p?q#h" => "non-special://a:b@host:8080/p?q#h" "non-special:" "a" "b" "host:8080" "host" "8080" "/p" "?q" "#h" "null" canParse=true
+"non-special://@host/" => "non-special://host/" "non-special:" "" "" "host" "host" "" "/" "" "" "null" canParse=true
+"non-special://:@host/" => "non-special://host/" "non-special:" "" "" "host" "host" "" "/" "" "" "null" canParse=true
+"non-special://host:/" => "non-special://host/" "non-special:" "" "" "host" "host" "" "/" "" "" "null" canParse=true
+"web+demo:/.//not-a-host/" => "web+demo:/.//not-a-host/" "web+demo:" "" "" "" "" "" "//not-a-host/" "" "" "null" canParse=true
+"web+demo:/path/..//x" => "web+demo:/.//x" "web+demo:" "" "" "" "" "" "//x" "" "" "null" canParse=true
+"https://example.com/\ud800" => "https://example.com/%EF%BF%BD" "https:" "" "" "example.com" "example.com" "" "/%EF%BF%BD" "" "" "https://example.com" canParse=true
+"https://example.com/?😀" => "https://example.com/?%F0%9F%98%80" "https:" "" "" "example.com" "example.com" "" "/" "?%F0%9F%98%80" "" "https://example.com" canParse=true
+"https://example.com/#😀" => "https://example.com/#%F0%9F%98%80" "https:" "" "" "example.com" "example.com" "" "/" "" "#%F0%9F%98%80" "https://example.com" canParse=true
+"b" @ "https://example.com/a/c" => "https://example.com/a/b" "https:" "" "" "example.com" "example.com" "" "/a/b" "" "" "https://example.com" canParse=true
+"/b" @ "https://example.com/a/c" => "https://example.com/b" "https:" "" "" "example.com" "example.com" "" "/b" "" "" "https://example.com" canParse=true
+"//other.org/b" @ "https://example.com/a/c" => "https://other.org/b" "https:" "" "" "other.org" "other.org" "" "/b" "" "" "https://other.org" canParse=true
+"?q" @ "https://example.com/a/c?old#h" => "https://example.com/a/c?q" "https:" "" "" "example.com" "example.com" "" "/a/c" "?q" "" "https://example.com" canParse=true
+"#f" @ "https://example.com/a/c?old#h" => "https://example.com/a/c?old#f" "https:" "" "" "example.com" "example.com" "" "/a/c" "?old" "#f" "https://example.com" canParse=true
+"" @ "https://example.com/a/c?old#h" => "https://example.com/a/c?old" "https:" "" "" "example.com" "example.com" "" "/a/c" "?old" "" "https://example.com" canParse=true
+"../b" @ "https://example.com/a/c/d" => "https://example.com/a/b" "https:" "" "" "example.com" "example.com" "" "/a/b" "" "" "https://example.com" canParse=true
+"../../../b" @ "https://example.com/a/c/d" => "https://example.com/b" "https:" "" "" "example.com" "example.com" "" "/b" "" "" "https://example.com" canParse=true
+"./b" @ "https://example.com/a/c/" => "https://example.com/a/c/b" "https:" "" "" "example.com" "example.com" "" "/a/c/b" "" "" "https://example.com" canParse=true
+"b/./c/../d" @ "https://example.com/a/" => "https://example.com/a/b/d" "https:" "" "" "example.com" "example.com" "" "/a/b/d" "" "" "https://example.com" canParse=true
+"." @ "https://example.com/a/b" => "https://example.com/a/" "https:" "" "" "example.com" "example.com" "" "/a/" "" "" "https://example.com" canParse=true
+".." @ "https://example.com/a/b/c" => "https://example.com/a/" "https:" "" "" "example.com" "example.com" "" "/a/" "" "" "https://example.com" canParse=true
+"http:b" @ "https://example.com/a/c" => "http://b/" "http:" "" "" "b" "b" "" "/" "" "" "http://b" canParse=true
+"https:b" @ "https://example.com/a/c" => "https://example.com/a/b" "https:" "" "" "example.com" "example.com" "" "/a/b" "" "" "https://example.com" canParse=true
+"https:/b" @ "https://example.com/a/c" => "https://example.com/b" "https:" "" "" "example.com" "example.com" "" "/b" "" "" "https://example.com" canParse=true
+"https://x.com" @ "https://example.com/a" => "https://x.com/" "https:" "" "" "x.com" "x.com" "" "/" "" "" "https://x.com" canParse=true
+"\\\\x.com\\p" @ "https://example.com/a" => "https://x.com/p" "https:" "" "" "x.com" "x.com" "" "/p" "" "" "https://x.com" canParse=true
+"\\p" @ "https://example.com/a" => "https://example.com/p" "https:" "" "" "example.com" "example.com" "" "/p" "" "" "https://example.com" canParse=true
+"b" @ "foo://host/a/c" => "foo://host/a/b" "foo:" "" "" "host" "host" "" "/a/b" "" "" "null" canParse=true
+"/b" @ "foo://host/a/c" => "foo://host/b" "foo:" "" "" "host" "host" "" "/b" "" "" "null" canParse=true
+"//h2/b" @ "foo://host/a/c" => "foo://h2/b" "foo:" "" "" "h2" "h2" "" "/b" "" "" "null" canParse=true
+"b" @ "foo:/a/c" => "foo:/a/b" "foo:" "" "" "" "" "" "/a/b" "" "" "null" canParse=true
+"b" @ "foo:a/c" => threw TypeError canParse=false
+"b" @ "foo:" => threw TypeError canParse=false
+"#x" @ "foo:a" => "foo:a#x" "foo:" "" "" "" "" "" "a" "" "#x" "null" canParse=true
+"#x" @ "data:text/plain,hi" => "data:text/plain,hi#x" "data:" "" "" "" "" "" "text/plain,hi" "" "#x" "null" canParse=true
+"x" @ "data:text/plain,hi" => threw TypeError canParse=false
+"?q" @ "mailto:a@b" => threw TypeError canParse=false
+"b" @ "sveltekit-internal://" => "sveltekit-internal:///b" "sveltekit-internal:" "" "" "" "" "" "/b" "" "" "null" canParse=true
+"/b" @ "sveltekit-internal://x" => "sveltekit-internal://x/b" "sveltekit-internal:" "" "" "x" "x" "" "/b" "" "" "null" canParse=true
+"b" @ "about:blank" => threw TypeError canParse=false
+"#h" @ "about:blank" => "about:blank#h" "about:" "" "" "" "" "" "blank" "" "#h" "null" canParse=true
+"x" @ "blob:https://example.com/id" => threw TypeError canParse=false
+"x" @ "javascript:1" => threw TypeError canParse=false
+"b" @ "file:///a/c" => "file:///a/b" "file:" "" "" "" "" "" "/a/b" "" "" "null" canParse=true
+"/b" @ "file:///a/c" => "file:///b" "file:" "" "" "" "" "" "/b" "" "" "null" canParse=true
+"//h/b" @ "file:///a/c" => "file://h/b" "file:" "" "" "h" "h" "" "/b" "" "" "null" canParse=true
+"C:/x" @ "file:///a/c" => "c:/x" "c:" "" "" "" "" "" "/x" "" "" "null" canParse=true
+"/C:/x" @ "file:///a/c" => "file:///C:/x" "file:" "" "" "" "" "" "/C:/x" "" "" "null" canParse=true
+"x" @ "file:///C:/a/b" => "file:///C:/a/x" "file:" "" "" "" "" "" "/C:/a/x" "" "" "null" canParse=true
+"/x" @ "file:///C:/a/b" => "file:///C:/x" "file:" "" "" "" "" "" "/C:/x" "" "" "null" canParse=true
+".." @ "file:///C:/" => "file:///C:/" "file:" "" "" "" "" "" "/C:/" "" "" "null" canParse=true
+"?q" @ "file:///a" => "file:///a?q" "file:" "" "" "" "" "" "/a" "?q" "" "null" canParse=true
+"b" @ "file://host/a/c" => "file://host/a/b" "file:" "" "" "host" "host" "" "/a/b" "" "" "null" canParse=true
+"b" @ "http://[::1]:81/a" => "http://[::1]:81/b" "http:" "" "" "[::1]:81" "[::1]" "81" "/b" "" "" "http://[::1]:81" canParse=true
+"b" @ "https://u:p@h:9/a?q#f" => "https://u:p@h:9/b" "https:" "u" "p" "h:9" "h" "9" "/b" "" "" "https://h:9" canParse=true
+"b" @ "https://example.com" => "https://example.com/b" "https:" "" "" "example.com" "example.com" "" "/b" "" "" "https://example.com" canParse=true
+"b" @ "bad base" => threw TypeError canParse=false
+"http://x/" @ "bad base" => threw TypeError canParse=false
+"b" @ "https://example.com/a b/c" => "https://example.com/a%20b/b" "https:" "" "" "example.com" "example.com" "" "/a%20b/b" "" "" "https://example.com" canParse=true
+"//[::1]/" @ "https://example.com/" => "https://[::1]/" "https:" "" "" "[::1]" "[::1]" "" "/" "" "" "https://[::1]" canParse=true
+"ws://x/" @ "http://base/" => "ws://x/" "ws:" "" "" "x" "x" "" "/" "" "" "ws://x" canParse=true
+"//x" @ "ws://base/p" => "ws://x/" "ws:" "" "" "x" "x" "" "/" "" "" "ws://x" canParse=true
+set protocol="http" on "https://example.com/a?b#c" => "http://example.com/a?b#c" "http:" "" "" "example.com" "example.com" "" "/a" "?b" "#c" "http://example.com"
+set protocol="ftp:" on "https://example.com/" => "ftp://example.com/" "ftp:" "" "" "example.com" "example.com" "" "/" "" "" "ftp://example.com"
+set protocol="foo" on "https://example.com/" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set protocol="https" on "foo://x/" => "foo://x/" "foo:" "" "" "x" "x" "" "/" "" "" "null"
+set protocol="1x" on "https://example.com/" => "https://example.com/" "https:" "" "" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set protocol="https" on "http://x:80/" => "https://x/" "https:" "" "" "x" "x" "" "/" "" "" "https://x"
+set protocol="https" on "http://x:443/" => "https://x/" "https:" "" "" "x" "x" "" "/" "" "" "https://x"
+set protocol="http" on "file:///x" => "file:///x" "file:" "" "" "" "" "" "/x" "" "" "null"
+set protocol="file" on "http://x/" => "file://x/" "file:" "" "" "x" "x" "" "/" "" "" "null"
+set protocol="file" on "http://u@x/" => "http://u@x/" "http:" "u" "" "x" "x" "" "/" "" "" "http://x"
+set username="us er@" on "https://example.com/" => "https://us%20er%40@example.com/" "https:" "us%20er%40" "" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set password="p:w/d" on "https://example.com/" => "https://:p%3Aw%2Fd@example.com/" "https:" "" "p%3Aw%2Fd" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set username="u" on "file:///x" => "file:///x" "file:" "" "" "" "" "" "/x" "" "" "null"
+set username="u" on "foo://x/" => "foo://u@x/" "foo:" "u" "" "x" "x" "" "/" "" "" "null"
+set username="u" on "foo:/x" => "foo:/x" "foo:" "" "" "" "" "" "/x" "" "" "null"
+set username="" on "https://u:p@example.com/" => "https://:p@example.com/" "https:" "" "p" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set password="" on "https://u:p@example.com/" => "https://u@example.com/" "https:" "u" "" "example.com" "example.com" "" "/" "" "" "https://example.com"
+set host="other.org:8080" on "https://example.com/a" => "https://other.org:8080/a" "https:" "" "" "other.org:8080" "other.org" "8080" "/a" "" "" "https://other.org:8080"
+set host="other.org" on "https://example.com/a" => "https://other.org/a" "https:" "" "" "other.org" "other.org" "" "/a" "" "" "https://other.org"
+set host="other.org" on "https://example.com:81/a" => "https://other.org:81/a" "https:" "" "" "other.org:81" "other.org" "81" "/a" "" "" "https://other.org:81"
+set host="" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set host="bad host" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set host="x.com/y" on "https://example.com/a" => "https://x.com/a" "https:" "" "" "x.com" "x.com" "" "/a" "" "" "https://x.com"
+set host="[::1]:9" on "https://example.com/a" => "https://[::1]:9/a" "https:" "" "" "[::1]:9" "[::1]" "9" "/a" "" "" "https://[::1]:9"
+set host="y" on "foo://x/a" => "foo://y/a" "foo:" "" "" "y" "y" "" "/a" "" "" "null"
+set host="" on "foo://x/a" => "foo:///a" "foo:" "" "" "" "" "" "/a" "" "" "null"
+set host="y" on "foo:/a" => "foo://y/a" "foo:" "" "" "y" "y" "" "/a" "" "" "null"
+set host="y" on "mailto:a@b" => "mailto:a@b" "mailto:" "" "" "" "" "" "a@b" "" "" "null"
+set hostname="other.org:8080" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set hostname="other.org" on "https://example.com/a" => "https://other.org/a" "https:" "" "" "other.org" "other.org" "" "/a" "" "" "https://other.org"
+set hostname="" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set hostname="h" on "file:///x" => "file://h/x" "file:" "" "" "h" "h" "" "/x" "" "" "null"
+set hostname="" on "file://h/x" => "file:///x" "file:" "" "" "" "" "" "/x" "" "" "null"
+set port="8080" on "https://example.com/a" => "https://example.com:8080/a" "https:" "" "" "example.com:8080" "example.com" "8080" "/a" "" "" "https://example.com:8080"
+set port="443" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set port="" on "https://example.com:81/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set port="abc" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set port="80abc" on "https://example.com/a" => "https://example.com:80/a" "https:" "" "" "example.com:80" "example.com" "80" "/a" "" "" "https://example.com:80"
+set port="99999" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set port="0" on "https://example.com/a" => "https://example.com:0/a" "https:" "" "" "example.com:0" "example.com" "0" "/a" "" "" "https://example.com:0"
+set port="8" on "file:///x" => "file:///x" "file:" "" "" "" "" "" "/x" "" "" "null"
+set port="8" on "foo://x/" => "foo://x:8/" "foo:" "" "" "x:8" "x" "8" "/" "" "" "null"
+set port=" 8" on "https://example.com/a" => "https://example.com/a" "https:" "" "" "example.com" "example.com" "" "/a" "" "" "https://example.com"
+set pathname="/x/y z" on "https://example.com/a/b?c#d" => "https://example.com/x/y%20z?c#d" "https:" "" "" "example.com" "example.com" "" "/x/y%20z" "?c" "#d" "https://example.com"
+set pathname="x" on "https://example.com/a/b?c#d" => "https://example.com/x?c#d" "https:" "" "" "example.com" "example.com" "" "/x" "?c" "#d" "https://example.com"
+set pathname="" on "https://example.com/a/b?c#d" => "https://example.com/?c#d" "https:" "" "" "example.com" "example.com" "" "/" "?c" "#d" "https://example.com"
+set pathname="/a/../b/./c?d#e" on "https://example.com/a" => "https://example.com/b/c%3Fd%23e" "https:" "" "" "example.com" "example.com" "" "/b/c%3Fd%23e" "" "" "https://example.com"
+set pathname="\\x\\y" on "https://example.com/a" => "https://example.com/x/y" "https:" "" "" "example.com" "example.com" "" "/x/y" "" "" "https://example.com"
+set pathname="p" on "foo://x/a" => "foo://x/p" "foo:" "" "" "x" "x" "" "/p" "" "" "null"
+set pathname="" on "foo://x/a" => "foo://x" "foo:" "" "" "x" "x" "" "" "" "" "null"
+set pathname="//x" on "foo:/a" => "foo:/.//x" "foo:" "" "" "" "" "" "//x" "" "" "null"
+set pathname="z" on "mailto:a@b" => "mailto:a@b" "mailto:" "" "" "" "" "" "a@b" "" "" "null"
+set pathname="/y" on "data:x" => "data:x" "data:" "" "" "" "" "" "x" "" "" "null"
+set pathname="/D|/b" on "file:///C:/a" => "file:///D:/b" "file:" "" "" "" "" "" "/D:/b" "" "" "null"
+set search="x=1&y=2" on "https://example.com/a?b#c" => "https://example.com/a?x=1&y=2#c" "https:" "" "" "example.com" "example.com" "" "/a" "?x=1&y=2" "#c" "https://example.com"
+set search="?x y" on "https://example.com/a?b#c" => "https://example.com/a?x%20y#c" "https:" "" "" "example.com" "example.com" "" "/a" "?x%20y" "#c" "https://example.com"
+set search="" on "https://example.com/a?b#c" => "https://example.com/a#c" "https:" "" "" "example.com" "example.com" "" "/a" "" "#c" "https://example.com"
+set search="?" on "https://example.com/a?b#c" => "https://example.com/a?#c" "https:" "" "" "example.com" "example.com" "" "/a" "" "#c" "https://example.com"
+set search="it's" on "https://example.com/a" => "https://example.com/a?it%27s" "https:" "" "" "example.com" "example.com" "" "/a" "?it%27s" "" "https://example.com"
+set search="it's" on "foo://x/a" => "foo://x/a?it's" "foo:" "" "" "x" "x" "" "/a" "?it's" "" "null"
+set search="q" on "data:text/plain,hi  " => "data:text/plain,hi?q" "data:" "" "" "" "" "" "text/plain,hi" "?q" "" "null"
+set search="#x" on "https://example.com/a?b#c" => "https://example.com/a?%23x#c" "https:" "" "" "example.com" "example.com" "" "/a" "?%23x" "#c" "https://example.com"
+set hash="x y" on "https://example.com/a?b#c" => "https://example.com/a?b#x%20y" "https:" "" "" "example.com" "example.com" "" "/a" "?b" "#x%20y" "https://example.com"
+set hash="#frag" on "https://example.com/a?b#c" => "https://example.com/a?b#frag" "https:" "" "" "example.com" "example.com" "" "/a" "?b" "#frag" "https://example.com"
+set hash="" on "https://example.com/a?b#c" => "https://example.com/a?b" "https:" "" "" "example.com" "example.com" "" "/a" "?b" "" "https://example.com"
+set hash="#" on "https://example.com/a?b#c" => "https://example.com/a?b#" "https:" "" "" "example.com" "example.com" "" "/a" "?b" "" "https://example.com"
+set hash="`<>\"" on "https://example.com/a" => "https://example.com/a#%60%3C%3E%22" "https:" "" "" "example.com" "example.com" "" "/a" "" "#%60%3C%3E%22" "https://example.com"
+set hash="" on "data:text/plain,hi " => "data:text/plain,hi" "data:" "" "" "" "" "" "text/plain,hi" "" "" "null"
+set hash="x" on "foo:bar " => "foo:bar#x" "foo:" "" "" "" "" "" "bar" "" "#x" "null"
+set href="http://other/b?c" on "https://example.com/a" => "http://other/b?c" "http:" "" "" "other" "other" "" "/b" "?c" "" "http://other"
+set href="bad" on "https://example.com/a" => threw TypeError
+set href="sveltekit-internal://z" on "https://example.com/a" => "sveltekit-internal://z" "sveltekit-internal:" "" "" "z" "z" "" "" "" "" "null"
+1 a=1&b=2 2
+https://example.com/p?a=1&b=2&c=x+y%26z#h
+https://example.com/p?b=2&c=x+y%26z#h
+A b https://example.com/p?q=%41+b#h
+https://example.com/p?q=#h
+"" https://example.com/p#h
+9 true
+"data:text/plain,hi"
+empty: ""
+string: ["1","3"]
+no equals: ["a=&b=&=c&d=1%3D2",[["a",""],["b",""],["","c"],["d","1=2"]]]
+plus and percent: ["b c d","%zz","你","�"]
+record: "a=1&b=2&c=null&d=undefined"
+pairs: "a=1&b=2"
+bad pair: "threw TypeError"
+map: "x=y"
+from params: "a=1&b=2"
+encode: "a+b=c%26d%3De%2Ff%3Fg%27h%28i%29*%7E%21-._&%C3%BC%F0%9F%98%80=%EF%BF%BD"
+has/delete value: [true,false,false,"a=2&b=3","b=3"]
+set: "a=9&b=2&z=0"
+sort: "B=3&a=2&a=1&b=1&z=9&%C3%A9=0"
+forEach: ["a1true","b2true"]
+iterators: [["a","b"],["1","2"],[["a","1"],["b","2"]],[["a","1"],["b","2"]]]
+size: 2
+toStringTag: ["[object URLSearchParams]","[object URL]"]
+missing args: "threw TypeError"
+url missing: "threw TypeError"
+url no new: "threw TypeError"
+URL.parse: ["http://x/a",null,"http://x/a/b"]
+toJSON: "{\"u\":\"http://x/a?b\"}"
+string coercion: ["http://x/a","http://x/a","http://x/a","http://y/"]
+base as URL: "http://x/a/b"

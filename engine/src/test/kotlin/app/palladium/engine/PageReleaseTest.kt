@@ -79,7 +79,7 @@ class PageReleaseTest {
     @Test fun pagesOfDifferentSitesAreCollectedWithTheirTimersObserversAndFetches() {
         val dir = java.nio.file.Files.createTempDirectory("pagerelease2").toFile()
         val silent = java.net.ServerSocket(0)   // accepts and never answers: a pending fetch
-        val held = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
+        val held = java.util.concurrent.CopyOnWriteArrayList<java.net.Socket>()
         val acceptor = Thread { try { while (true) held.add(silent.accept()) } catch (e: Exception) {} }.also { it.isDaemon = true; it.start() }
         fun site(i: Int): java.io.File {
             // over 4096 characters so that CompiledScripts keeps the compiled script (it is shared between pages), unique per site

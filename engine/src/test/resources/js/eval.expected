@@ -1,0 +1,165 @@
+read local: 2
+write local: 5
+read param: 7
+read arguments: "3:2"
+arguments in arrow in function: "arg0"
+this in method: true
+this in arrow: true
+new.target in eval: [true,"boolean"]
+eval completion value: [3,undefined,5,2,undefined]
+closure from eval captures local: 2
+closure from eval can write local: 9
+closure from eval outlives frame: 2
+arrow from eval captures this: true
+let in eval is local to eval: ["undefined",2]
+const in eval: "undefined"
+class in eval: "undefined"
+function decl in eval -> caller var: 11
+function decl hoisted in eval: 12
+var redeclare param: 5
+var existing local keeps one binding: [2,2]
+eval var visible to closures made before: "number"
+eval var visible to closures made later via eval: 4
+eval var deletable: [true,"undefined"]
+plain var not deletable: [false,"number"]
+eval var in loop of calls: ["number",1,2]
+eval assigns undeclared -> global: "number"
+strict eval var local: "undefined"
+strict eval can read/write caller: 2
+eval("use strict") var local: "undefined"
+strict eval function local: "undefined"
+strict this in eval: undefined
+sloppy this in function: true
+strict eval assign undeclared: threw ReferenceError: undecl2 is not defined
+strict eval arguments assign: threw SyntaxError: Unexpected eval or arguments in strict mode
+nested eval reads outer: 2
+nested eval writes outer: 3
+nested eval var -> function: 2
+triple nested var: 5
+eval in closure in eval reads outer: 4
+eval in closure in eval declares in closure: ["number","undefined"]
+eval closure chain: "XY"
+eval creates generator of closures: [2,2,2]
+let per-iteration with eval closure: [0,1,2]
+eval inside block sees block let: 4
+eval var in block hoists to function: "number"
+eval let shadow in block: [2,1]
+eval sees catch param: 5
+eval var in catch with same name: 6
+eval var in catch other name: 6
+eval sees TDZ: threw ReferenceError: Cannot access 'tdz1' before initialization
+eval declares let conflicting: threw SyntaxError: Identifier 'cf' has already been declared
+eval declares var conflicting with outer let in block: threw SyntaxError: Identifier 'cf2' has already been declared
+eval var vs param default scope: [3,"number"]
+eval in param default sees params: 4
+eval closure in default: 9
+indirect eval global scope: "global-gv"
+indirect alias: "global-gv"
+indirect var global: ["number",1]
+indirect function global: "function"
+indirect this global: true
+indirect strict: "numberundefined"
+indirect let: "undefined"
+indirect from strict is sloppy: true
+window.eval: "global-gv"
+eval?.() is indirect: "global-gv"
+(eval)() is direct: 1
+eval.call is indirect: "global-gv"
+new Function scope: "global-gv"
+Function params: 3
+Function params combined: 6
+Function this is global: true
+Function strict body: undefined
+Function name and toString: ["anonymous","function anonymous(a\n) {\nreturn a\n}"]
+Function no vars leak: "undefined"
+Function arguments: 2
+Function nested eval: 2
+Function with eval var: 3
+Function closure of eval: 2
+Function syntax err: threw SyntaxError: Unexpected token ']'
+Function default param: 3
+Function rest: 3
+var eval shadows: "mine:1"
+var eval in eval-string: "x"
+var eval = in eval then eval is not function: "number"
+param named eval: "p1"
+eval rebound to other fn is not direct: "undefined"
+eval assigned in with: "wa"
+with + direct eval var: [2,"undefined"]
+with + direct eval read: 1
+with + eval closure: 2
+with + eval fn decl: ["function",false]
+with unscopables: "outer"
+eval in with + this: true
+block function sloppy hoist: "function"
+block function before block: "undefined"
+block function in if: 3
+block function in eval: "function"
+block function strict: "undefined"
+block function let conflict: 1
+function declared twice: 2
+eval fn decl overrides: 2
+eval fn decl param: "function"
+function in switch case: "s"
+eval switch fn: "function"
+labelled function: "function"
+eval hoists var from nested block: [5,1]
+eval var in for-in: "a"
+eval var undefined init: "undefined:false"
+eval var does not override existing value: 4
+eval global var then redeclare: 1
+global direct eval reads: "top"
+global direct eval var is global property: ["number",true]
+global direct eval fn: ["function",true]
+global var not configurable: false
+global eval let is local: "undefined"
+indirect var configurable: true
+bg: generator closure builder: [3,6]
+bg: eval inside closure created by eval: 12
+bg: comma expr var assignment: 3
+bg: closure sees var assigned later: 7
+bg: eval var inside function used by sibling evals: [1,2]
+bg: this in eval-made function: true
+bg: eval with arguments of outer: 4
+bg: eval inside eval inside method with local arrays: [1,3]
+bg: function declared via eval uses caller locals: "s"
+bg: Function and eval mixed: ["undefined","number"]
+bg: eval string with var and fn same name: "number"
+bg: eval returns function expression statement: "function"
+bg: eval of function statement returns undefined: "undefined"
+bg: eval completion of try/finally: [1,3,4]
+bg: eval completion switch: 6
+bg: eval in deep recursion scopes: 10
+bg: eval var in generator: 1
+bg: eval in async-ish arrow: 1
+bg: eval var in arrow does not leak: "undefined"
+bg: eval in method of class: 2
+bg: eval in static block / field: 2
+bg: eval super: "AB"
+bg: eval new.target arrow: true
+bg: typeof undeclared in eval: "undefined"
+bg: undeclared read in eval: threw ReferenceError: nopeNope2 is not defined
+bg: eval SyntaxError: threw SyntaxError: Invalid or unexpected token
+bg: eval SyntaxError 2: threw SyntaxError: Unexpected identifier 'b'
+bg: eval SyntaxError caught is SyntaxError: true
+bg: eval non-string: [true,5,null,undefined]
+bg: eval String object: true
+bg: eval length/name: [1,"eval"]
+bg: eval.toString: "function eval() { [native code] }"
+bg: Function.prototype.toString eval-made: "function  (a,b) { return 1 }"
+bg: eval in finally and labels: [0,"f",1,"f"]
+bg: eval break out of loop not allowed: threw SyntaxError: Illegal break statement
+bg: eval return not allowed: threw SyntaxError: Illegal return statement
+bg: eval with comments and newlines: 3
+bg: eval object literal needs parens: [1,1]
+bg: eval hoisted var visible before: ["undefined",1]
+bg: two evals same var: 2
+bg: eval var shadows outer fn var: ["outer","inner"]
+bg: eval closure refs eval var before init: 3
+bg: eval in nested function declared in eval: 101
+bg: indirect eval cannot see locals but sees globals made by eval: ["undefined",1]
+bg: fn expr name immutable: "function"
+bg: eval lexical redeclare: "ok"
+bg: arguments var from eval: 3
+bg: eval declares function named arguments: "function"
+DONE

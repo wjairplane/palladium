@@ -35,6 +35,10 @@ class Store(ctx: Context) {
     fun savedTabs(): List<String> = prefs.getString("tabs", null)?.let { s -> JSONArray(s).let { a -> (0 until a.length()).map { a.getString(it) } } } ?: emptyList()
     fun saveTabs(urls: List<String>) = prefs.edit().putString("tabs", JSONArray(urls).toString()).apply()
 
+    /** Android download-manager ids of the files this app downloaded (newest last), for the Downloads screen. */
+    fun downloadIds(): List<Long> = (prefs.getString("downloads", "") ?: "").split(',').mapNotNull { it.toLongOrNull() }
+    fun addDownload(id: Long) = prefs.edit().putString("downloads", (downloadIds() + id).takeLast(200).joinToString(",")).apply()
+
     fun cookies(): String? = prefs.getString("cookies", null)
     fun saveCookies(json: String) = prefs.edit().putString("cookies", json).apply()
 

@@ -17,7 +17,7 @@ import kotlin.test.*
 /** What a live tab does while it loads: when it is first shown, and that fetch/XHR leave the script thread free. */
 @Timeout(60)
 class LoadOrderTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

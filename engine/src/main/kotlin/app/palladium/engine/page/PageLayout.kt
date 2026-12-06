@@ -36,6 +36,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     /** Scripts' style passes: their sheet list follows the DOM, the page's own is a snapshot, so each keeps its own (see [StyleCache]). */
     private val styleCache = StyleCache()
     private var cacheVersion = -1
+    private var cacheFonts = -1
     private var cacheKey = ""
     private val noImages = object : Resources { override fun image(url: String): ImageInfo? = page.images[url] as? ImageInfo }
     private val scrollPending = AtomicBoolean(); private val envPending = AtomicBoolean(); private val boxesPending = AtomicBoolean()
@@ -47,22 +48,24 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     override val scrollX get() = page.scrollX
     override val scrollY get() = page.scrollY
 
-    override fun tree(): RenderTree? = synchronized(page) {
+    override fun tree(): RenderTree? = synchronized(page.monitor) {
         val doc = page.doc
         val env = page.env()
         val key = key(env)
         // the page's own tree when it is current: same DOM, same environment (a rotation may not have marked it dirty yet)
         page.tree?.let { if ((!page.dirty || page.treeStillCurrent()) && page.layoutDocVersion == doc.renderVersion && it.doc === doc && key(it.engine.env) == key) return it }
-        cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && it.doc === doc) return it }
+        val fv = page.fontSet.loadVersion.get()
+        cache?.let { if (cacheVersion == doc.renderVersion && cacheKey == key && cacheFonts == fv && it.doc === doc) return it }
         Realm.currentOrNull()?.checkInterrupt()
         val v = doc.renderVersion
         val t0 = System.nanoTime()
         val sh = sheets()
-        noteFeatures(doc, sh)
-        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.platform.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats) } }
+        val scoped = page.scopedSheets()
+        noteFeatures(doc, if (scoped.isEmpty()) sh else sh + scoped.map { it.sheet to it.media })
+        val t = try { page.profiledLayout("script's forced layout") { Pipeline.layout(doc, page.layoutWidth, page.layoutHeight, page.measurer, noImages, env, sh, useEmbedded = false, styleCache, page.layoutStats, scoped) } }
             catch (e: Exception) { page.platform.log("js: layout for script failed: $e"); return null }
             finally { Realm.currentOrNull()?.excludeTime(System.nanoTime() - t0) }
-        cache = t; cacheVersion = v; cacheKey = key; layouts++; layoutNanos += System.nanoTime() - t0
+        cache = t; cacheVersion = v; cacheKey = key; cacheFonts = fv; layouts++; layoutNanos += System.nanoTime() - t0
         t
     }
 
@@ -101,6 +104,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
                 page.cssCache[UrlUtil.resolve(page.doc.url, href.trim())]?.let { out.add(it to (e.getAttribute("media") ?: "")) }
             }
         }
+        out.addAll(page.adoptedDocSheets())
         return out
     }
 
@@ -122,7 +126,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     override fun hitTest(x: Double, y: Double): Node? {
         val t = tree() ?: return null
         val env = page.env()
-        return page.hitTestTree(t, x, y, PaintOptions(page.scrollX, page.scrollY, env.vw, env.vh))
+        return page.hitTestTree(t, x, y, PaintOptions(page.scrollX, page.scrollY, env.vw, env.vh), intoFrames = false)
     }
 
     override fun post(task: () -> Unit) = postTask(task)
@@ -133,7 +137,7 @@ class PageLayout(private val page: Page, private val postTask: (() -> Unit) -> U
     fun environmentChanged() { if (envPending.compareAndSet(false, true)) post { envPending.set(false); events?.environmentChanged() } }
     override fun boxScrolled(e: Element) {
         scrolledBoxes.add(e)
-        if (boxesPending.compareAndSet(false, true)) post { boxesPending.set(false); val l = scrolledBoxes.toList(); scrolledBoxes.removeAll(l.toSet()); events?.boxesScrolled(l) }
+        if (boxesPending.compareAndSet(false, true)) post { boxesPending.set(false); val l = ArrayList<Element>(); for (b in scrolledBoxes) l.add(b); scrolledBoxes.removeAll(l.toSet()); events?.boxesScrolled(l) }
     }
 
     internal companion object {

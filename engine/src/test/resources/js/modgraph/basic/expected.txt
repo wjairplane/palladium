@@ -1,0 +1,12 @@
+1 2 1 h function thing
+0
+2 2
+3 3 3
+true true true 1
+a,af,b,counter,default,gen,inc,renamedB,string name,v,with space
+LibDefault,a,aAgain,af,b,counter,default,gen,inc,increment!,libns,renamedB,string name,v,with space
+true true true
+1,2 af
+[object Module] Module
+string true true
+undefined undefined undefined

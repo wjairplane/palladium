@@ -99,6 +99,12 @@ class LayoutTest {
         val t = lay("<div id=a style='position:relative;left:10px;top:5px;height:10px'></div>")
         assertEquals(10.0, t.box("a").relX); assertEquals(5.0, t.box("a").relY)
     }
+    @Test fun relativeOffsetOfAnImageInAClippingBoxIsInPercentOfTheBox() {
+        // reCAPTCHA's challenge tiles: one big image per tile, shifted by percentages of the tile and clipped by it
+        val t = lay("<div style='width:95px;height:95px;overflow:hidden;position:relative'><img id=i width=380 height=380 style='position:relative;top:-100%;left:-200%'></div>")
+        val i = t.boxes[t.doc.getElementById("i")!!] as ReplacedBox; assertEquals(-190.0, i.relX); assertEquals(-95.0, i.relY)
+        assertEquals(380.0, i.w)
+    }
     @Test fun listItemMarker() {
         val t = lay("<ul style='margin:0'><li id=l>x</li></ul>")
         assertNotNull(t.box("l").marker)

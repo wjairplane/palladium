@@ -3,12 +3,13 @@ package app.palladium.engine.layout
 import app.palladium.engine.css.*
 import app.palladium.engine.dom.*
 
-data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false) {
+/** [stretch] is `font-stretch` in percent and [variations] the `font-variation-settings` text ("" for normal): both matter only to web fonts. */
+data class FontSpec(val families: List<String>, val size: Double, val weight: Int, val italic: Boolean, val smallCaps: Boolean = false, val stretch: Double = 100.0, val variations: String = "") {
     // fonts key the measurers' caches, looked up for every word and line: hash once, compare the family list last
-    private val hash = (((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()
+    private val hash = (((((families.hashCode() * 31 + size.hashCode()) * 31 + weight) * 31 + italic.hashCode()) * 31 + smallCaps.hashCode()) * 31 + stretch.hashCode()) * 31 + variations.hashCode()
     override fun hashCode() = hash
     override fun equals(other: Any?) = this === other || other is FontSpec && hash == other.hash && size == other.size && weight == other.weight &&
-        italic == other.italic && smallCaps == other.smallCaps && families == other.families
+        italic == other.italic && smallCaps == other.smallCaps && stretch == other.stretch && variations == other.variations && families == other.families
 }
 
 /**
@@ -59,7 +60,19 @@ interface TextMeasurer {
     fun xHeight(font: FontSpec): Double = font.size * 0.5
     /** Drop what the measurer caches (the engine asks when memory runs short). */
     fun trim() {}
+    /**
+     * Web fonts: make the font file [sfnt] (plain TrueType/OpenType bytes, validated by the engine) available to specs whose first family is
+     * a [app.palladium.engine.font.WebFontKey] with this [id]. False: the platform cannot use it (the text then uses the next family).
+     */
+    fun registerFont(id: Long, sfnt: ByteArray): Boolean = false
+    /** The page closed: forget font [id] (and what was cached for it). */
+    fun unregisterFont(id: Long) {}
+    /** True if a font family called [name] is installed (for `@font-face` `local()` and for skipping unknown names in a family list). */
+    fun hasLocalFont(name: String): Boolean = false
 }
+
+/** A measurer that wants the `@font-face` rules of the style pass layout is about to measure with. */
+interface StyleAware { fun styled(fontFaces: List<app.palladium.engine.css.FontFaceRule>) }
 
 class ImageInfo(val width: Double, val height: Double, val handle: Any?)
 /** The source an `<img>` shows: its absolute [url] and the [density] (image pixels per CSS pixel) it was picked for (`2x`, or `480w` over its slot). */
@@ -70,6 +83,8 @@ interface Resources {
     /** Layout sized the image at [url], not loaded yet, as [w] x [h] (from its attributes, or 0 x 0). */
     fun imageSizeGuessed(url: String, w: Double, h: Double) {}
     /** What [img] shows (`srcset`, `sizes`, `<picture>`, `src`); by default its `src`. */
+    /** The picture size of the `<video>` [e] once its player knows it, else null (a video without width and height attributes is laid out at that size). */
+    fun videoSize(e: Element): Pair<Double, Double>? = null
     fun imageChoice(img: Element, baseUrl: String): ImageChoice? = img.getAttribute("src")?.trim()?.takeIf { it.isNotEmpty() }?.let { ImageChoice(UrlUtil.resolve(baseUrl, it), 1.0) }
 }
 
@@ -163,6 +178,8 @@ class ReplacedBox(style: ComputedStyle, node: Node?, val kind: ReplacedKind) : B
     var inlineLevel = true
     override val isInlineLevel get() = inlineLevel
     var intrinsicW: Double? = null; var intrinsicH: Double? = null
+    /** An `<svg>` with a viewBox but no width or height: it has an aspect ratio and no size, so with `width: auto` it fills its containing block (CSS 2.1 10.3.2). */
+    var ratioOnly = false
     var image: ImageInfo? = null
     /** The address the image was asked for under (what the painter draws). */
     var imageUrl: String? = null

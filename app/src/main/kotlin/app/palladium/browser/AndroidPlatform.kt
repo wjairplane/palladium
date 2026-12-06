@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Build
 import android.util.Log
+import app.palladium.engine.font.WebFontKey
 import app.palladium.engine.layout.FontSpec
 import app.palladium.engine.layout.ImageInfo
 import app.palladium.engine.layout.MeasureCache
@@ -20,25 +21,64 @@ class AndroidMeasurer : TextMeasurer {
     private val cache = MeasureCache({ text, font -> paintFor(font).measureText(text).toDouble() },
         { font -> val m = paintFor(font).fontMetrics; doubleArrayOf(-m.ascent.toDouble(), m.descent.toDouble()) })
 
+    /** The platform font a family name stands for (generic keywords and the common named families), or null for any other name. */
+    private fun systemFamily(l: String): Typeface? = when (l) {
+        "serif", "times", "times new roman", "georgia", "cambria" -> Typeface.SERIF
+        "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "helvetica neue", "roboto", "segoe ui", "ui-sans-serif", "verdana", "tahoma", "noto sans" -> Typeface.SANS_SERIF
+        "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco", "sfmono-regular", "roboto mono" -> Typeface.MONOSPACE
+        "cursive" -> Typeface.create("cursive", Typeface.NORMAL)
+        else -> null
+    }
+
     fun typeface(f: FontSpec): Typeface {
+        f.families.firstOrNull()?.let { fam -> WebFontKey.parse(fam)?.let { k -> webTypeface(fam, k)?.let { return it } } }
         var base = Typeface.SANS_SERIF
         for (n in f.families) {
-            val l = n.lowercase()
-            val t: Typeface? = when (l) {
-                "serif", "times", "times new roman", "georgia", "cambria" -> Typeface.SERIF
-                "sans-serif", "system-ui", "-apple-system", "blinkmacsystemfont", "arial", "helvetica", "helvetica neue", "roboto", "segoe ui", "ui-sans-serif", "verdana", "tahoma", "noto sans" -> Typeface.SANS_SERIF
-                "monospace", "courier", "courier new", "ui-monospace", "menlo", "consolas", "monaco", "sfmono-regular", "roboto mono" -> Typeface.MONOSPACE
-                "cursive" -> Typeface.create("cursive", Typeface.NORMAL)
-                else -> null
-            }
+            val t = systemFamily(n.lowercase())
             if (t != null) { base = t; break }
         }
         return if (Build.VERSION.SDK_INT >= 28) Typeface.create(base, f.weight.coerceIn(1, 1000), f.italic)
         else Typeface.create(base, (if (f.weight >= 600) Typeface.BOLD else 0) or (if (f.italic) Typeface.ITALIC else 0))
     }
 
+    /**
+     * Web fonts: the engine hands over a validated TrueType/OpenType file (it decodes WOFF and WOFF2 itself) under an id; specs whose first
+     * family is a [WebFontKey] naming that id use it. The bytes go to a private temp file (`java.io.tmpdir` is the app's cache directory on
+     * Android) that `Typeface.Builder` (API 26) maps; the file is deleted when the page closes.
+     */
+    private val webFiles = ConcurrentHashMap<Long, java.io.File>()
+    private val webFaces = ConcurrentHashMap<String, Typeface>()
+    init {   // files left by an earlier process that was killed with pages open
+        try { java.io.File(System.getProperty("java.io.tmpdir") ?: "").listFiles { _, n -> n.startsWith("webfont") && n.endsWith(".ttf") }?.forEach { it.delete() } } catch (e: Throwable) {}
+    }
+
+    override fun registerFont(id: Long, sfnt: ByteArray): Boolean = try {
+        val file = java.io.File.createTempFile("webfont", ".ttf")
+        file.writeBytes(sfnt)
+        if (Typeface.Builder(file).build() == null) { file.delete(); false } else { webFiles[id] = file; true }
+    } catch (e: Throwable) { false }
+
+    override fun unregisterFont(id: Long) {
+        webFiles.remove(id)?.delete()
+        webFaces.keys.removeAll { WebFontKey.parse(it)?.id == id }
+        paints.keys.removeAll { f -> f.families.firstOrNull()?.let { WebFontKey.parse(it)?.id } == id }
+    }
+
+    override fun hasLocalFont(name: String): Boolean = systemFamily(name.lowercase()) != null
+
+    private fun webTypeface(family: String, k: WebFontKey): Typeface? = webFaces.getOrPut(family) {
+        val file = webFiles[k.id] ?: return null
+        val b = Typeface.Builder(file)
+        if (k.axes.isNotEmpty()) b.setFontVariationSettings(k.variationSettings())
+        b.build() ?: return null
+    }
+
     fun paintFor(f: FontSpec): Paint = paints.getOrPut(f) {
-        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { typeface = typeface(f); textSize = f.size.toFloat() }
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = typeface(f); textSize = f.size.toFloat()
+            // a web font without a bold or italic face of its own: the platform's synthetic styles
+            f.families.firstOrNull()?.let { fam -> WebFontKey.parse(fam)?.let { k -> isFakeBoldText = k.fakeBold; if (k.fakeItalic) textSkewX = -0.25f } }
+        }
     }
 
     override val stats: MeasureStats get() = cache.stats
@@ -51,6 +91,8 @@ class AndroidMeasurer : TextMeasurer {
 
 class AndroidPlatform : Platform {
     override val measurer = AndroidMeasurer()
+    /** Audio and video (see AndroidMedia.kt); set once the app has a context. */
+    @Volatile override var media: app.palladium.engine.media.MediaPlatform? = null
     /**
      * No Java-heap headroom check: since API 26 (our minSdk) bitmap pixels live in native memory, not the Java heap. The old check
      * (Java headroom < 96 MB + 2x pixels) failed on script-heavy pages such as bbc.com/news and called System.gc() for every image,
@@ -72,10 +114,14 @@ class AndroidPlatform : Platform {
     private val lines = java.util.ArrayDeque<String>()
     private val time = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
     override fun log(msg: String) {
+        if (!BuildConfig.DEV_TOOLS) return   // release builds write no diagnostics at all: not to logcat, memory, the file or the self-test
         Log.d("Palladium", msg)
         val line = synchronized(lines) { (time.format(java.util.Date()) + " " + msg.take(4000)).also { if (lines.size >= 400) lines.removeFirst(); lines.addLast(it) } }
         diskLog?.add(line)
+        logSink?.invoke(line)
     }
+    /** The self-test's copy of every log line (with its time) while a run is going; any thread. */
+    @Volatile var logSink: ((String) -> Unit)? = null
     /** Recent engine log lines, newest first, for the in-app diagnostics view; then the end of the previous session's file log. */
     fun recentLog(): String = synchronized(lines) { lines.descendingIterator().asSequence().joinToString("\n") } +
         (diskLog?.previous?.takeIf { it.isNotEmpty() }?.let { "\n\n---- previous session (newest first) ----\n" + it.asReversed().joinToString("\n") } ?: "")
@@ -146,7 +192,7 @@ class MainThreadWatchdog(private val log: (String) -> Unit) {
                 if (stalled < STALL_MS) { reportedAt = 0; continue }
                 if (reportedAt != 0L && stalled < 3 * STALL_MS || reportedAt >= 3 * STALL_MS) continue
                 reportedAt = stalled; reports++
-                log(report(stalled))
+                try { log(report(stalled)) } catch (e: Throwable) { return@Thread }   // out of memory while describing a stall: stop reporting, never crash
             }
         }, "palladium-watchdog").also { it.isDaemon = true }.start()
     }

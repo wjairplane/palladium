@@ -8,8 +8,9 @@ import app.palladium.engine.css.ComputedStyle
  */
 fun fontOf(s: ComputedStyle): FontSpec {
     val italic = s.fontStyle == "italic" || s.fontStyle.startsWith("oblique"); val smallCaps = s.fontVariant == "small-caps"
-    s.fontMemo?.let { if (s.fontMemoFamilies === s.fontFamily && it.size == s.fontSize && it.weight == s.fontWeight && it.italic == italic && it.smallCaps == smallCaps) return it }
-    val f = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, italic, smallCaps)
+    val stretch = if (s.fontStretch == "normal") 100.0 else app.palladium.engine.font.FontFaceDef.stretchPercent(s.fontStretch)
+    s.fontMemo?.let { if (s.fontMemoFamilies === s.fontFamily && it.size == s.fontSize && it.weight == s.fontWeight && it.italic == italic && it.smallCaps == smallCaps && it.stretch == stretch && it.variations == (if (s.fontVariation == "normal") "" else s.fontVariation)) return it }
+    val f = FontSpec(s.fontFamily, s.fontSize, s.fontWeight, italic, smallCaps, stretch, if (s.fontVariation == "normal") "" else s.fontVariation)
     if (internedFonts.size > 4000) internedFonts.clear()
     val shared = internedFonts.putIfAbsent(f, f) ?: f
     s.fontMemo = shared; s.fontMemoFamilies = s.fontFamily

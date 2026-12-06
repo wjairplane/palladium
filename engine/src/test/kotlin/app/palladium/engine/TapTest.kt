@@ -20,7 +20,7 @@ import kotlin.test.*
  */
 @Timeout(60)
 class TapTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -102,7 +102,8 @@ class TapTest {
     /** The log says what each tap hit, what the handlers did and what the default action was. */
     @Test fun everyTapWritesOneLineSayingWhatHappened() {
         val t = open("document.getElementById('link').addEventListener('click', function () { window.handled = true })")
-        assertTrue(logs.toList().any { it.startsWith("load:") && it.contains(", url $base/start.html") }, "the load line names the page: $logs")
+        // the tab clears `loading` just before it logs the load line, so the line may arrive a moment after open() returns
+        waitFor(what = "the load line naming the page") { logs.toList().any { it.startsWith("load:") && it.contains(", url $base/start.html") } }
         t.click(link(t).firstChild, "(10,20)")
         waitFor(what = "tap line") { logs.toList().any { it.startsWith("tap:") } }
         val l = logs.toList().first { it.startsWith("tap:") }

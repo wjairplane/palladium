@@ -14,6 +14,9 @@ class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0
     var docId = 0
     /** history.pushState/replaceState state, as JSON. */
     var state: String? = null
+    /** The page that led here and its Referrer-Policy: a reload or Back sends the same `Referer` again, as browsers do. */
+    var referrer: String? = null
+    var referrerPolicy = ""
 }
 
 /** Callbacks into the UI layer. Invoked on the loader thread unless stated; UI must post to its main thread. */
@@ -22,6 +25,8 @@ interface TabListener {
     fun onLoadFinished(tab: Tab) {}
     fun onLoadFailed(tab: Tab, url: String, error: String) {}
     fun onInvalidate(tab: Tab) {}
+    /** The picture changed but the layout did not (a video frame, media controls): draw again. Default: [onInvalidate]. */
+    fun onRepaint(tab: Tab) = onInvalidate(tab)
     fun onOpenInNewTab(tab: Tab, url: String) {}
     fun onDownload(tab: Tab, url: String, mime: String, disposition: String?) {}
     fun onExternalUrl(tab: Tab, url: String) {}
@@ -39,9 +44,11 @@ interface TabListener {
     fun onScriptAction(tab: Tab, action: () -> Unit) = action()
     /** [Tab.progress] changed during a load (from the loader or the script thread). */
     fun onProgress(tab: Tab) {}
+    /** The engine ran out of memory (see [Tab.outOfMemory]): the tab's pages had their scripts stopped. Show a message; the app is still running. Any thread. */
+    fun onOutOfMemory(tab: Tab, where: String) {}
 }
 
-class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) {
+class Tab(val platform: Platform, val http: HttpClient, var listener: TabListener? = null) : Memory.Victim {
     /** The tab's `sessionStorage`: kept while the tab lives (across navigation and reloads), gone with it; never written to disk. */
     private val sessionStorage = WebStorage()
     @Volatile var page: Page = newPage()
@@ -60,8 +67,21 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     @Volatile private var generation = 0
     /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
     @Volatile private var loadingPage: Page? = null
-    private val loader = Executors.newSingleThreadExecutor { r -> Thread(r, "palladium-loader").also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
+    private val loader = Executors.newSingleThreadExecutor { r -> Memory.guard(Thread(r, "palladium-loader")).also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
+    init { Memory.register(this) }
+
+    /**
+     * Memory ran out somewhere in the engine (an engine thread died of an OutOfMemoryError: [Memory.threadFault]): the scripts of the
+     * shown page and of the page being loaded stop and the caches are dropped, so the heap comes back; the page stays as it is and the
+     * listener tells the user. Any thread.
+     */
+    override fun outOfMemory(where: String) {
+        for (p in listOfNotNull(page, loadingPage).distinct()) try { Memory.outOfMemory(p, where) } catch (_: Throwable) {}
+        listener?.onOutOfMemory(this, where)
+    }
+
+    override fun pagesInUse(): List<Page> = listOfNotNull(page, loadingPage).distinct()
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
     val title: String get() = page.title.ifEmpty { url }
@@ -84,15 +104,18 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.sessionStorage = sessionStorage
         p.liveScripts = true
         p.onInvalidate = { listener?.onInvalidate(this) }
+        p.onRepaint = { listener?.onRepaint(this) }
         p.onScrollRequest = { x, y -> listener?.onScrollTo(this, x, y) }   // window.scrollTo & co from page scripts
         p.onNavigate = { u, replace -> fromScript(p) { scriptLoad(p, u, replace) } }
         p.onUrlChange = { u, replace, state, fragment -> fromScript(p) { urlChanged(p, u, replace, state, fragment) } }
         p.onHistoryGo = { n -> fromScript(p) { go(n) } }
+        p.onSubmit = { f, s -> fromScript(p) { performSubmit(f, s) } }
+        p.onActivate = { n -> fromScript(p) { scriptActivation = true; try { activate(n) } finally { scriptActivation = false } } }
     }
 
     /** Requests from page [p]'s scripts (and default actions of taps) reach the tab through the listener (on its thread), and only while [p] is shown or loading. */
     private fun fromScript(p: Page, dropped: (() -> Unit)? = null, action: () -> Unit) {
-        val guarded: () -> Unit = { if (p === page || p === loadingPage) action() else if (dropped != null) dropped() }
+        val guarded: () -> Unit = { val top = p.topPage; if (top === page || top === loadingPage) action() else if (dropped != null) dropped() }
         val l = listener
         if (l != null) l.onScriptAction(this, guarded) else guarded()
     }
@@ -140,9 +163,13 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         return searchTemplate.replace("%s", URLEncoder.encode(t, "UTF-8"))
     }
 
-    fun navigate(input: String) = load(resolveInput(input))
+    fun navigate(input: String) = load(resolveInput(input), userActivated = true)
 
-    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null) {
+    /**
+     * Load [url]. [referrer] is the page that started it (null: the user, from the address bar), [userActivated] a navigation the user made
+     * (a tap, typing; `Sec-Fetch-User`), [referrerPolicy] overrides the page's policy (`rel=noreferrer`, a link's `referrerpolicy`).
+     */
+    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null) {
         // same-document fragment navigation
         val cur = history.getOrNull(index)?.url
         if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory && !loading) {
@@ -160,7 +187,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         history.getOrNull(index)?.scrollY = lastScrollY
         if (addHistory) { truncateForward(); history.add(HistoryEntry(url, url, 0.0, method, body, contentType)); index = history.size - 1 }
         val gen = ++generation
+        http.prefersDark = darkMode
         val entry = history.getOrNull(index)   // the entry this load fills in
+        val policy = referrerPolicy ?: if (referrer != null) page.referrerPolicy else entry?.referrerPolicy ?: ""
+        if (referrer != null) { entry?.referrer = referrer; entry?.referrerPolicy = policy }
+        val sentReferrer = referrer ?: entry?.referrer?.takeIf { !addHistory }
         current?.cancel(true)
         loading = true; progress = 10
         app.palladium.engine.page.Memory.note()
@@ -187,9 +218,10 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     resp = Response(url, 200, mapOf("content-type" to listOf(if (f.name.endsWith(".htm") || f.name.endsWith(".html")) "text/html" else "text/plain")), f.readBytes())
                 } else {
                     val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
-                    resp = http.fetch(Request(url, method, headers, body, referrer ?: cur))
+                    resp = http.fetch(Request(url, method, headers, body, sentReferrer, mode = "navigate", destination = "document", userActivated = userActivated || (!addHistory && referrer == null), referrerPolicy = policy, initiator = referrer))
                 }
                 p.timing.netMs = since()
+                p.referrer = app.palladium.engine.net.RequestPolicy.referer(sentReferrer, url, policy) ?: ""
                 if (gen != generation) return@submit
                 val mt = resp.mimeType
                 val disp = resp.header("content-disposition")
@@ -203,6 +235,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     return@submit
                 }
                 progress = 25
+                // the new page is going to be parsed and to fetch its scripts and styles: the page being left stops and frees its heap first
+                // (still shown until the new one is). Not earlier: a failed request or a download leaves it as it was.
+                page.retire()
                 p.loadResponse(resp)
                 if (gen != generation) return@submit
                 // the final URL (after redirects), unless the page's scripts already changed it (their pushState/replaceState edit the entries)
@@ -212,8 +247,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
                 else p.layout()
                 p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
-                if (page !== p) page.shutdown()
+                val old = page
                 page = p; loadingPage = null; p.setScriptsVisible(visible)
+                if (old !== p) old.release()
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 val c0 = System.nanoTime()
@@ -228,19 +264,26 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 prof = null
                 listener?.onLoadFinished(this)
                 listener?.onInvalidate(this)
+                scheduleMetaRefresh(p, gen)
                 val frag = resp.url.substringAfter('#', "")
                 if (frag.isNotEmpty()) scrollToFragment(frag)
                 else history.getOrNull(index)?.let { if (it.scrollY > 0 && !addHistory) listener?.onScrollTo(this, it.scrollY) }
             } catch (e: InterruptedException) {
             } catch (e: Throwable) {
-                if (e !is Exception && e !is OutOfMemoryError) throw e
                 if (gen != generation) return@submit
                 loading = false; progress = 100
-                if (e is OutOfMemoryError) { loaded?.let { app.palladium.engine.page.Memory.outOfMemory(it, "the load") }; app.palladium.engine.page.Memory.dropShared() }
-                val msg = if (e is OutOfMemoryError) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
-                val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
-                p.loadHtml(errorPage(url, msg), url)
-                p.layout(); page = p
+                // any error ends this load as a failed one (a StackOverflowError or a linkage error too: the tab must not stay "loading" for good)
+                val oom = Memory.isOom(e)
+                if (oom) { loaded?.let { Memory.outOfMemory(it, "the load") }; Memory.dropShared() }
+                val msg = if (oom) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
+                // the error page is tiny, but with the heap full even it can fail: then the old page stays and the listener still hears of it
+                try {
+                    val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
+                    p.loadHtml(errorPage(url, msg), url)
+                    p.layout()
+                    val old = page; page = p
+                    if (old !== p) old.release()
+                } catch (e2: Throwable) { platform.log("load: the error page failed too: ${e2.javaClass.simpleName}") }
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
             } finally {
@@ -249,6 +292,21 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 loaded?.let { if (it !== page) it.shutdown() }   // abandoned (navigated away, download, error): stop its scripts and fetch threads
             }
         }
+    }
+
+    private val refreshTimer by lazy { java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } } }
+
+    /**
+     * `<meta http-equiv=refresh content="N; url=...">`: after N seconds the tab loads that URL (as a replacement of the entry when N is 1 or less), unless the
+     * user went elsewhere meanwhile. Google answers a script-less client this way (the `<noscript>` of its results page). A refresh without a URL is ignored.
+     */
+    private fun scheduleMetaRefresh(p: Page, gen: Int) {
+        val m = p.doc.documentElement?.descendants()?.firstOrNull { it.isHtml("meta") && it.getAttribute("http-equiv")?.trim()?.lowercase() == "refresh" && it.hasAttribute("content") } ?: return
+        val r = parseMetaRefresh(m.getAttribute("content") ?: return) ?: return
+        val abs = UrlUtil.resolve(p.doc.url, r.second)
+        if (abs.startsWith("javascript:", ignoreCase = true)) return
+        platform.log("meta refresh: to $abs in ${r.first} s")
+        try { refreshTimer.schedule({ fromScript(p) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = p.url) } }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: java.util.concurrent.RejectedExecutionException) {}
     }
 
     /**
@@ -263,7 +321,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
         val old = page
         page = p; p.setScriptsVisible(visible)
-        if (old !== p) old.shutdown()
+        if (old !== p) old.release()
         listener?.onInvalidate(this)
         return true
     }
@@ -298,7 +356,28 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     // ------------------------------------------------------------------ interaction
-    var focused: Element? = null
+    /** The focused element (`document.activeElement`); lives on the document so that page scripts' `focus()`/`blur()` and taps agree. */
+    var focused: Element?
+        get() = deepFocus(page)
+        set(v) { page.doc.focusedElement = v }
+
+    /** The page (the tab's, or a frame of it) that owns [n]'s document. */
+    private fun pageOf(n: app.palladium.engine.dom.Node?): Page = page.ownerOf(n) ?: page
+    /** The focused element of [p]'s document, followed into the frame it is when that frame has a focused element of its own. */
+    private fun deepFocus(p: Page): Element? {
+        val e = p.doc.focusedElement?.takeIf { it.isConnected } ?: return null
+        val inner = p.frames.forElement(e)?.page?.let { deepFocus(it) }
+        return inner ?: e
+    }
+    /** Makes [e] (of [p]'s document) the focused element, and the frames around it focused in their parents; documents that had focus lose it. */
+    private fun setFocus(p: Page, e: Element?) {
+        clearFocus(page)
+        if (e == null) return
+        p.doc.focusedElement = e
+        var f = p.frameContext
+        while (f != null) { f.host.doc.focusedElement = f.element; f = f.host.frameContext }
+    }
+    private fun clearFocus(p: Page) { p.doc.focusedElement = null; for (c in p.frames.allContexts()) c.page?.doc?.focusedElement = null }
 
     /**
      * Handle a tap on [node] without waiting for page scripts: they get the click first, and its default action (follow a link,
@@ -306,7 +385,8 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
      * a listener called preventDefault or the tab moved to another page meanwhile. [done] then gets true if the tap was handled.
      */
     fun click(node: Node?, at: String = "", done: ((Boolean) -> Unit)? = null) {
-        val p = page
+        val p = pageOf(node)
+        p.markActivated()
         val v = p.doc.renderVersion
         val target = try { tapTarget(node) } catch (e: Exception) { "? ($e)" }
         val handlers = java.util.concurrent.atomic.AtomicReference("?")
@@ -324,6 +404,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             }
         }
     }
+
+    /** The policy a link asks for: `rel=noreferrer` sends none, else its own `referrerpolicy` attribute; null leaves the page's policy. */
+    private fun linkReferrerPolicy(a: Element): String? =
+        if (a.getAttribute("rel")?.lowercase()?.split(Regex("\\s+"))?.contains("noreferrer") == true) "no-referrer"
+        else app.palladium.engine.net.RequestPolicy.parsePolicy(a.getAttribute("referrerpolicy")).ifEmpty { null }
 
     /** What the last [activate] did, in words for the `tap:` line. */
     private var defaultNote = ""
@@ -349,6 +434,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
 
     /** The default action of a tap on [node]; true if it did something (navigation, control interaction). */
     private fun activate(node: Node?): Boolean {
+        if (mediaTap(node)) return true
         var n: Node? = node
         var label: Element? = null
         while (n != null) {
@@ -357,20 +443,24 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                     n.isHtml("a", "area") && n.hasAttribute("href") -> {
                         val href = n.getAttribute("href")!!.trim()
                         if (href.startsWith("javascript:")) { defaultNote = "none (javascript: link)"; return false }
-                        val abs = UrlUtil.resolve(page.doc.url, href)
+                        val op = pageOf(n)
+                        val abs = UrlUtil.resolve(op.doc.url, href)
                         val target = n.getAttribute("target")
                         if (n.hasAttribute("download")) { defaultNote = "download ${LogUrl.plain(abs)}"; listener?.onDownload(this, abs, "", "attachment"); return true }
+                        val frame = if (target == "_blank") null else op.navigationTarget(target)
+                        if (frame == null && target != "_blank" && op.parentPage != null && !op.mayNavigateTop(true)) { defaultNote = "none (a sandboxed frame may not navigate the page)"; return true }
                         if (target == "_blank") { defaultNote = "open in new tab ${LogUrl.plain(abs)}"; listener?.onOpenInNewTab(this, abs) }
+                        else if (frame != null) { defaultNote = "navigate frame ${LogUrl.plain(abs)}"; frame.navigate(abs) }
                         else {
                             val sameDoc = abs.contains('#') && abs.substringBefore('#') == url.substringBefore('#')
                             defaultNote = (if (sameDoc) "fragment of this page " else "navigate ") + LogUrl.plain(abs) + (if (loading && !sameDoc) " (cancels the load in progress)" else "")
-                            load(abs, referrer = page.url)
+                            load(abs, referrer = page.url, userActivated = !scriptActivation, referrerPolicy = linkReferrerPolicy(n))
                         }
                         return true
                     }
                     n.isHtml("label") -> { label = n }
                     n.isHtml("input") -> return activateInput(n)
-                    n.isHtml("textarea") -> { defaultNote = "focus text area"; focus(n); return true }
+                    n.isHtml("textarea") -> { defaultNote = "focus text area"; if (!scriptActivation) focus(n); return true }
                     n.isHtml("select") -> { defaultNote = "select"; if (!n.hasAttribute("disabled")) listener?.onSelectRequested(this, n); return true }
                     n.isHtml("button") -> {
                         defaultNote = "button"
@@ -393,11 +483,30 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
         label?.let { l ->
             val forId = l.getAttribute("for")
-            val ctl = if (forId != null) page.doc.getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
+            val ctl = if (forId != null) (l.document ?: page.doc).getElementById(forId) else l.descendants().firstOrNull { it.isHtml("input", "select", "textarea") }
             if (ctl != null) { defaultNote = "label: tap its control"; click(ctl); return true }
         }
         if (focused != null) focus(null)
         return false
+    }
+
+    /** A tap on a `<video controls>` / `<audio controls>`: the control under the finger (the hit test noted which) or, on the picture, play and pause. */
+    private fun mediaTap(node: Node?): Boolean {
+        val e = node as? Element ?: return false
+        if (!e.isHtml("video", "audio") || !e.hasAttribute("controls")) return false
+        val p = pageOf(node)
+        val hit = p.lastControlHit?.takeIf { it.element === e && System.currentTimeMillis() - it.at < 3000 }
+        p.lastControlHit = null
+        val st = p.media()?.stateFor(e) ?: return false
+        val kind = hit?.kind ?: app.palladium.engine.media.MediaControls.Kind.SURFACE
+        defaultNote = "media control $kind"
+        when (kind) {
+            app.palladium.engine.media.MediaControls.Kind.PLAY, app.palladium.engine.media.MediaControls.Kind.SURFACE -> st.togglePlay()
+            app.palladium.engine.media.MediaControls.Kind.MUTE -> st.setMuted(!st.muted)
+            app.palladium.engine.media.MediaControls.Kind.SEEK -> { val d = st.duration; if (d.isFinite() && hit != null) st.setCurrentTime(hit.fraction * d) }
+        }
+        p.requestRepaint()
+        return true
     }
 
     private fun activateInput(e: Element): Boolean {
@@ -408,38 +517,118 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             "radio" -> {
                 val name = e.getAttribute("name")
                 val form = Forms.formOf(e)
-                val group = (form?.let { Forms.controls(it) } ?: page.doc.documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
+                val group = (form?.let { Forms.controls(it) } ?: (e.document ?: page.doc).documentElement?.descendants()?.toList() ?: emptyList()).filter { it.isHtml("input") && Forms.inputType(it) == "radio" && it.getAttribute("name") == name && name != null }
                 for (r in group) r.checked = false
                 e.checked = true; relayout()
             }
             "submit", "image" -> Forms.formOf(e)?.let { submit(it, e) }
             "reset" -> Forms.formOf(e)?.let { Forms.reset(it); invalidate() }
             "button", "hidden", "file", "range", "color" -> {}
-            else -> focus(e)
+            else -> if (!scriptActivation) focus(e)
         }
         return true
     }
 
+    /** True while [activate] runs for a script's `click()`: it must not open the keyboard (browsers focus only on a user's tap). */
+    private var scriptActivation = false
+
+    /** The focused text field's value when it got focus, for the `change` event when it loses focus. */
+    private var valueAtFocus: Pair<Element, String>? = null
+
     fun focus(e: Element?) {
-        focused = e
+        val old = focused
+        setFocus(if (e != null) pageOf(e) else page, e)
         listener?.onFocusInput(this, e)
         invalidate()
+        if (old !== e) {
+            old?.let { fireChange(it) }
+            valueAtFocus = if (e != null && e.isHtml("input", "textarea")) e to Forms.value(e) else null
+            val po = old?.let { pageOf(it) }; val pn = e?.let { pageOf(it) }
+            // a focus move between two documents is two events in two realms: blur in the old one, focus in the new one
+            if (po != null && pn != null && po !== pn) {
+                po.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, null, trusted = true); false }
+                pn.dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(null, e, trusted = true); false }
+            } else (pn ?: po ?: page).dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old, e, trusted = true); false }
+        }
+    }
+
+    /** `change` for a text field whose value differs from when it got focus (on losing focus or Enter). */
+    private fun fireChange(e: Element) {
+        val v = valueAtFocus ?: return
+        if (v.first !== e) return
+        val now = Forms.value(e)
+        valueAtFocus = e to now
+        if (now != v.second) pageOf(e).dispatchAsync("change handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.simple("change", e, trusted = true); false }
     }
 
     fun setValue(e: Element, v: String) { e.formValue = v; invalidate() }
 
-    /** Implicit submission (Enter in a text field). */
-    fun submitFrom(e: Element) {
-        val form = Forms.formOf(e) ?: return
-        val submitter = Forms.controls(form).firstOrNull { (it.isHtml("button") && (it.getAttribute("type") ?: "submit").lowercase() == "submit") || (it.isHtml("input") && Forms.inputType(it) in setOf("submit", "image")) }
-        submit(form, submitter)
+    /** The user changed [e]'s text to [text] (typing, deleting, pasting): the value follows and the page gets an `input` event. */
+    fun userInput(e: Element, text: String, inputType: String = "insertText", data: String? = null) {
+        if (e.formValue == text || (e.formValue == null && Forms.value(e) == text)) return
+        e.formValue = text
+        e.document?.formStateChanged(e, looks = true)
+        invalidate()
+        pageOf(e).dispatchAsync("input handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.input(e, inputType, data, trusted = true); false }
     }
 
+    /**
+     * A key the user pressed in [e] ([key] "Enter", ...): `keydown` and `keypress` go to the page, and [done] (on the tab's thread) gets true if a
+     * listener prevented them; then `keyup` follows. A page without scripts answers false at once.
+     */
+    fun pressKey(e: Element, key: String, code: String, keyCode: Int, done: (prevented: Boolean) -> Unit) {
+        val p = pageOf(e)
+        p.dispatchAsync("key handler", true, null, { prevented ->
+            fromScript(p) { done(prevented); p.dispatchAsync("key handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.key("keyup", e, key, code, keyCode, trusted = true); false } }
+        }, INPUT_QUEUE_MS) { h -> val d = h.hub.key("keydown", e, key, code, keyCode, trusted = true); val k = if (key == "Enter") h.hub.key("keypress", e, key, code, keyCode, trusted = true) else false; d || k }
+    }
+
+    /**
+     * Enter in the focused field [e]: the page sees the key first; unless it prevented it, a text field submits its form (as a click on the form's
+     * submit button) and a text area gets a line break from [newline]. Also what the self-test's `key` action does.
+     */
+    fun pressEnter(e: Element, newline: (() -> Unit)? = null) {
+        pressKey(e, "Enter", "Enter", 13) { prevented ->
+            if (!prevented) {
+                if (e.isHtml("textarea")) newline?.invoke() else { fireChange(e); submitFrom(e) }
+            }
+        }
+    }
+
+    /** Typing without a keyboard (the self-test): focus [e] (events, no editor) and set its text, as if typed. */
+    fun typeInto(e: Element, text: String) {
+        val old = focused
+        if (old !== e) { old?.let { fireChange(it) }; setFocus(pageOf(e), e); valueAtFocus = e to Forms.value(e); pageOf(e).dispatchAsync("focus handler", true, null, { }, INPUT_QUEUE_MS) { h -> h.hub.focusMoved(old?.takeIf { pageOf(it) === pageOf(e) }, e, trusted = true); false } }
+        userInput(e, text, "insertText", text)
+    }
+
+    /** Implicit submission (Enter in a text field): a click on the form's default button if it has one, else the form is submitted when it has a single text field. */
+    fun submitFrom(e: Element) {
+        val form = Forms.formOf(e) ?: return
+        val controls = Forms.controls(form)
+        val button = controls.firstOrNull { (it.isHtml("button") && (it.getAttribute("type") ?: "submit").lowercase() == "submit") || (it.isHtml("input") && Forms.inputType(it) in setOf("submit", "image")) }
+        if (button != null) { if (!button.hasAttribute("disabled")) click(button, "[enter in field]") }
+        else if (controls.count { it.isHtml("input") && Forms.inputType(it) in setOf("text", "search", "email", "url", "tel", "password", "number") } <= 1) submit(form, null)
+    }
+
+    /** The user submitted [form] (a tap on a submit button): constraint validation, then the page's `submit` event, and unless it was cancelled the form is sent. */
     fun submit(form: Element, submitter: Element?) {
-        val s = Forms.submission(form, submitter, page.doc.url) ?: return
-        focus(null)
+        val p = pageOf(form)
+        if (!form.hasAttribute("novalidate") && submitter?.hasAttribute("formnovalidate") != true) {
+            val bad = app.palladium.engine.js.dom.FormApis.invalidControls(form)
+            if (bad.isNotEmpty()) { platform.log("form: not submitted, ${bad.size} required field(s) empty"); focus(bad.first()); return }
+        }
+        p.dispatchAsync("submit handler", true, null, { prevented -> fromScript(p) { if (!prevented) performSubmit(form, submitter, userActivated = true) else platform.log("form: submit event cancelled by the page") } }) { h -> !h.hub.submit(form, submitter, trusted = true) }
+    }
+
+    /** Send [form] (no `submit` event: that was fired already, or this is `form.submit()`). */
+    private fun performSubmit(form: Element, submitter: Element?, userActivated: Boolean = false) {
+        val op = pageOf(form)
+        val s = Forms.submission(form, submitter, op.doc.url) ?: return
+        if (focused != null) focus(null)
+        op.navigationTarget(s.target)?.let { it.navigate(s.url, s.method, s.body, s.contentType); return }
         if (s.target == "_blank") { listener?.onOpenInNewTab(this, s.url); return }
-        load(s.url, s.method, s.body, s.contentType, referrer = page.url)
+        load(s.url, s.method, s.body, s.contentType, referrer = page.url, userActivated = userActivated)
     }
 
     fun selectOption(sel: Element, index: Int) { sel.selectedIndex = index; relayout() }
@@ -447,8 +636,14 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun invalidate() { listener?.onInvalidate(this) }
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
-    fun close() { generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
-    private companion object { /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L }
+    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    private companion object {
+        /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L
+        private val REFRESH = Regex("""^\s*(\d+(?:\.\d*)?|\.\d+)\s*[;,]\s*(?:url\s*=\s*)?(['"]?)(.*?)\2\s*$""", RegexOption.IGNORE_CASE)
+        /** (delay in seconds, url) of a refresh `content` value, or null if it has no URL. */
+        fun parseMetaRefresh(content: String): Pair<Double, String>? { val m = REFRESH.find(content.trim()) ?: return null; val u = m.groupValues[3].trim(); return if (u.isEmpty()) null else (m.groupValues[1].toDoubleOrNull() ?: return null) to u }
+        /** How long typing, keys and focus changes wait for a busy page before they are dropped (a tap is dropped after 300 ms; a typed letter must not be). */ const val INPUT_QUEUE_MS = 20_000L
+    }
 }
 
 private val SCHEME = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")

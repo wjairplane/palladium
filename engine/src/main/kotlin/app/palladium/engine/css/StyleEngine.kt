@@ -146,12 +146,29 @@ object MediaEval {
     }
 }
 
-private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int)
+/**
+ * [scope]: the shadow root whose sheet the rule is from (null: the document's, or the UA's). [level]: for the cascade between contexts: a
+ * normal declaration from the outer context (the document's rules on a host, `::part()` rules) beats an inner one (`:host`, `::slotted()`),
+ * an important one loses to it; rules of one context all have the same level, so it only matters where both apply to one element.
+ */
+private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int, val scope: ShadowRoot? = null, val level: Int = 1) {
+    /** Filed under several keys (a subject `:is(.a, #b, p)`): an element with two of them finds it twice, so [StyleEngine.collectFrom] checks before adding. */
+    @JvmField var multi = false
+}
+
+/** A stylesheet that belongs to a shadow tree (a `<style>`, a stylesheet `<link>` or an adopted sheet in it): its rules apply there only. */
+class ScopedSheet(val root: ShadowRoot, val sheet: Stylesheet, val media: String)
 
 class StyleEngine(var env: Env) {
     /** Rules by the key of their last compound; those for pseudo-elements apart, so an element's own pass never scans them and its `::before`/`::after` passes scan only them. */
-    private class Index { val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0 }
+    private class Index {
+        val byId = HashMap<String, ArrayList<Indexed>>(); val byClass = HashMap<String, ArrayList<Indexed>>(); val byTag = HashMap<String, ArrayList<Indexed>>(); val universal = ArrayList<Indexed>(); var size = 0
+        /** Rules with `:host` as their subject, `::slotted()` and `::part()`: tried only where a shadow tree makes them possible. */
+        val host = ArrayList<Indexed>(); val slotted = ArrayList<Indexed>(); val parts = ArrayList<Indexed>()
+    }
     private val main = Index(); private val pseudos = Index()
+    /** Rules of shadow roots' sheets by root: ([main]-like, pseudo-element) indexes. A root's rules only match inside its tree (and its host, slotted nodes and parts). */
+    private val scoped = java.util.IdentityHashMap<ShadowRoot, Pair<Index, Index>>()
     /** Pseudo-element styles by element: (pseudo, parent style, result), for the parent style they were computed under. */
     private val pseudoMemo = java.util.IdentityHashMap<Element, ArrayList<Any?>>()
     private var seq = 0
@@ -168,12 +185,18 @@ class StyleEngine(var env: Env) {
         addRules(sheet.rules, origin)
     }
 
-    private fun addRules(rules: List<Rule>, origin: Int) {
+    /** The rules of a stylesheet in [root]'s shadow tree (a `<style>`, a `<link>`, an adopted sheet). */
+    fun addScoped(root: ShadowRoot, sheet: Stylesheet, media: String = "") {
+        if (media.isNotBlank() && !media(media)) return
+        addRules(sheet.rules, 1, root)
+    }
+
+    private fun addRules(rules: List<Rule>, origin: Int, scope: ShadowRoot? = null) {
         for (r in rules) when (r) {
-            is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++))
-            is MediaRule -> if (media(r.query)) addRules(r.rules, origin)
-            is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin)
-            is LayerRule -> addRules(r.rules, origin)
+            is StyleRule -> for (s in r.selectors) index(Indexed(s, r, origin, seq++, scope, if (scope == null || s.isPartRule) 1 else 0))
+            is MediaRule -> if (media(r.query)) addRules(r.rules, origin, scope)
+            is SupportsRule -> if (supports(r.cond)) addRules(r.rules, origin, scope)
+            is LayerRule -> addRules(r.rules, origin, scope)
             is FontFaceRule -> fontFaces.add(r)
             is KeyframesRule -> keyframes[r.name] = r
             is ImportRule -> imports.add(r)
@@ -186,17 +209,7 @@ class StyleEngine(var env: Env) {
 
     fun pendingImports(): List<ImportRule> = imports.toList().also { imports.clear() }
 
-    /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
-    private fun supports(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
-    private fun supportsNow(c: String): Boolean {
-        val t = c.trim().lowercase()
-        if (t.startsWith("not ")) return !supports(t.substring(4))
-        if (t.startsWith("selector(")) return true
-        val parts = SUPPORTS_DECL.findAll(t).toList()
-        if (parts.isEmpty()) return false
-        val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
-        return if (t.contains(" or ")) ok.any { it } else ok.all { it }
-    }
+    private fun supports(c: String): Boolean = supportsCondition(c)
 
     /** What the indexed selectors look at besides an element and its ancestors, for [restyle]: siblings before it, siblings after it, descendants. */
     var siblingSensitive = false; private set
@@ -267,11 +280,19 @@ class StyleEngine(var env: Env) {
     }
 
     private fun index(ix: Indexed) {
+        val sc = ix.scope
+        // `:host` and `::slotted()` mean nothing in the document's own sheets
+        if (sc == null && (ix.sel.isHostRule || ix.sel.isSlottedRule)) return
         noteSelector(ix.sel)
-        put(if (ix.sel.pseudoElement != null) pseudos else main, ix)
+        val pair = if (sc == null) null else scoped.getOrPut(sc) { Index() to Index() }
+        val pe = ix.sel.pseudoElement != null
+        put(if (pair != null) (if (pe) pair.second else pair.first) else if (pe) pseudos else main, ix)
     }
     private fun put(t: Index, ix: Indexed) {
         t.size++
+        if (ix.sel.isPartRule) { t.parts.add(ix); return }
+        if (ix.sel.isSlottedRule) { t.slotted.add(ix); return }
+        if (ix.sel.isHostRule && ix.sel.compounds.last().parts.any { it is Simple.Pseudo && (it.name == "host" || it.name == "host-context") }) { t.host.add(ix); return }
         val byId = t.byId; val byClass = t.byClass; val byTag = t.byTag; val universal = t.universal
         val last = ix.sel.compounds.last().parts
         val id = last.filterIsInstance<Simple.Id>().firstOrNull()
@@ -280,30 +301,83 @@ class StyleEngine(var env: Env) {
         if (cls != null) { byClass.getOrPut(cls.cls) { ArrayList() }.add(ix); return }
         val tag = last.filterIsInstance<Simple.Type>().firstOrNull()
         if (tag != null) { byTag.getOrPut(tag.name.lowercase()) { ArrayList() }.add(ix); return }
+        // a subject that is only `:is(...)`/`:where(...)` (NYT: 70% of all selector tests were these, tried against every element): file it under the
+        // keys of the alternatives, if each of them has one
+        val any = last.firstOrNull { it is Simple.Pseudo && (it.name == "is" || it.name == "where" || it.name == "matches") && !it.inner.isNullOrEmpty() } as Simple.Pseudo?
+        if (any != null) {
+            val keys = LinkedHashSet<String>()
+            for (alt in any.inner!!) {
+                val ps = alt.compounds.last().parts
+                val k = ps.firstNotNullOfOrNull { it as? Simple.Id }?.let { "i:" + it.id } ?: ps.firstNotNullOfOrNull { it as? Simple.Class }?.let { "c:" + it.cls }
+                    ?: ps.firstNotNullOfOrNull { it as? Simple.Type }?.let { "t:" + it.name.lowercase() }
+                if (k == null) { keys.clear(); break }
+                keys.add(k)
+            }
+            if (keys.isNotEmpty()) {
+                ix.multi = keys.size > 1
+                for (k in keys) when (k[0]) { 'i' -> byId.getOrPut(k.substring(2)) { ArrayList() }.add(ix); 'c' -> byClass.getOrPut(k.substring(2)) { ArrayList() }.add(ix); else -> byTag.getOrPut(k.substring(2)) { ArrayList() }.add(ix) }
+                return
+            }
+        }
         universal.add(ix)
     }
 
-    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean)
+    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean, val level: Int = 1)
+
+    /** The shadow root [e] is in, or null for the document's tree (and detached trees). */
+    private fun scopeOf(e: Element): ShadowRoot? { var x: Node = e; while (true) x = x.parent ?: return x as? ShadowRoot }
 
     /** The rules whose selectors match [e] (as [pseudo]), into [out]: what its style is built from, besides hints and inline style. */
     private fun collectRules(e: Element, pseudo: String?, out: ArrayList<Indexed>) {
+        val d = e.document
+        if (d != null && d.shadowCount > 0) { collectScoped(e, pseudo, out, d); return }
         val t = if (pseudo == null) main else pseudos
+        if (t.size == 0) return
+        collectFrom(t, e, pseudo, out, ctx)
+    }
+    private fun collectFrom(t: Index, e: Element, pseudo: String?, out: ArrayList<Indexed>, c: MatchContext, uaOnly: Boolean = false) {
         if (t.size == 0) return
         fun consider(list: List<Indexed>?) {
             if (list == null) return
-            for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, ctx)) out.add(ix)
+            for (ix in list) if ((!uaOnly || ix.origin == 0) && ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c) && !(ix.multi && out.any { it === ix })) out.add(ix)
         }
         if (e.id.isNotEmpty()) consider(t.byId[e.id])
-        for (c in e.classList) consider(t.byClass[c])
+        for (cl in e.classList) consider(t.byClass[cl])
         consider(t.byTag[e.localName]); if (e.namespace != Element.HTML_NS) consider(t.byTag[e.localName.lowercase()])
         consider(t.universal)
+    }
+    private fun collectList(list: List<Indexed>, e: Element, pseudo: String?, out: ArrayList<Indexed>, c: MatchContext) {
+        for (ix in list) if (ix.sel.pseudoElement == pseudo && ix.sel.matches(e, c)) out.add(ix)
+    }
+    /**
+     * [collectRules] on a page with shadow DOM: an element is matched by the rules of its own tree only (the document's, or its shadow root's);
+     * besides, a host by `:host` rules of its own root, a node a host's slot takes by that root's `::slotted()` rules, and a part by the `::part()`
+     * rules of the tree its host is in.
+     */
+    private fun collectScoped(e: Element, pseudo: String?, out: ArrayList<Indexed>, d: Document) {
+        val scope = scopeOf(e)
+        if (scope == null) collectFrom(if (pseudo == null) main else pseudos, e, pseudo, out, ctx)
+        else {
+            // the user agent's rules apply everywhere; the document's author rules don't reach into a shadow tree
+            collectFrom(if (pseudo == null) main else pseudos, e, pseudo, out, ctx, uaOnly = true)
+            scoped[scope]?.let { collectFrom(if (pseudo == null) it.first else it.second, e, pseudo, out, ctx.scoped(scope)) }
+        }
+        e.shadow?.let { sr -> scoped[sr]?.let { collectList((if (pseudo == null) it.first else it.second).host, e, pseudo, out, ctx.scoped(sr)) } }
+        val p = e.parent
+        if (p is Element) p.shadow?.let { sr -> scoped[sr]?.let { collectList((if (pseudo == null) it.first else it.second).slotted, e, pseudo, out, ctx.scoped(sr)) } }
+        if (scope != null) {
+            val hostScope = scopeOf(scope.host)
+            val t = if (hostScope == null) (if (pseudo == null) main else pseudos) else scoped[hostScope]?.let { if (pseudo == null) it.first else it.second }
+            if (t != null) collectList(t.parts, e, pseudo, out, ctx.scoped(hostScope))
+        }
     }
 
     private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): List<Match> {
         val out = ArrayList<Match>()
-        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important))
-        for (d in hints) out.add(Match(d, 1, -1, -1, false))
-        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important)) }
+        // important: the outer context loses (level 0), the inner wins (1); normal: the other way round
+        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important, if (d.important) 1 - ix.level else ix.level))
+        for (d in hints) out.add(Match(d, 1, -1, -1, false, 0))
+        inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important, 2)) }
         return out
     }
 
@@ -366,16 +440,31 @@ class StyleEngine(var env: Env) {
     private fun buildStyle(e: Element, parent: ComputedStyle?, pseudo: String?, matches: List<Match>): ComputedStyle? {
         if (pseudo != null && matches.isEmpty()) return null
         // sort: normal before important; within, origin then specificity then order
-        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.spec }, { it.order }))
+        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.level }, { it.spec }, { it.order }))
         // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
         var custom: Map<String, String> = parent?.customProps ?: emptyMap()
-        if (sorted.any { it.decl.prop.startsWith("--") }) { val m = HashMap(custom); for (x in sorted) if (x.decl.prop.startsWith("--")) m[x.decl.prop] = x.decl.value; custom = m }
+        if (sorted.any { it.decl.prop.startsWith("--") }) {
+            // only what differs from the inherited value is kept (a design system declares its hundreds of tokens on many elements, mostly with the values they inherit anyway)
+            val own = HashMap<String, String>(); for (x in sorted) if (x.decl.prop.startsWith("--")) own[x.decl.prop] = x.decl.value
+            own.entries.removeIf { custom[it.key] == it.value || it.value.trim().lowercase().let { v -> v == "inherit" || v == "unset" } }   // `--x: inherit` and `unset` keep the inherited value
+            if (own.isNotEmpty()) custom = CustomProps.extend(custom, own)
+        }
         val longs = LinkedHashMap<String, String>()
+        // light-dark(a, b) takes a or b by the element's own color-scheme (its declaration, else the inherited one)
+        var darkScheme: Boolean? = null
         for (m in sorted) {
             val p = m.decl.prop
             if (p.startsWith("--")) continue
             var v = m.decl.value
             if (v.contains("var(")) v = substituteVars(v, custom, 0) ?: continue
+            if (v.contains("light-dark(")) {
+                if (darkScheme == null) {
+                    var cscheme = parent?.colorScheme ?: "normal"
+                    for (x in sorted) if (x.decl.prop == "color-scheme") cscheme = x.decl.value.let { if (it.contains("var(")) substituteVars(it, custom, 0) ?: cscheme else it }.trim().lowercase()
+                    darkScheme = usesDark(cscheme, env.darkMode)
+                }
+                v = resolveLightDark(v, darkScheme == true)
+            }
             if (pseudo != null || true) Shorthands.expand(p, v, longs)
         }
         // keywords
@@ -416,11 +505,33 @@ class StyleEngine(var env: Env) {
             val comma = topComma(inner)
             val name = (if (comma >= 0) inner.substring(0, comma) else inner).trim()
             val fallback = if (comma >= 0) inner.substring(comma + 1).trim() else null
-            var rep = custom[name]
+            var rep = custom[name]?.takeUnless { it.trim().equals("initial", true) }   // `--x: initial` is the guaranteed-invalid value: var() takes its fallback
             if (rep != null && rep.contains("var(")) rep = substituteVars(rep, custom, depth + 1)
             if (rep == null) { rep = fallback?.let { if (it.contains("var(")) substituteVars(it, custom, depth + 1) else it } ?: return null }
             s = s.substring(0, i) + rep.trim() + s.substring(j + 1)
         }
+    }
+    /** The used scheme for a `color-scheme` value: `dark` alone is dark, `light dark` follows the user's preference, anything else is light. */
+    private fun usesDark(scheme: String, preferDark: Boolean): Boolean {
+        val w = scheme.split(' ').filter { it.isNotEmpty() && it != "only" }
+        val l = "light" in w; val d = "dark" in w
+        return if (d && l) preferDark else d
+    }
+    /** Replaces every `light-dark(a, b)` in [v] by `a` or `b` (nested ones included). Left as it is when malformed. */
+    private fun resolveLightDark(v: String, dark: Boolean): String {
+        var s = v; var guard = 0
+        while (guard++ < 32) {
+            var i = s.indexOf("light-dark(")
+            while (i > 0 && (s[i - 1].isLetterOrDigit() || s[i - 1] == '-')) i = s.indexOf("light-dark(", i + 1)
+            if (i < 0) return s
+            var d = 0; var j = i + 10
+            while (j < s.length) { if (s[j] == '(') d++ else if (s[j] == ')') { d--; if (d == 0) break }; j++ }
+            if (j >= s.length) return s
+            val inner = s.substring(i + 11, j); val c = topComma(inner)
+            if (c < 0) return s
+            s = s.substring(0, i) + (if (dark) inner.substring(c + 1) else inner.substring(0, c)).trim() + s.substring(j + 1)
+        }
+        return s
     }
     private fun topComma(s: String): Int { var d = 0; for ((i, c) in s.withIndex()) { if (c == '(') d++ else if (c == ')') d-- else if (c == ',' && d == 0) return i }; return -1 }
 
@@ -455,8 +566,19 @@ class StyleEngine(var env: Env) {
         /** Restyle [x]'s descendants that have one of [keys] (all of them for "*"). */
         fun below(x: Element, keys: Set<String>) {
             if ("*" in keys) { subtree.add(x); return }
-            for (d in x.descendants()) if (hasKey(d, keys)) self.add(d)
+            for (d in (if (doc.shadowCount > 0) x.deepDescendants() else x.descendants())) if (hasKey(d, keys)) self.add(d)   // `:host(.a) b` reaches into the host's shadow tree
         }
+        /**
+         * Shadow DOM: a change that can move nodes between slots or change what a slot shows (a slot attribute, a slot's name, nodes inserted or removed
+         * under a host or in a shadow tree) changes the flat tree below the host: the host's whole flat subtree is styled again.
+         */
+        fun hostOf(n: Node?): Element? {
+            if (n == null) return null
+            if (n is Element && n.shadow != null) return n
+            val root = n.treeRoot()
+            return (root as? ShadowRoot)?.host
+        }
+        fun flatChange(n: Node?) { if (doc.shadowCount > 0) hostOf(n)?.let { subtree.add(it) } }
         // neighbours whose own match may change, and below them what looks at siblings for an ancestor's sake
         fun mark(x: Element) { self.add(x); if (siblingSubjects.isNotEmpty()) below(x, siblingSubjects) }
         fun around(p: Node, before: Int, from: Int) {
@@ -466,18 +588,20 @@ class StyleEngine(var env: Env) {
             if (lastSensitive) { prevElement(p, before)?.let { mark(it) }; nextElement(p, from)?.let { mark(it) } }   // :last-child, :only-child
         }
         for ((k, e) in changes.attrs.withIndex()) {
+            if (doc.shadowCount > 0 && (changes.attrNames[k] == "slot" || changes.attrNames[k] == "name")) { flatChange(e.parent); flatChange(e) }
             val (keys, sib) = attrReach(changes, k)
             self.add(e); if (keys != null) below(e, keys)
             if (sib && siblingSensitive) following(e)
         }
         for (c in changes.inserted) {
             val p = c.parent ?: continue
+            flatChange(p)
             if (c !is Element) { allChildren(p); continue }   // a fragment or the like: everything there
             subtree.add(c)
             val i = c.indexIn(p)
             around(p, i, i + 1)
         }
-        for ((k, p) in changes.removed.withIndex()) { val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
+        for ((k, p) in changes.removed.withIndex()) { flatChange(p); val i = minOf(changes.removedAt[k], p.children.size); around(p, i, i) }
         for (p in changes.textChanged) if (p is Element) self.add(p)
         // sheets added since [old] (see [adopting]): the elements their rules match
         if (newRules != null) doc.documentElement?.let { r -> self.add(r); for (d in r.descendants()) if (newRules(d)) self.add(d) }
@@ -517,7 +641,7 @@ class StyleEngine(var env: Env) {
             map[e] = cs
             if (cs.display == "none") return
             f.push(e)
-            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
+            for ((i, c) in e.flatChildren().withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs, kept, d) }
             f.pop()
         }
         try { doc.documentElement?.let { walk(it, null, true, false) } } finally { ctx = base }
@@ -559,7 +683,7 @@ class StyleEngine(var env: Env) {
             map[e] = cs
             if (cs.display == "none") return
             f.push(e)
-            for ((i, c) in e.children.withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
+            for ((i, c) in e.flatChildren().withIndex()) { c.indexHint = i; if (c is Element) walk(c, cs) }
             f.pop()
         }
         doc.documentElement?.let { walk(it, null) }
@@ -567,6 +691,19 @@ class StyleEngine(var env: Env) {
     }
 
     companion object {
+        /** `@supports` conditions don't depend on the page: answered once per text for the whole process. */
+        fun supportsCondition(c: String): Boolean = SUPPORTS_MEMO[c] ?: supportsNow(c).also { if (SUPPORTS_MEMO.size > 2000) SUPPORTS_MEMO.clear(); SUPPORTS_MEMO[c] = it }
+        private fun supportsNow(c: String): Boolean {
+            val t = c.trim().lowercase()
+            if (t.startsWith("not ")) return !supportsCondition(t.substring(4))
+            if (t.startsWith("selector(")) return true
+            val parts = SUPPORTS_DECL.findAll(t).toList()
+            if (parts.isEmpty()) return false
+            val ok = parts.map { m -> val p = m.groupValues[1]; p in KNOWN_PROPS || p.startsWith("--") || Shorthands.isShorthand(p) }
+            return if (t.contains(" or ")) ok.any { it } else ok.all { it }
+        }
+
+
         private val SUPPORTS_MEMO = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
         private val SUPPORTS_DECL = Regex("\\(\\s*([a-z-]+)\\s*:\\s*([^)]*(?:\\([^)]*\\)[^)]*)*)\\)")
         private const val MAX_HAS_WALK = 20000
@@ -582,10 +719,35 @@ class StyleEngine(var env: Env) {
         val KNOWN_PROPS = setOf("display", "position", "float", "clear", "visibility", "overflow", "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding", "border", "border-radius", "top", "right", "bottom", "left", "z-index",
             "color", "background", "background-color", "background-image", "font", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration", "text-transform", "white-space", "opacity", "box-shadow", "transform",
             "transition", "animation", "flex", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "align-content", "gap", "grid", "grid-template-columns", "grid-template-rows", "grid-template-areas", "grid-area", "grid-column", "grid-row", "order",
-            "aspect-ratio", "object-fit", "box-sizing", "content", "cursor", "pointer-events", "user-select", "letter-spacing", "word-spacing", "text-overflow", "overflow-wrap", "word-break", "vertical-align", "list-style", "outline", "filter", "backdrop-filter", "clip-path", "mix-blend-mode",
+            "aspect-ratio", "object-fit", "box-sizing", "content", "cursor", "pointer-events", "user-select", "letter-spacing", "word-spacing", "text-overflow", "overflow-wrap", "word-break", "vertical-align", "list-style", "outline", "filter", "backdrop-filter", "clip-path", "clip", "mix-blend-mode",
             "inset", "column-count", "columns", "table-layout", "border-collapse", "border-spacing", "resize", "appearance", "scroll-behavior", "accent-color", "caret-color", "color-scheme", "will-change", "contain", "isolation", "translate", "rotate", "scale", "place-items", "place-content", "place-self", "row-gap", "column-gap", "text-wrap", "text-indent", "tab-size", "quotes", "counter-reset", "counter-increment", "-webkit-line-clamp", "line-clamp", "-webkit-appearance", "-webkit-text-fill-color", "-webkit-box-orient", "writing-mode")
     }
 }
 
 // sets the hot paths test against, built once
 private val SET_STYLEENGINE_1 = setOf("and", "or", "not")
+
+
+/**
+ * An element's custom properties: its own differing declarations over its parent's map, which is shared, not copied. nytimes.com declares about 1500
+ * `--x` variables and used to copy the whole inherited map for each element that declared any: 3 million map entries, about 100 MB. Lookups walk at most
+ * [MAX_DEPTH] links; past that the chain is flattened into one map. `equals` is conservative (same parent object and equal own declarations, else not
+ * equal): it only decides that a restyled element kept its style, where a false "different" costs a restyle at most.
+ */
+class CustomProps private constructor(private val parent: Map<String, String>, private val own: Map<String, String>, val depth: Int) : AbstractMap<String, String>() {
+    private val flat: Map<String, String> by lazy(LazyThreadSafetyMode.PUBLICATION) { HashMap(parent).also { it.putAll(own) } }
+    override fun get(key: String): String? = own[key] ?: parent[key]
+    override fun containsKey(key: String) = own.containsKey(key) || parent.containsKey(key)
+    override val entries: Set<Map.Entry<String, String>> get() = flat.entries
+    override val size: Int get() = flat.size
+    override fun equals(other: Any?) = other === this || (other is CustomProps && other.parent === parent && own == other.own)
+    override fun hashCode() = own.hashCode() * 31 + System.identityHashCode(parent)
+    companion object {
+        const val MAX_DEPTH = 6
+        fun extend(parent: Map<String, String>, own: HashMap<String, String>): Map<String, String> = when {
+            parent.isEmpty() -> own
+            parent is CustomProps && parent.depth >= MAX_DEPTH -> HashMap(parent.flat).also { it.putAll(own) }
+            else -> CustomProps(parent, own, (parent as? CustomProps)?.depth?.plus(1) ?: 1)
+        }
+    }
+}

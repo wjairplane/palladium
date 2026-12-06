@@ -18,7 +18,7 @@ import kotlin.test.*
  */
 @Timeout(60)
 class ImagesTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -29,7 +29,7 @@ class ImagesTest {
         override fun log(msg: String) { logs.add(msg) }
         override val imageAccept = "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
     }
-    private val requests = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val servers = ArrayList<HttpServer>()
     private val pages = ArrayList<Page>()
     @AfterTest fun stop() { pages.forEach { it.shutdown() }; servers.forEach { it.stop(0) } }

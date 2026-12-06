@@ -15,11 +15,13 @@ object JsShell {
         is JSArray -> if (depth > 2) "[Array]" else "[ " + (0 until v.length.toInt()).joinToString(", ") { inspect(v.getIndex(it), depth + 1) } + " ]"
         is JSFunctionBase -> "[Function: ${v.getOwnData("name")}]"
         is JSError -> JS.toStringSafe(v.get("stack"))
-        is JSObject -> if (depth > 2) "[Object]" else "{ " + v.ownKeys().filter { v.getOwnProperty(it)?.enumerable == true }.joinToString(", ") { "${it}: ${inspect(v.get(it, v), depth + 1)}" } + " }"
+        is JSObject -> if (depth > 2) "[Object]" else "{ " + v.ownKeys().filter { v.isEnumerableOwn(it) }.joinToString(", ") { "${it}: ${inspect(v.get(it, v), depth + 1)}" } + " }"
         else -> JS.toStringSafe(v)
     }
 
     @JvmStatic fun main(args: Array<String>) {
+        if (System.getenv("JS_TRACE_CAUGHT") == "1") JsDebug.caught = { ex, f -> System.err.println("caught: " + JsDebug.describeCaught(ex, f)) }
+        if (System.getenv("JS_TRACE_EVAL") == "1") JsDebug.evalSource = { System.err.println("eval: len=" + it.length + " " + it.take(300).replace('\n', ' ')) }
         val r = Realm()
         installConsole(r) { println(it) }
         r.errorReporter = { println("Uncaught " + inspect(it, 0)) }

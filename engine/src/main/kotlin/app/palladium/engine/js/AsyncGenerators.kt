@@ -52,7 +52,7 @@ object AsyncGenerators {
         fun enqueue(t: Any?, mode: Int, value: Any?): Any? {
             val cap = newPromiseCapability()
             val g = t as? JSAsyncGenerator
-            if (g == null) { cap.reject(makeError(typeErrorProto, "next method called on incompatible receiver ${JS.toStringSafe(t)}")); return cap.promise }
+            if (g == null) { cap.reject(makeError(typeErrorProto, "next method called on incompatible receiver ${objectLabel(t)}")); return cap.promise }
             g.queue.addLast(JSAsyncGenerator.Request(mode, value, cap))
             if (g.state != 2 && g.state != 3) drain(r, g)
             return cap.promise
@@ -85,7 +85,7 @@ object AsyncGenerators {
                 val res: Any? = if (rec.array != null) {
                     val v = vm.iterStep(rec)
                     if (v === Hole) iterResult(Undefined, true) else iterResult(v, false)
-                } else call(rec.next, rec.iterator, if (a.isEmpty()) emptyArray() else arrayOf(a[0]))
+                } else call(rec.next, rec.iterator, if (a.isEmpty()) NO_ARGS else arrayOf(a[0]))
                 continuation(res, cap, rec, true)
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
@@ -98,7 +98,7 @@ object AsyncGenerators {
                 val it = rec.iterator as JSObject
                 val ret = it.get("return", it)
                 if (JS.isNullish(ret)) cap.resolve(iterResult(a.arg(0), true))
-                else continuation(call(ret, it, if (a.isEmpty()) emptyArray() else arrayOf(a[0])), cap, rec, false)
+                else continuation(call(ret, it, if (a.isEmpty()) NO_ARGS else arrayOf(a[0])), cap, rec, false)
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
         }
@@ -113,7 +113,7 @@ object AsyncGenerators {
                     rec.done = false
                     try { vm.closeIter(rec) } catch (x: JSException) {}
                     cap.reject(makeError(typeErrorProto, "The iterator does not provide a 'throw' method"))
-                } else continuation(call(th, it, if (a.isEmpty()) emptyArray() else arrayOf(a[0])), cap, rec, true)
+                } else continuation(call(th, it, if (a.isEmpty()) NO_ARGS else arrayOf(a[0])), cap, rec, true)
             } catch (e: JSException) { cap.reject(e.value) }
             cap.promise
         }

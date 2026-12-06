@@ -5,3 +5,7 @@ local.properties
 .idea/
 captures/
 *.apk
+*.jks
+*.keystore
+*.p12
+.kotlin/

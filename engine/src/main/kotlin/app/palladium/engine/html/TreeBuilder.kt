@@ -11,7 +11,7 @@ private val RAW_PARENTS = setOf("title", "style", "script", "textarea", "xmp", "
 private val TABLE_SECTIONS = setOf("tbody", "thead", "tfoot")
 private val SCOPE_BOUNDARY = SPECIAL_SCOPE + setOf("foreignObject", "desc", "title")
 
-class HtmlParser(private val input: String, private val doc: Document, private val scripting: Boolean = true) {
+class HtmlParser(private val input: String, private val doc: Document, private val scripting: Boolean = true, private val declarativeShadow: Boolean = false) {
     private val tk = Tokenizer(input)
     private val stack = ArrayList<Element>()
     private val formatting = ArrayList<Element?>() // null = marker
@@ -37,6 +37,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 
     private fun finish() {
         ensureHtml(); ensureHead(); ensureBody()
+        moveTemplateContents()
         if (doc.children.none { it is DocumentType }) doc.quirks = true
         // flatten (stack stays; nothing else needed)
     }
@@ -64,9 +65,35 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     }
 
     private fun inHeadPhase() = !bodyStarted
+    /** A `<template>` is open: what is inside it is parsed like body content even before the body has started (a template in `<head>`). */
+    private fun inTemplate() = stack.any { it.localName == "template" && it.namespace == Element.HTML_NS }
     private fun create(name: String, attrs: Map<String, String>, ns: String = Element.HTML_NS): Element {
-        val e = Element(name, ns); e.attrs.putAll(attrs); e.document = doc; return e
+        val e = Element(name, ns); e.attrs.putAll(attrs); e.document = doc
+        if (name == "template" && ns == Element.HTML_NS) templates.add(e)
+        return e
     }
+    private val templates = ArrayList<Element>()
+    /** What the parser put under each `<template>` becomes the template's contents (a fragment of its own), out of reach of the page's tree. */
+    private fun moveTemplateContents() {
+        for (t in templates.asReversed()) {
+            val host = t.parent as? Element
+            // declarative shadow DOM: `<template shadowrootmode=open|closed>` in an element that can have a shadow root and has none yet becomes it
+            if (declarativeShadow && host != null && host.shadow == null && host.namespace == Element.HTML_NS && t.attrs["shadowrootmode"].let { it == "open" || it == "closed" } && canHostShadow(host)) {
+                val sr = ShadowRoot(host, t.attrs["shadowrootmode"]!!, t.attrs.containsKey("shadowrootdelegatesfocus"), "named", t.attrs.containsKey("shadowrootclonable"), t.attrs.containsKey("shadowrootserializable"))
+                sr.document = doc
+                for (k in t.children) { k.parent = sr; sr.children.add(k) }
+                t.children.clear()
+                host.shadow = sr; doc.shadowCount++
+                host.children.remove(t); t.parent = null
+                continue
+            }
+            if (t.children.isEmpty()) continue
+            val c = t.templateContent!!
+            for (k in t.children) { k.parent = c; c.children.add(k) }
+            t.children.clear()
+        }
+    }
+    private fun canHostShadow(e: Element) = e.localName in SHADOW_HOSTS || CustomNames.isValid(e.localName)
 
     private fun fosterParent(): Boolean {
         val c = cur as? Element ?: return false
@@ -250,7 +277,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
         if (data.isEmpty()) return
         val top = stack.lastOrNull()
         if (top != null && top.namespace == Element.HTML_NS && top.localName in RAW_PARENTS) { insertText(data); return }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             val ws = data.takeWhile { it == ' ' || it == '\n' || it == '\t' || it == '\u000c' }
             val rest = data.substring(ws.length)
             if (stack.isNotEmpty() && ws.isNotEmpty() && head != null && stack.last().localName == "head") insertText(ws)
@@ -286,7 +313,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
             r.attrsReplaced()
             return
         }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             when {
                 n == "head" -> { ensureHtml(); if (head == null) { head = create("head", a); doc.documentElement!!.appendChild(head!!); stack.add(head!!) } ; return }
                 n in HEAD_TAGS || (n == "noscript" && !scripting) -> {
@@ -417,6 +444,8 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 
     private fun tableTag(t: Token.StartTag) {
         val n = t.name; val a = t.attrs
+        // inside a template's own content (no table between): rows and cells are plain elements, as in the spec's "in template" modes
+        if (stack.indexOfLast { it.isHtml("template") } > stack.indexOfLast { it.isHtml("table") }) { insertElement(create(n, a), push = n != "col"); return }
         val inTable = stack.any { it.isHtml("table") }
         if (!inTable) { if (n in SET_TREEBUILDER_3) return }
         when (n) {
@@ -461,7 +490,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
             }
             return
         }
-        if (!bodyStarted) {
+        if (!bodyStarted && !inTemplate()) {
             when (n) {
                 "head" -> { if (head != null) { while (stack.isNotEmpty() && stack.last() !== head) stack.removeAt(stack.size - 1); if (stack.isNotEmpty()) stack.removeAt(stack.size - 1); bodyStartPending = true }; return }
                 "html", "body", "br" -> { ensureBody(); if (n == "br") start(Token.StartTag("br", LinkedHashMap(), false)); return }
@@ -499,7 +528,7 @@ class HtmlParser(private val input: String, private val doc: Document, private v
     private var bodyStartPending = false
 
     private fun finishHeadElement(e: Element) {
-        if (e.localName == "script") { scripts.add(e); onScriptElement?.invoke(e) }
+        if (e.localName == "script" && stack.none { it.localName == "template" }) { scripts.add(e); onScriptElement?.invoke(e) }
     }
 
     init {
@@ -510,23 +539,37 @@ class HtmlParser(private val input: String, private val doc: Document, private v
 private val SPECIAL_ELEMENTS = setOf("address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "keygen", "li", "link", "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "param", "plaintext", "pre", "script", "search", "section", "select", "source", "style", "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track", "ul", "wbr", "xmp")
 private val SVG_CASE = listOf("altGlyph", "animateMotion", "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComposite", "feFlood", "feGaussianBlur", "feMerge", "feMergeNode", "feOffset", "foreignObject", "linearGradient", "radialGradient", "textPath").associateBy { it.lowercase() }
 
+private val SHADOW_HOSTS = setOf("article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span")
+
 object Html {
+    /** A document: declarative shadow DOM (`<template shadowrootmode>`) is applied; fragments ([fragment], `innerHTML`) never do that. */
     fun parse(src: String, url: String = "about:blank", scripting: Boolean = true): Document {
         val d = Document(); d.url = url
-        return HtmlParser(src, d, scripting).parse()
+        return HtmlParser(src, d, scripting, declarativeShadow = true).parse()
     }
     fun parseWithScripts(src: String, url: String, scripting: Boolean = true): Pair<Document, HtmlParser> {
         val d = Document(); d.url = url
-        val p = HtmlParser(src, d, scripting); p.parse(); return d to p
+        val p = HtmlParser(src, d, scripting, declarativeShadow = true); p.parse(); return d to p
     }
+    private fun parseForFragment(src: String): Document { val d = Document(); return HtmlParser(src, d, true).parse() }
     /** The text of [src] as the content of a `<textarea>` or `<title>` (RCDATA: character references are decoded, tags are not). */
     fun rcdataText(src: String, tag: String): String {
-        val tmp = parse("<!doctype html><html><body><$tag>$src")
+        val tmp = parseForFragment("<!doctype html><html><body><$tag>$src")
         return tmp.body?.descendants()?.firstOrNull { it.isHtml(tag) }?.textContent ?: ""
+    }
+    /**
+     * Markup for the inside of a `<template>` (or a table part: `tr.innerHTML = "<td>..."`): parsed in the template's context, where rows, cells and
+     * the like stay plain elements instead of being dropped as they are in a body. Scripts are left not started (a template's are never run in place).
+     */
+    fun templateFragment(src: String): List<Node> {
+        val tmp = parseForFragment("<!doctype html><html><body><template>" + src)
+        val t = tmp.body?.descendants()?.firstOrNull { it.isHtml("template") } ?: return emptyList()
+        val c = t.templateContent!!
+        return c.children.toList().onEach { c.removeChild(it) }
     }
     /** Parse markup into detached nodes; its `<script>`s are marked already started, so inserting them never runs them (as with innerHTML). */
     fun fragment(src: String): List<Node> {
-        val tmp = parse("<!doctype html><html><body>" + src)
+        val tmp = parseForFragment("<!doctype html><html><body>" + src)
         return tmp.body?.children?.toList()?.onEach { n -> n.parent?.removeChild(n); if (n is Element) (sequenceOf(n) + n.descendants()).forEach { if (it.isHtml("script")) it.scriptStarted = true } } ?: emptyList()
     }
 }

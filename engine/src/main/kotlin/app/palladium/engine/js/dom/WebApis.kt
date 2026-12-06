@@ -2,7 +2,7 @@ package app.palladium.engine.js.dom
 
 import app.palladium.engine.dom.Document
 import app.palladium.engine.js.*
-import app.palladium.engine.layout.UrlUtil
+import app.palladium.engine.net.WhatwgUrl
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -14,20 +14,44 @@ private class ParamsObj(proto: JSObject?) : JSObject(proto) {
     val list = ArrayList<Pair<String, String>>()
     var onChange: (() -> Unit)? = null
     override val className get() = "URLSearchParams"
-    fun serialize() = list.joinToString("&") { enc(it.first) + "=" + enc(it.second) }
-    fun parse(q: String) { list.clear(); q.removePrefix("?").split('&').filter { it.isNotEmpty() }.forEach { p -> list.add(dec(p.substringBefore('=')) to dec(p.substringAfter('=', ""))) } }
-    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
-    private fun dec(s: String) = try { URLDecoder.decode(s, "UTF-8") } catch (e: Exception) { s }
+    fun serialize(): String { val sb = StringBuilder(); for ((i, p) in list.withIndex()) { if (i > 0) sb.append('&'); formEncode(sb, p.first); sb.append('='); formEncode(sb, p.second) }; return sb.toString() }
+    fun parse(q: String) {
+        list.clear()
+        for (part in q.removePrefix("?").split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val name = if (eq < 0) part else part.substring(0, eq); val value = if (eq < 0) "" else part.substring(eq + 1)
+            list.add(formDecode(name) to formDecode(value))
+        }
+    }
+    companion object {
+        /** application/x-www-form-urlencoded byte serializer: a-z A-Z 0-9 `*-._` stay, space is `+`, the rest of the UTF-8 bytes are `%XX`. */
+        fun formEncode(sb: StringBuilder, s: String) {
+            val clean = StringBuilder(s.length)
+            var i = 0
+            while (i < s.length) { val c = s[i]
+                if (Character.isHighSurrogate(c) && i + 1 < s.length && Character.isLowSurrogate(s[i + 1])) { clean.append(c).append(s[i + 1]); i += 2 }
+                else { clean.append(if (Character.isSurrogate(c)) '\uFFFD' else c); i++ } }
+            for (b in clean.toString().toByteArray(Charsets.UTF_8)) {
+                val v = b.toInt() and 0xFF; val ch = v.toChar()
+                if (v < 128 && (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '*' || ch == '-' || ch == '.' || ch == '_')) sb.append(ch)
+                else if (v == 0x20) sb.append('+')
+                else sb.append('%').append("0123456789ABCDEF"[v shr 4]).append("0123456789ABCDEF"[v and 15])
+            }
+        }
+        fun formDecode(s: String): String = String(WhatwgUrl.percentDecodeBytes(s.replace('+', ' ')), Charsets.UTF_8)
+    }
 }
 
-private class UrlObj(proto: JSObject?, var href: String) : JSObject(proto) {
+/** The `URL` object: a [WhatwgUrl] plus the `searchParams` object linked to its query. */
+private class UrlObj(proto: JSObject?, var url: WhatwgUrl) : JSObject(proto) {
     var params: ParamsObj? = null
     override val className get() = "URL"
-    val uri: URI get() = URI(href)
 }
 
 /** A Storage object: its keys are the area's keys, except that what the prototype has (getItem, length, ...) wins, as on the web. */
 private class StorageObj(proto: JSObject?, val area: StorageArea, val quota: (String) -> JSException) : JSObject(proto) {
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     override val className get() = "Storage"
     private fun named(key: Any): Boolean = key is String && getProto()?.hasProperty(key) != true
     override fun getOwnProperty(key: Any): Prop? = if (named(key)) area.get(key as String)?.let { Prop(it, PWEC) } else super.getOwnProperty(key)
@@ -56,73 +80,124 @@ object WebApis {
             when {
                 init === Undefined || init === JSNull -> {}
                 init is ParamsObj -> p.list.addAll(init.list)
-                init is JSArray -> for (i in 0 until init.length.toInt()) { val pair = init.getIndex(i) as? JSObject ?: continue; p.list.add(str(pair.get("0", pair)) to str(pair.get("1", pair))) }
-                init is JSObject -> for (k in init.ownKeys()) if (k is String && init.getOwnProperty(k)?.enumerable == true) p.list.add(k to str(init.get(k, init)))
+                init is JSObject -> {
+                    val itf = init.get(symIterator, init)
+                    if (itf !== Undefined && itf !== JSNull) {
+                        vm.iterate(init) { pair ->
+                            if (pair !is JSObject) throw typeError("Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple")
+                            val items = ArrayList<Any?>(); vm.iterate(pair) { items.add(it); true }
+                            if (items.size != 2) throw typeError("Failed to construct 'URLSearchParams': Each query pair must be an iterable [name, value] tuple")
+                            p.list.add(str(items[0]) to str(items[1])); true
+                        }
+                    } else for (k in init.ownKeys()) if (k is String && init.isEnumerableOwn(k)) p.list.add(k to str(init.get(k, init)))
+                }
                 else -> p.parse(str(init))
             }
         }
         ctor("URLSearchParams", 0, spProto) { _, a, nt ->
             val p = ParamsObj(protoFromCtor(nt ?: throw typeError("Constructor URLSearchParams requires 'new'"), spProto)); fill(p, a.arg(0)); p
         }
+        spProto.defineData(symToStringTag, "URLSearchParams", PC)
         fun changed(p: ParamsObj) = p.onChange?.invoke()
-        method(spProto, "append", 2) { t, a, _ -> sp(t).list.add(str(a.arg(0)) to str(a.arg(1))); changed(sp(t)); Undefined }
-        method(spProto, "delete", 1) { t, a, _ -> sp(t).list.removeAll { it.first == str(a.arg(0)) }; changed(sp(t)); Undefined }
-        method(spProto, "get", 1) { t, a, _ -> sp(t).list.firstOrNull { it.first == str(a.arg(0)) }?.second ?: JSNull }
-        method(spProto, "getAll", 1) { t, a, _ -> newArray(sp(t).list.filter { it.first == str(a.arg(0)) }.map { it.second }) }
-        method(spProto, "has", 1) { t, a, _ -> sp(t).list.any { it.first == str(a.arg(0)) } }
+        fun need(a: Array<Any?>, n: Int, name: String) { if (a.size < n) throw typeError("Failed to execute '$name' on 'URLSearchParams': $n argument${if (n > 1) "s" else ""} required, but only ${a.size} present.") }
+        method(spProto, "append", 2) { t, a, _ -> need(a, 2, "append"); sp(t).list.add(str(a.arg(0)) to str(a.arg(1))); changed(sp(t)); Undefined }
+        method(spProto, "delete", 1) { t, a, _ ->
+            need(a, 1, "delete"); val k = str(a.arg(0)); val v = if (a.size > 1 && a[1] !== Undefined) str(a[1]) else null
+            sp(t).list.removeAll { it.first == k && (v == null || it.second == v) }; changed(sp(t)); Undefined
+        }
+        method(spProto, "get", 1) { t, a, _ -> need(a, 1, "get"); sp(t).list.firstOrNull { it.first == str(a.arg(0)) }?.second ?: JSNull }
+        method(spProto, "getAll", 1) { t, a, _ -> need(a, 1, "getAll"); newArray(sp(t).list.filter { it.first == str(a.arg(0)) }.map { it.second }) }
+        method(spProto, "has", 1) { t, a, _ ->
+            need(a, 1, "has"); val k = str(a.arg(0)); val v = if (a.size > 1 && a[1] !== Undefined) str(a[1]) else null
+            sp(t).list.any { it.first == k && (v == null || it.second == v) }
+        }
         method(spProto, "set", 2) { t, a, _ ->
+            need(a, 2, "set")
             val p = sp(t); val k = str(a.arg(0)); val i = p.list.indexOfFirst { it.first == k }
             if (i < 0) p.list.add(k to str(a.arg(1))) else { p.list[i] = k to str(a.arg(1)); var j = p.list.size - 1; while (j > i) { if (p.list[j].first == k) p.list.removeAt(j); j-- } }
             changed(p); Undefined
         }
-        method(spProto, "sort", 0) { t, _, _ -> sp(t).list.sortBy { it.first }; changed(sp(t)); Undefined }
+        method(spProto, "sort", 0) { t, _, _ -> sp(t).list.sortWith { x, y -> x.first.compareTo(y.first) }; changed(sp(t)); Undefined }
         method(spProto, "toString", 0) { t, _, _ -> sp(t).serialize() }
-        method(spProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); sp(t).list.toList().forEach { call(f, a.arg(1), arrayOf(it.second, it.first, t)) }; Undefined }
-        fun iter(name: String, f: (Pair<String, String>) -> Any?) = method(spProto, name, 0) { t, _, _ -> val arr = newArray(sp(t).list.map(f)); call(arr.get(symIterator, arr), arr, emptyArray()) }
+        method(spProto, "forEach", 1) { t, a, _ -> val f = fnArg(a.arg(0), "forEach"); val p = sp(t); var i = 0; while (i < p.list.size) { val e = p.list[i]; call(f, a.arg(1), arrayOf(e.second, e.first, t)); i++ }; Undefined }
+        fun iter(name: String, f: (Pair<String, String>) -> Any?) = method(spProto, name, 0) { t, _, _ -> val arr = newArray(sp(t).list.map(f)); call(arr.get(symIterator, arr), arr, NO_ARGS) }
         iter("keys") { it.first }; iter("values") { it.second }; iter("entries") { newArray(listOf(it.first, it.second)) }
         spProto.defineData(symIterator, spProto.get("entries", spProto), PWC)
         getter(spProto, "size") { t, _, _ -> sp(t).list.size.toDouble() }
 
-        // ---- URL
+        // ---- URL (WHATWG URL Standard, see WhatwgUrl)
         val urlProto = JSObject(objectProto)
         fun u(t: Any?) = t as? UrlObj ?: throw typeError("Illegal invocation")
-        fun parseUrl(s: String, base: Any?): String {
-            val abs = if (base !== Undefined && base !== JSNull) UrlUtil.resolve(str(base), s) else s
-            val uri = try { URI(UrlUtil.encode(abs.trim())) } catch (e: Exception) { throw typeError("Failed to construct 'URL': Invalid URL") }
-            if (uri.scheme == null || (uri.host == null && uri.scheme in setOf("http", "https"))) throw typeError("Failed to construct 'URL': Invalid URL")
-            return UrlUtil.dotSegments(uri)
+        fun invalid(): Nothing = throw typeError("Failed to construct 'URL': Invalid URL")
+        fun parseUrl(s: String, base: Any?): WhatwgUrl {
+            val b = if (base !== Undefined) WhatwgUrl.parse(str(base), null) ?: invalid() else null
+            return WhatwgUrl.parse(s, b) ?: invalid()
         }
-        ctor("URL", 1, urlProto) { _, a, nt ->
+        val urlCtor = ctor("URL", 1, urlProto) { _, a, nt ->
+            if (a.isEmpty()) throw typeError("Failed to construct 'URL': 1 argument required, but only 0 present.")
             UrlObj(protoFromCtor(nt ?: throw typeError("Constructor URL requires 'new'"), urlProto), parseUrl(str(a.arg(0)), a.arg(1)))
         }
-        fun rebuild(o: UrlObj, path: String? = null, query: String? = null, frag: String? = null) {
-            val x = o.uri
-            o.href = buildString {
-                append(x.scheme).append(':')
-                if (x.rawAuthority != null) append("//").append(x.rawAuthority)
-                append(path ?: x.rawPath ?: "")
-                (query ?: x.rawQuery)?.takeIf { it.isNotEmpty() }?.let { append('?').append(it) }
-                (frag ?: x.rawFragment)?.takeIf { it.isNotEmpty() }?.let { append('#').append(it) }
-            }
-            o.params?.parse(o.uri.rawQuery ?: "")
+        urlProto.defineData(symToStringTag, "URL", PC)
+        method(urlCtor, "canParse", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'canParse' on 'URL': 1 argument required, but only 0 present.")
+            WhatwgUrl.canParse(str(a.arg(0)), if (a.arg(1) === Undefined) null else str(a.arg(1)))
         }
-        accessor(urlProto, "href", { t, _, _ -> u(t).href }) { t, a, _ -> u(t).href = parseUrl(str(a.arg(0)), Undefined); u(t).params?.parse(u(t).uri.rawQuery ?: ""); Undefined }
-        getter(urlProto, "protocol") { t, _, _ -> u(t).uri.scheme + ":" }
-        getter(urlProto, "host") { t, _, _ -> u(t).uri.rawAuthority?.substringAfter('@') ?: "" }
-        getter(urlProto, "hostname") { t, _, _ -> u(t).uri.host ?: "" }
-        getter(urlProto, "port") { t, _, _ -> u(t).uri.port.let { if (it < 0) "" else it.toString() } }
-        getter(urlProto, "origin") { t, _, _ -> u(t).uri.let { if (it.host != null) "${it.scheme}://${it.rawAuthority?.substringAfter('@')}" else "null" } }
-        getter(urlProto, "username") { t, _, _ -> u(t).uri.userInfo?.substringBefore(':') ?: "" }
-        getter(urlProto, "password") { t, _, _ -> u(t).uri.userInfo?.substringAfter(':', "") ?: "" }
-        accessor(urlProto, "pathname", { t, _, _ -> u(t).uri.rawPath.let { if (it.isNullOrEmpty() && u(t).uri.host != null) "/" else it ?: "" } }) { t, a, _ -> rebuild(u(t), path = str(a.arg(0)).let { if (it.startsWith("/")) it else "/$it" }); Undefined }
-        accessor(urlProto, "search", { t, _, _ -> u(t).uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" } ?: "" }) { t, a, _ -> rebuild(u(t), query = str(a.arg(0)).removePrefix("?")); Undefined }
-        accessor(urlProto, "hash", { t, _, _ -> u(t).uri.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" } ?: "" }) { t, a, _ -> rebuild(u(t), frag = str(a.arg(0)).removePrefix("#")); Undefined }
+        method(urlCtor, "parse", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'parse' on 'URL': 1 argument required, but only 0 present.")
+            val b = if (a.arg(1) === Undefined) null else (WhatwgUrl.parse(str(a.arg(1)), null) ?: return@method JSNull)
+            WhatwgUrl.parse(str(a.arg(0)), b)?.let { UrlObj(urlProto, it) } ?: JSNull
+        }
+        fun resync(o: UrlObj) { o.params?.parse(o.url.query ?: "") }
+        accessor(urlProto, "href", { t, _, _ -> u(t).url.href() }) { t, a, _ ->
+            val o = u(t); o.url = WhatwgUrl.parse(str(a.arg(0)), null) ?: throw typeError("Failed to set the 'href' property on 'URL': Invalid URL"); resync(o); Undefined
+        }
+        accessor(urlProto, "protocol", { t, _, _ -> u(t).url.scheme + ":" }) { t, a, _ -> u(t).url.assignProtocol(str(a.arg(0))); Undefined }
+        accessor(urlProto, "username", { t, _, _ -> u(t).url.username }) { t, a, _ -> u(t).url.assignUsername(str(a.arg(0))); Undefined }
+        accessor(urlProto, "password", { t, _, _ -> u(t).url.password }) { t, a, _ -> u(t).url.assignPassword(str(a.arg(0))); Undefined }
+        accessor(urlProto, "host", { t, _, _ -> u(t).url.let { if (it.host == null) "" else it.hostWithPort() } }) { t, a, _ -> u(t).url.assignHost(str(a.arg(0))); Undefined }
+        accessor(urlProto, "hostname", { t, _, _ -> u(t).url.host ?: "" }) { t, a, _ -> u(t).url.assignHostname(str(a.arg(0))); Undefined }
+        accessor(urlProto, "port", { t, _, _ -> u(t).url.port?.toString() ?: "" }) { t, a, _ -> u(t).url.assignPort(str(a.arg(0))); Undefined }
+        getter(urlProto, "origin") { t, _, _ -> u(t).url.origin() }
+        accessor(urlProto, "pathname", { t, _, _ -> u(t).url.pathString() }) { t, a, _ -> u(t).url.assignPathname(str(a.arg(0))); Undefined }
+        accessor(urlProto, "search", { t, _, _ -> u(t).url.searchString() }) { t, a, _ -> val o = u(t); o.url.assignSearch(str(a.arg(0))); resync(o); Undefined }
+        accessor(urlProto, "hash", { t, _, _ -> u(t).url.hashString() }) { t, a, _ -> u(t).url.assignHash(str(a.arg(0))); Undefined }
         getter(urlProto, "searchParams") { t, _, _ ->
             val o = u(t)
-            o.params ?: ParamsObj(spProto).also { p -> p.parse(o.uri.rawQuery ?: ""); p.onChange = { rebuild(o, query = p.serialize()); p.parse(p.serialize()) }; o.params = p }
+            o.params ?: ParamsObj(spProto).also { p -> p.parse(o.url.query ?: ""); p.onChange = { o.url.setQueryFromParams(p.serialize()) }; o.params = p }
         }
-        method(urlProto, "toString", 0) { t, _, _ -> u(t).href }
-        method(urlProto, "toJSON", 0) { t, _, _ -> u(t).href }
+        method(urlProto, "toString", 0) { t, _, _ -> u(t).url.href() }
+        method(urlProto, "toJSON", 0) { t, _, _ -> u(t).url.href() }
+
+        // ---- CSS.supports / CSS.escape (the rest of the CSS namespace, such as registerProperty and the unit factories, does not exist)
+        val cssObj = JSObject(objectProto)
+        cssObj.defineData(symToStringTag, "CSS", PC)
+        method(cssObj, "supports", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.")
+            if (a.size >= 2) app.palladium.engine.css.StyleEngine.supportsCondition("(${str(a[0])}: ${str(a[1])})")
+            else str(a[0]).trim().let { c -> app.palladium.engine.css.StyleEngine.supportsCondition(if (c.startsWith("(") || c.startsWith("not ") || c.startsWith("selector(")) c else "($c)") }
+        }
+        method(cssObj, "escape", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.")
+            val v = str(a[0]); val sb = StringBuilder()
+            for ((i, ch) in v.withIndex()) {
+                val c = ch.code
+                when {
+                    c == 0 -> sb.append('\uFFFD')
+                    c in 1..0x1F || c == 0x7F || (i == 0 && ch in '0'..'9') || (i == 1 && ch in '0'..'9' && v[0] == '-') -> sb.append('\\').append(Integer.toHexString(c)).append(' ')
+                    i == 0 && v.length == 1 && ch == '-' -> sb.append("\\-")
+                    c >= 0x80 || ch == '-' || ch == '_' || ch in '0'..'9' || ch in 'a'..'z' || ch in 'A'..'Z' -> sb.append(ch)
+                    else -> sb.append('\\').append(ch)
+                }
+            }
+            sb.toString()
+        }
+        g.defineData("CSS", cssObj, PWC)
+
+        // window.reportError(e): reports like an uncaught exception (the page's error handlers, then the log), without throwing
+        g.defineData("reportError", native("reportError", 1) { _, a, _ ->
+            if (a.isEmpty()) throw typeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.")
+            reportError(a[0]); Undefined
+        }, PWC)
 
         // ---- Image(), storage
         g.defineData("Image", nativeCtor("Image", 0) { _, a, _ ->

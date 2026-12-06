@@ -1,0 +1,7 @@
+x,xx,y,z both-y two-z one-x false undefined
+shared,x,y one-x one
+./amb1.mjs SyntaxError The requested module './both.mjs' contains conflicting star exports for name 'shared'
+amb2 one-x both-y two-z
+./amb2.mjs ok
+./amb3.mjs SyntaxError The requested module './both.mjs' contains conflicting star exports for name 'shared'
+./amb4.mjs SyntaxError The requested module './both.mjs' does not provide an export named 'default'

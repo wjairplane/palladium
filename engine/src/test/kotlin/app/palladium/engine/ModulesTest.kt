@@ -48,29 +48,49 @@ class ModulesTest {
         assertEquals(listOf("TypeError: dynamic import is not supported"), out)
     }
 
-    @Test fun modulesWithAGraphOrTopLevelAwaitAreRecognisedAtParseTime() = onBigStack {
+    @Test fun theGraphAndTopLevelAwaitAreRecordedAtParseTime() = onBigStack {
         val r = Realm()
-        fun need(src: String) = r.parseModule(src, "m.js").info.needsGraph
-        assertEquals("static import", need("import x from './x.js'; x()"))
-        assertEquals("static import", need("import './side.js'"))
-        assertEquals("static import", need("import * as ns from 'a'; import { b as c } from 'b'"))
-        assertEquals("re-export", need("export * from './x.js'"))
-        assertEquals("re-export", need("export { a } from './x.js'"))
-        assertEquals("top-level await", need("await fetch('x')"))
-        assertEquals("top-level await", need("for await (const x of y) {}"))
-        assertEquals("top-level await", need("if (a) { const v = await b }"))
-        // none of these is a static import or a top-level await
-        assertNull(need("export const a = 1; export function f() {} export default class {}"))
-        assertNull(need("const f = async () => { await 1 }; async function g() { await 2 } class C { async m() { await 3 } }; (async x => await x)(1)"))
-        assertNull(need("import('./x.js'); console.log(import.meta.url); export { f as g }; function f() {}"))
-        assertNull(need("const o = { async *g() { for await (const x of []) {} } }; class K { static { } }"))
-        assertEquals(listOf("./a.js", "./b.js"), r.parseModule("import a from './a.js'; import './a.js'; export * from './b.js'", "m.js").info.requests)
+        fun info(src: String) = r.parseModule(src, "m.js").info
+        assertEquals(listOf("./x.js"), info("import x from './x.js'; x()").requests)
+        assertEquals(listOf("./side.js"), info("import './side.js'").requests)
+        assertEquals(listOf("a", "b"), info("import * as ns from 'a'; import { b as c } from 'b'").requests)
+        assertEquals(listOf(0), info("export * from './x.js'").starExports)
+        assertEquals(listOf("a"), info("export { a } from './x.js'").indirectExports.map { it.exportName })
+        assertTrue(info("await fetch('x')").topLevelAwait)
+        assertTrue(info("for await (const x of y) {}").topLevelAwait)
+        assertTrue(info("if (a) { const v = await b }").topLevelAwait)
+        assertFalse(info("export const a = 1; export function f() {} export default class {}").topLevelAwait)
+        assertFalse(info("const f = async () => { await 1 }; async function g() { await 2 } class C { async m() { await 3 } }; (async x => await x)(1)").topLevelAwait)
+        assertFalse(info("const o = { async *g() { for await (const x of []) {} } }; class K { static { } }").topLevelAwait)
+        assertEquals(emptyList(), info("import('./x.js'); console.log(import.meta.url); export { f as g }; function f() {}").requests)
+        assertEquals(listOf("./a.js", "./b.js"), info("import a from './a.js'; import './a.js'; export * from './b.js'").requests)
+        assertEquals("json", info("import d from './d.json' with { type: 'json' }").unsupported)
+    }
+
+    @Test fun earlyErrorsOfModules() = onBigStack {
+        val r = Realm()
+        fun bad(src: String, msg: String) { val e = assertFailsWith<JSException>(src) { r.parseModule(src, "m.js") }; assertTrue(JSException.describe(e.value).contains(msg), "$src: ${JSException.describe(e.value)}") }
+        bad("export const a = 1; export { a }", "Duplicate export of 'a'")
+        bad("export { nothere }", "Export 'nothere' is not defined in module")
+        bad("import { a } from 'x'; let a = 1", "has already been declared")
+        bad("import { a } from 'x'; import { a } from 'y'", "has already been declared")
+        bad("{ import a from 'x' }", "Unexpected")
+        bad("function f() { export const a = 1 }", "Unexpected")
+        bad("import { default } from 'x'", "Unexpected")
+        bad("export { default }", "Unexpected")
+        bad("export { 'a' }", "Unexpected")
+        bad("import { 'a-b' } from 'x'", "Unexpected")
+        bad("export default 1; export default 2", "Duplicate export of 'default'")
+        assertFailsWith<JSException> { r.runScript("import.meta") .let { }; r.evalScript("import.meta") }
     }
 
     @Test fun exportsAreRecordedWithTheirBindings() = onBigStack {
         val r = Realm()
         val info = r.parseModule("export const a = 1, { b, c: [d] } = {}; export let l; export function f() {} export class K {} const z = 1; export { z as renamed, f as again }; export default 42", "m.js").info
         assertEquals(mapOf("a" to "a", "b" to "b", "d" to "d", "l" to "l", "f" to "f", "K" to "K", "renamed" to "z", "again" to "f", "default" to "*default*"), info.exports)
+        // a re-exported import is an indirect export
+        val i2 = r.parseModule("import { q as r1 } from 'x'; import * as nsx from 'y'; export { r1 as out, nsx }", "m.js").info
+        assertEquals(listOf("out"), i2.indirectExports.map { it.exportName }); assertEquals(mapOf("nsx" to "nsx"), i2.exports)
         assertEquals("f", r.parseModule("export default function f() {}", "m.js").info.exports["default"])
     }
 
@@ -79,12 +99,13 @@ class ModulesTest {
         val r = realm(out)
         val rec = r.runModule("globalThis.n = (globalThis.n || 0) + 1", "n.js", "https://example.test/n.js")!!
         r.evaluateModule(rec); r.evaluateModule(rec)
-        assertEquals("evaluated", rec.status)
+        assertEquals(ModuleRecord.EVALUATED, rec.status)
         assertEquals(1.0, r.global.get("n", r.global))
         assertSame(rec, r.moduleMap["https://example.test/n.js"])
         val bad = r.runModule("throw new RangeError('boom')", "bad.js")!!
-        assertEquals("errored", bad.status)
+        assertTrue(bad.hasError)
         assertTrue(out.single().startsWith("Uncaught RangeError: boom"), out.toString())
+        // an import nobody loaded is an error at link time
         assertFailsWith<JSException> { r.evaluateModule(r.parseModule("import x from 'y'", "g.js")) }
         // inline modules are not in the module map (their URL is the document's)
         r.runModule("1", "inline-module#1", "https://example.test/page", inline = true)

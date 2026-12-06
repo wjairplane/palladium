@@ -12,7 +12,7 @@ import kotlin.test.*
 /** Timers in both modes: deterministic virtual clock for a bare Page, real time for a live one (short delays, generous tolerances). */
 @Timeout(60)
 class ScriptTimersTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -231,7 +231,10 @@ class ScriptTimersTest {
         p.loadHtml("<body><p>hi</p></body>", "https://example.test/")
         p.startTimers(); p.setScriptsVisible(false); p.stopScripts()
         assertFalse(p.scriptsBusy)
-        assertEquals(before, jsThreads())
+        // by identity: a thread of an earlier test that is still ending must not count; only a thread made now would
+        assertEquals(emptySet(), jsThreads() - before)
+        // and the page's own pool never made a thread at all
+        p.scriptRunner()?.let { assertEquals(0, it.sharedExecutor.largestPoolSize, "a page without scripts made a script thread") }
     }
 
     // ---------------------------------------------------------------- through a Tab

@@ -59,7 +59,7 @@ object DateBuiltins {
     private val days = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
     private val months = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
     private fun p2(v: Double) = v.toInt().toString().padStart(2, '0')
-    private fun yearStr(y: Double) = if (y >= 0) y.toInt().toString().padStart(4, '0') else "-" + (-y).toInt().toString().padStart(6, '0')
+    private fun yearStr(y: Double) = if (y >= 0) y.toInt().toString().padStart(4, '0') else "-" + (-y).toInt().toString().padStart(4, '0')
 
     fun dateString(t: Double): String { val l = localTime(t); return "${days[weekDay(l).toInt()]} ${months[monthFromTime(l).toInt()]} ${p2(dateFromTime(l))} ${yearStr(yearFromTime(l))}" }
     fun timeString(t: Double): String {
@@ -165,9 +165,9 @@ object DateBuiltins {
         method(P, "setTime", 1) { t, a, _ -> val d = dt(t); d.time = timeClip(JS.toNumber(a.arg(0))); d.time }
         fun setter(name: String, local: Boolean, len: Int, f: (Double, List<Double>) -> Double) = method(P, name, len) { t, a, _ ->
             val d = dt(t)
-            val args = a.map { JS.toNumber(it) }
             var tv = d.time
-            if (tv.isNaN() && !name.contains("FullYear")) { return@method Double.NaN }
+            val args = a.map { JS.toNumber(it) }
+            if (tv.isNaN() && !name.contains("FullYear") && name != "setYear") { return@method Double.NaN }
             if (tv.isNaN()) tv = 0.0
             val base = if (local) localTime(tv) else tv
             val nt = f(base, args)
@@ -192,7 +192,7 @@ object DateBuiltins {
         method(P, "toUTCString", 0) { t, _, _ -> fmt(t) { utcString(it) } }
         P.defineData("toGMTString", P.getOwnData("toUTCString"), PWC)
         method(P, "toISOString", 0) { t, _, _ -> val tv = dt(t).time; if (tv.isNaN()) throw rangeError("Invalid time value"); isoString(tv) }
-        method(P, "toJSON", 1) { t, _, _ -> val o = JS.toObject(t); val tv = JS.toPrimitive(o, "number"); if (tv is Double && !tv.isFinite()) JSNull else call(o.get("toISOString", o), o, emptyArray()) }
+        method(P, "toJSON", 1) { t, _, _ -> val o = JS.toObject(t); val tv = JS.toPrimitive(o, "number"); if (tv is Double && !tv.isFinite()) JSNull else call(o.get("toISOString", o), o, NO_ARGS) }
         method(P, "toLocaleString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "datetime") } }
         method(P, "toLocaleDateString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "date") } }
         method(P, "toLocaleTimeString", 0) { t, a, _ -> fmt(t) { IntlBuiltins.formatDate(it, a.arg(0), a.arg(1), "time") } }
@@ -201,10 +201,10 @@ object DateBuiltins {
             val hint = a.arg(0)
             val order = when (hint) { "string", "default" -> listOf("toString", "valueOf"); "number" -> listOf("valueOf", "toString"); else -> throw typeError("Invalid hint: ${JS.toStringSafe(hint)}") }
             var res: Any? = null
-            for (m in order) { val f = t.get(m, t); if (JS.isCallable(f)) { val v = call(f, t, emptyArray()); if (v !is JSObject) { res = v; break } } }
+            for (m in order) { val f = t.get(m, t); if (JS.isCallable(f)) { val v = call(f, t, NO_ARGS); if (v !is JSObject) { res = v; break } } }
             res ?: throw typeError("Cannot convert object to primitive value")
         }
-        P.props[symToPrimitive]!!.flags = PC
+        P.setOwnFlags(symToPrimitive, PC)
     }
 }
 

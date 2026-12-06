@@ -127,6 +127,9 @@ object JSNumber {
 }
 
 /** Core abstract operations. */
+/** The shared empty argument list: Kotlin's emptyArray() allocates a new array each time. */
+@JvmField val NO_ARGS: Array<Any?> = arrayOfNulls(0)
+
 object JS {
     /** Longest string a script can build; beyond it a RangeError, so `s += s` can't exhaust the app's memory. */
     const val MAX_STRING = 1 shl 26
@@ -190,7 +193,7 @@ object JS {
     }
 
     fun toStringSafe(v: Any?): String = try {
-        when (v) { is JSSymbol -> v.toString(); is JSObject -> if (v is JSFunctionBase) "function ${v.debugName()}" else toString(v); else -> toString(v) }
+        when (v) { is JSSymbol -> v.toString(); is JSObject -> if (v is JSFunctionBase && v.getOwnProperty("toString") == null) "function ${v.debugName()}" else toString(v); else -> toString(v) }
     } catch (e: Throwable) { "[object]" }
 
     fun toPropertyKey(v: Any?): Any = when (v) {
@@ -216,7 +219,7 @@ object JS {
         val order = if (hint == "string") listOf("toString", "valueOf") else listOf("valueOf", "toString")
         for (m in order) {
             val f = v.get(m, v)
-            if (isCallable(f)) { val r = realm.call(f, v, emptyArray()); if (r !is JSObject) return r }
+            if (isCallable(f)) { val r = realm.call(f, v, NO_ARGS); if (r !is JSObject) return r }
         }
         throw realm.typeError("Cannot convert object to primitive value")
     }
@@ -241,6 +244,7 @@ object JS {
     }
     fun toInt32(v: Any?): Int { val d = if (v is Double) v else toNumber(v); return toInt32(d) }
     fun toInt32(d: Double): Int {
+        val i = d.toInt(); if (i.toDouble() == d) return i   // an integer in range (the common case)
         if (d.isNaN() || d.isInfinite()) return 0
         if (d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) return d.toInt()
         val m = (if (d < 0) ceil(d) else floor(d)).rem(4294967296.0)
@@ -249,7 +253,7 @@ object JS {
     fun toUint32(v: Any?): Long = toInt32(v).toLong() and 0xFFFFFFFFL
     fun toUint16(v: Any?): Int = toInt32(v) and 0xFFFF
     fun toLength(v: Any?): Long { val d = toIntegerOrInfinity(v); if (d <= 0) return 0; return min(d, 9007199254740991.0).toLong() }
-    fun toIndex(v: Any?): Long { if (v === Undefined) return 0; val d = toIntegerOrInfinity(v); if (d < 0 || d > 9007199254740991.0) throw Realm.current().rangeError("Invalid index"); return d.toLong() }
+    fun toIndex(v: Any?, what: String = "Invalid index"): Long { if (v === Undefined) return 0; val d = toIntegerOrInfinity(v); if (d < 0 || d > 9007199254740991.0) throw Realm.current().rangeError(if (what.endsWith(": ")) what + toStringSafe(v) else what); return d.toLong() }
 
     fun num(d: Double): Any = d
 
@@ -308,7 +312,7 @@ object JS {
     }
 
     /** Fast property read without invoking getters (diagnostics). */
-    fun getSimple(o: JSObject, key: String): Any? { var x: JSObject? = o; while (x != null) { val p = x.props[key]; if (p != null) return if (p.isAccessor) null else p.value; x = x.proto }; return null }
+    fun getSimple(o: JSObject, key: String): Any? { var x: JSObject? = o; while (x != null) { val v = x.rawSlot(key); if (v !== Absent) return if (v is Accessor) null else v; x = x.proto }; return null }
 
     /** Array index from a property key string, or -1. */
     fun arrayIndex(key: Any?): Int {
@@ -395,4 +399,11 @@ object ShortestDigits {
         }
         return sb.toString().trimEnd('0').ifEmpty { "0" } to k
     }
+}
+
+/** Boxed doubles for small integers, made once: PUSH_INT and integer results of bit operations would otherwise allocate a Double each time. */
+object Dbl {
+    private const val LO = -128; private const val HI = 1023
+    private val table = Array<Any>(HI - LO + 1) { (it + LO).toDouble() }
+    @JvmStatic fun of(i: Int): Any = if (i in LO..HI) table[i - LO] else i.toDouble()
 }

@@ -14,7 +14,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private inner class Ctx(val fn: FuncNode?, val parent: Ctx?, var scope: ScopeInfo) {
-        var code = IntArray(256); var n = 0
+        var code = IntArray(256)
+        /** The next free word. External reads of [n] are label captures (a loop head, a patched jump target): they set [barrier], which keeps the peephole below from merging ops across them. */
+        var pos = 0
+        var barrier = -1
+        val n: Int get() { barrier = pos; return pos }
         val consts = ArrayList<Any?>(); val constIdx = HashMap<Any, Int>()
         val lines = ArrayList<Int>(); var lastLine = -1; var lastCol = -1
         val callSites = ArrayList<Int>()
@@ -24,34 +28,91 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         var stackDepth = 0       // values kept on the stack across statements (loop iterators)
         val loops = ArrayList<Loop>()
         var pendingLabels = ArrayList<String>()
-        fun emit(op: Int) { ensure(1); code[n++] = op }
-        fun emit(op: Int, a: Int) { ensure(2); code[n++] = op; code[n++] = a }
-        fun emit(op: Int, a: Int, b: Int) { ensure(3); code[n++] = op; code[n++] = a; code[n++] = b }
-        fun emit(op: Int, a: Int, b: Int, c: Int) { ensure(4); code[n++] = op; code[n++] = a; code[n++] = b; code[n++] = c }
-        fun emit(op: Int, a: Int, b: Int, c: Int, d: Int) { ensure(5); code[n++] = op; code[n++] = a; code[n++] = b; code[n++] = c; code[n++] = d }
-        private fun ensure(k: Int) { if (n + k > code.size) code = code.copyOf(maxOf(code.size * 2, n + k)) }
+        fun emit(op: Int) { if (fuse(op, 0, 0, 0)) return; ensure(1); note(pos, op); code[pos++] = op }
+        fun emit(op: Int, a: Int) { if (fuse(op, a, 0, 0)) return; ensure(2); note(pos, op); code[pos++] = op; code[pos++] = a }
+        fun emit(op: Int, a: Int, b: Int) { if (fuse(op, a, b, 0)) return; ensure(3); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b }
+        fun emit(op: Int, a: Int, b: Int, c: Int) { if (fuse(op, a, b, c)) return; ensure(4); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b; code[pos++] = c }
+        fun emit(op: Int, a: Int, b: Int, c: Int, d: Int) { ensure(5); note(pos, op); code[pos++] = op; code[pos++] = a; code[pos++] = b; code[pos++] = c; code[pos++] = d }
+
+        // ---- peephole: the last emitted ops and the one before, so a new op can be merged with them (never across a label: see [barrier])
+        private var s1 = -1; private var o1 = -1; private var s2 = -1; private var o2 = -1
+        private fun note(start: Int, op: Int) { s2 = s1; o2 = o1; s1 = start; o1 = op }
+        /** A line entry made for the op about to be emitted at [pos] moves to [to], where the merged op starts (the merged op fails where its last part would). */
+        private fun relocLine(to: Int) {
+            val ls = lines
+            if (ls.size >= 3 && ls[ls.size - 3] == pos) {
+                if (ls.size >= 6 && ls[ls.size - 6] == to) { ls.removeAt(ls.size - 6); ls.removeAt(ls.size - 5); ls.removeAt(ls.size - 4) }
+                ls[ls.size - 3] = to
+            }
+        }
+        private fun hasLineAfter(p: Int) = lines.size >= 3 && lines[lines.size - 3] > p
+        /** Rewrites the last op as the merged [op] with operands, restarting at [at]. */
+        private fun put(at: Int, op: Int, a: Int, b: Int, c: Int, words: Int) {
+            relocLine(at)
+            pos = at; ensure(words)
+            code[pos++] = op; if (words > 1) code[pos++] = a; if (words > 2) code[pos++] = b; if (words > 3) code[pos++] = c
+            note(at, op)
+            // the merged op replaces the previous one: forget the older pair so a chain merges only what it should
+            s2 = -1; o2 = -1
+        }
+        private fun fuse(op: Int, a: Int, b: Int, c: Int): Boolean {
+            if (s1 < 0 || barrier > s1) return false
+            when (op) {
+                Op.POP -> if (o1 == Op.STORE_REG && o2 == Op.DUP && s2 + 1 == s1 && barrier <= s2 && !hasLineAfter(s2)) {   // `x = e;` : DUP, STORE_REG, POP
+                    val r = code[s1 + 1]; pos = s2; ensure(2); code[pos++] = Op.STORE_REG; code[pos++] = r; note(s2, Op.STORE_REG); s2 = -1; o2 = -1; return true }
+                Op.STORE_REG -> if (o1 == Op.LOAD_ARG) {
+                    val ai = code[s1 + 1]
+                    // the next parameter of a run: ARG_RUN, LOAD_ARG, STORE_REG with consecutive argument and register numbers
+                    if (o2 == Op.ARG_RUN && s2 + 4 == s1 && barrier <= s2 && !hasLineAfter(s2) && code[s2 + 1] + code[s2 + 3] == ai && code[s2 + 2] + code[s2 + 3] == a) {
+                        code[s2 + 3]++; pos = s2 + 4; s1 = s2; o1 = Op.ARG_RUN; s2 = -1; o2 = -1; return true
+                    }
+                    put(s1, Op.ARG_RUN, ai, a, 1, 4); return true
+                }
+                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT) {
+                    val k = when (op) { Op.BAND -> Op.BAND_I; Op.BOR -> Op.BOR_I; Op.BXOR -> Op.BXOR_I; Op.SHL -> Op.SHL_I; Op.SHR -> Op.SHR_I; Op.USHR -> Op.USHR_I; Op.ADD -> Op.ADD_I; Op.SUB -> Op.SUB_I; else -> Op.MOD_I }
+                    put(s1, k, code[s1 + 1], 0, 0, 2); return true
+                }
+                Op.GET_ELEM -> if (o1 == Op.PUSH_INT) { put(s1, Op.GET_ELEM_I, code[s1 + 1], 0, 0, 2); return true }
+                Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
+                Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
+                Op.JUMP_FALSE -> {
+                    val f = when (o1) { Op.LT -> Op.JLT_F; Op.GT -> Op.JGT_F; Op.LE -> Op.JLE_F; Op.GE -> Op.JGE_F; Op.SEQ -> Op.JSEQ_F; Op.SNE -> Op.JSNE_F; else -> 0 }
+                    if (f != 0) { put(s1, f, a, 0, 0, 2); return true }
+                }
+            }
+            return false
+        }
+        private fun ensure(k: Int) { if (pos + k > code.size) code = code.copyOf(maxOf(code.size * 2, pos + k)) }
         fun const(v: Any?): Int {
             if (v is String || v is Double) { constIdx[v]?.let { return it }; consts.add(v); constIdx[v] = consts.size - 1; return consts.size - 1 }
             consts.add(v); return consts.size - 1
         }
         fun temp(): Int = nRegs++
-        fun jump(op: Int): Int { emit(op, -1); return n - 1 }
-        fun patch(at: Int) { code[at] = n }
+        var icCount = 0
+        /** A new inline-cache slot for a property site. */
+        fun ic(): Int = icCount++
+        fun jump(op: Int): Int { emit(op, -1); return pos - 1 }
+        fun patch(at: Int) { code[at] = pos; barrier = pos }
+        /** Nothing emitted from here on merges with what came before (a register that holds the TDZ marker must really be written). */
+        fun noFuse() { barrier = pos }
         fun patchTo(at: Int, target: Int) { code[at] = target }
         /** Note [node]'s source position for the code emitted from here on (statements, and just before ops that can fail on a value). */
         fun line(node: Node) {
             if (node.line <= 0 || (node.line == lastLine && node.col == lastCol)) return
-            if (lines.size >= 3 && lines[lines.size - 3] == n) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
-            else { lines.add(n); lines.add(node.line); lines.add(node.col) }
+            if (lines.size >= 3 && lines[lines.size - 3] == pos) { lines[lines.size - 2] = node.line; lines[lines.size - 1] = node.col }
+            else { lines.add(pos); lines.add(node.line); lines.add(node.col) }
             lastLine = node.line; lastCol = node.col
         }
         /** The call op just emitted calls [callee]: remembered so "x is not a function" can name it. */
-        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(n); callSites.add(callee.start); callSites.add(callee.end) } }
+        fun site(callee: Node) { if (callee.end > callee.start) { callSites.add(pos); callSites.add(callee.start); callSites.add(callee.end) } }
     }
 
     private lateinit var c: Ctx
     private var scriptSrc: String? = null
     private var isModule = false
+    /** For a module: the code that creates its hoisted function declarations (run at link time), null if it has none. */
+    var moduleInit: FunctionCode? = null
 
     // ================================================================== entry points
     fun compileProgram(p: Program): FunctionCode {
@@ -60,10 +121,19 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c = Ctx(null, null, root)
         if (root.kind == "eval" && !root.strict) {
             // sloppy eval: var/function declarations go to the caller's variable environment
-            val varNames = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
+            val varNames = root.evalVars
             for (nm in varNames) c.emit(Op.DECLARE_NAME_VAR, c.const(nm))
         }
         isModule = root.kind == "module"
+        if (isModule) {
+            // function declarations exist from linking on (a cyclic importer may call them before the module runs)
+            if (root.funcDecls.isNotEmpty()) {
+                hoistFunctions(root)
+                c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN)
+                moduleInit = finish("<module-init>", 0, true, false, false, false, "script", p.source)
+            }
+            c = Ctx(null, null, root)
+        }
         // a module's environment is created by the host and passed in as the frame's scope (see Realm.evaluateModule)
         if (root.runtime && root.kind != "global" && !isModule) { c.emit(Op.PUSH_SCOPE, c.const(root)); c.scopeDepth++ }
         initLexicals(root)
@@ -73,22 +143,24 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 "let", "const", "class" -> c.emit(Op.DECLARE_GLOBAL_LEX, c.const(v.name), if (v.kind == "const") 1 else 0)
             }
         }
-        hoistFunctions(root)
+        if (!isModule) hoistFunctions(root)
         val resultReg = c.temp()
         c.emit(Op.PUSH_UNDEF); c.emit(Op.STORE_REG, resultReg)
         for (s in p.body) statement(s, resultReg)
         c.emit(Op.LOAD_REG, resultReg)
         c.emit(Op.RETURN)
-        val fc = finish("<script>", 0, p.strict, false, false, false, "script", p.source)
+        val fc = finish("<script>", 0, p.strict, false, isModule && p.topLevelAwait, false, "script", p.source)
         an.detachTrees()
         return fc
     }
 
-    private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String): FunctionCode {
+    private fun finish(name: String, length: Int, strict: Boolean, arrow: Boolean, async: Boolean, gen: Boolean, kind: String, src: String, srcStart: Int = -1, srcEnd: Int = -1): FunctionCode {
         val fc = FunctionCode(name, length, c.code.copyOf(c.n), c.consts.toTypedArray(), c.nRegs, strict, arrow, async, gen, kind, c.lines.toIntArray(), src)
         fc.fileName = fileName
         fc.script = scriptSrc
+        fc.srcStart = srcStart; fc.srcEnd = srcEnd
         if (c.callSites.isNotEmpty()) fc.callSites = c.callSites.toIntArray()
+        if (c.icCount > 0) fc.ics = arrayOfNulls(c.icCount)
         return fc
     }
 
@@ -145,15 +217,18 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         when {
             r.kind == 2 -> c.emit(if (typeofMode) Op.LOAD_NAME_TYPEOF else Op.LOAD_NAME, c.const(name))
             r.kind == 1 || v == null -> c.emit(if (typeofMode) Op.LOAD_GLOBAL_TYPEOF else Op.LOAD_GLOBAL, c.const(name))
+            v.kind == "import" -> c.emit(Op.LOAD_IMPORT, hops(v.scope), v.slot, c.const(name))
             v.captured -> {
-                if (v.lexical || v.kind == "this" && isDerivedThis(v)) c.emit(Op.LOAD_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name))
+                if (v.lexical || v.kind == "this" && isDerivedThis(v) || v in paramTdz) c.emit(Op.LOAD_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name))
                 else c.emit(Op.LOAD_SCOPE, hops(v.scope), v.slot)
             }
             else -> {
-                if (v.lexical || v.kind == "this" && isDerivedThis(v)) c.emit(Op.LOAD_REG_TDZ, v.slot, c.const(name)) else c.emit(Op.LOAD_REG, v.slot)
+                if (v.lexical || v.kind == "this" && isDerivedThis(v) || v in paramTdz) c.emit(Op.LOAD_REG_TDZ, v.slot, c.const(name)) else c.emit(Op.LOAD_REG, v.slot)
             }
         }
     }
+    /** Parameters whose default-value expressions are being compiled: reads of them check the temporal dead zone. */
+    private val paramTdz = HashSet<VarInfo>()
     private fun isDerivedThis(v: VarInfo) = v.name == "this" && v.scope.fnKind == "derivedConstructor"
 
     /** Store value on top of stack into binding (pops). */
@@ -166,7 +241,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 if (init && v != null && v.lexical) c.emit(Op.INIT_GLOBAL_LEX, c.const(name)) else c.emit(Op.STORE_GLOBAL, c.const(name), if (strict()) 1 else 0)
             }
             else -> {
-                if (!init && (v.isConst || v.kind == "class" && false)) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)); return }
+                if (!init && (v.isConst || v.kind == "import")) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)); return }
                 if (!init && v.kind == "fnname") { if (strict()) { c.emit(Op.POP); c.emit(Op.THROW_CONST, c.const(name)) } else c.emit(Op.POP); return }
                 if (!init && v.lexical) { if (v.captured) c.emit(Op.CHECK_SCOPE_TDZ, hops(v.scope), v.slot, c.const(name)) else c.emit(Op.CHECK_REG_TDZ, v.slot, c.const(name)) }
                 if (v.captured) c.emit(Op.STORE_SCOPE, hops(v.scope), v.slot) else c.emit(Op.STORE_REG, v.slot)
@@ -186,6 +261,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun loadThis(node: Node) {
         val r = pseudo(node)
+        if (r != null && r.v != null && r.kind == 2 && c.fn?.isArrow == true) { c.emit(Op.LOAD_NAME, c.const("this")); return }   // an arrow made by eval: the `this` of the function that called eval
         if (r == null || r.v == null || r.kind != 0) { c.emit(if (c.fn?.isArrow == true) (if (isModule) Op.PUSH_UNDEF else Op.LOAD_GLOBAL_THIS) else Op.LOAD_THIS_RAW); return }
         loadRes("this", r)
     }
@@ -215,10 +291,17 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         if (fn.isExpression && fn.name != null && !fn.nameInferred) fs.vars[fn.name!!]?.let { v -> if (v.kind == "fnname" && v.used) { c.emit(Op.LOAD_FUNC); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) } }
         // lexical TDZ
         initLexicals(fs)
-        // parameters
+        // parameters. With a non-simple list they are in their temporal dead zone until their own initializer ran: `function f(a = b, b) {}` throws
+        val tdzParams = ArrayList<VarInfo>()
+        if (!fn.hasSimpleParams) {
+            fun names(n: Node?, out: MutableList<String>) { when (n) { is Ident -> out.add(n.name); is AssignPattern -> names(n.target, out); is Spread -> names(n.arg, out); is ArrayPattern -> { n.elements.forEach { names(it, out) }; names(n.rest, out) }; is ObjectPattern -> { n.props.forEach { names(it.value, out) }; names(n.rest, out) }; else -> {} } }
+            val all = ArrayList<String>(); fn.params.forEach { names(it, all) }
+            for (nm in all) { val v = fs.vars[nm] ?: continue; if (v.kind != "param" || v in tdzParams) continue; tdzParams.add(v); c.emit(Op.PUSH_TDZ); if (v.captured) c.emit(Op.STORE_SCOPE, 0, v.slot) else c.emit(Op.STORE_REG, v.slot) }
+            paramTdz.addAll(tdzParams)
+        }
         for ((i, p) in fn.params.withIndex()) {
             when (p) {
-                is Ident -> { c.emit(Op.LOAD_ARG, i); storeParam(p) }
+                is Ident -> { c.emit(Op.LOAD_ARG, i); if (tdzParams.isNotEmpty()) c.noFuse(); storeParam(p) }
                 is Spread -> { c.emit(Op.LOAD_REST, i); bindPattern(p.arg, true) }
                 is AssignPattern -> {
                     c.emit(Op.LOAD_ARG, i)
@@ -232,6 +315,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 else -> { c.emit(Op.LOAD_ARG, i); bindPattern(p, true) }
             }
         }
+        paramTdz.removeAll(tdzParams.toSet())
         // hoisted functions (after params so defaults can't see them... per spec they are initialized before body)
         hoistFunctions(fs)
         if (fn.kind == "constructor") c.emit(Op.INIT_FIELDS)
@@ -240,7 +324,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         for (s in fn.body) statement(s, -1)
         if (fn.kind == "derivedConstructor") { c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN) } else { c.emit(Op.PUSH_UNDEF); c.emit(Op.RETURN) }
         val length = fn.params.indexOfFirst { it is AssignPattern || it is Spread }.let { if (it < 0) fn.params.size else it }
-        val code = finish(fn.name ?: "", length, fn.strict, fn.isArrow, fn.isAsync, fn.isGenerator, fn.kind, fn.source)
+        val code = finish(fn.name ?: "", length, fn.strict, fn.isArrow, fn.isAsync, fn.isGenerator, fn.kind, fn.source, fn.srcStart, fn.srcEnd)
         code.isClassConstructor = fn.kind == "constructor" || fn.kind == "derivedConstructor"
         code.derived = fn.kind == "derivedConstructor"
         code.hasSimpleParams = fn.hasSimpleParams
@@ -260,11 +344,15 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     // ================================================================== statements
+    private var inSub: Node? = null
     private fun statement(s: Node, resultReg: Int) {
         c.line(s)
-        an.subBlocks[s]?.let { b -> blockStatement(b, resultReg); return }
+        an.subBlocks[s]?.let { b ->
+            // a declaration in single-statement position (`l: function f(){}`, `if (x) function f(){}`) has a block scope of its own, whose only statement it is
+            if (inSub !== s) { val prev = inSub; inSub = s; try { blockStatement(b, resultReg) } finally { inSub = prev }; return }
+        }
         when (s) {
-            is ExprStmt -> { expr(s.expr); if (resultReg >= 0) c.emit(Op.STORE_REG, resultReg) else c.emit(Op.POP) }
+            is ExprStmt -> { if (resultReg >= 0 || !tryAppendStmt(s.expr)) { expr(s.expr); if (resultReg >= 0) c.emit(Op.STORE_REG, resultReg) else c.emit(Op.POP) } }
             is VarDecl -> varDecl(s)
             is FuncDecl -> annexBFunction(s)
             is ClassDecl -> { classDef(s.cls); storeBinding(s.cls.name!!, c.scope, init = true) }
@@ -358,7 +446,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val sc = c.scope
         if (!sc.isFunctionScope && !sc.strict && s.fn.name != null) {
             val fnScope = sc.functionScope()
-            if (fnScope.vars[s.fn.name!!]?.kind == "var") {
+            if (fnScope.vars[s.fn.name!!]?.kind == "var" || (fnScope.kind == "eval" && s.fn.name!! in fnScope.evalVars)) {
                 load(Ident(s.fn.name!!).also { an.resolutions[it] = an.resolve(s.fn.name!!, sc, false) })
                 val r = an.resolve(s.fn.name!!, fnScope, false)
                 val v = r.v
@@ -386,7 +474,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             expr(dc.init)
             nameAnon(dc.init, (dc.target as? Ident)?.name)
+            if (dc.target is ObjectPattern || dc.target is ArrayPattern) destructSrc = dc.init
             bindPattern(dc.target, d.kind != "var")
+            destructSrc = null
         }
     }
 
@@ -416,7 +506,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     private fun breakContinue(label: String?, isBreak: Boolean) {
         // an unlabeled break leaves the innermost loop or switch (a switch has no labels; a labeled block is not a target); continue the innermost loop
         val target = (if (label != null) c.loops.lastOrNull { label in it.labels } else if (isBreak) c.loops.lastOrNull { it.isLoop || it.labels.isEmpty() } else c.loops.lastOrNull { it.isLoop })
-            ?: throw IllegalStateException("Illegal ${if (isBreak) "break" else "continue"}")
+            ?: throw IllegalStateException(if (label != null) "Undefined label '$label'" else if (isBreak) "Illegal break statement" else "Illegal continue statement: no surrounding iteration statement")
         val wantHd = if (isBreak) target.breakHandlerDepth else target.handlerDepth
         val wantSt = if (isBreak) target.breakStackDepth else target.stackDepth
         if (c.handlerDepth > wantHd) {
@@ -483,6 +573,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         expr(s.right)
         exitScope(fs)
         c.emit(if (s.isAwait) Op.GET_ASYNC_ITER else Op.GET_ITER)
+        c.site(s.right)
         c.emit(Op.ITER_PUSH, 1); c.handlerDepth++; c.stackDepth++
         val loop = pushLoop(true)
         loop.breakHandlerDepth = c.handlerDepth - 1; loop.breakStackDepth = c.stackDepth - 1
@@ -612,13 +703,14 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PRIVATE) }
             m.computed -> { expr(m.prop); c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_ELEM, if (strict()) 1 else 0) }
-            else -> { c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0) }
+            else -> { c.emit(Op.LOAD_REG, tmp); c.emit(Op.SET_PROP, c.const((m.prop as Ident).name), if (strict()) 1 else 0, c.ic()) }
         }
         c.emit(Op.POP)
     }
 
     private fun arrayDestructure(p: ArrayPattern, target: (Node) -> Unit) {
         c.emit(Op.GET_ITER)
+        destructSrc?.let { c.site(it) }; destructSrc = null
         c.emit(Op.ITER_PUSH, 1); c.handlerDepth++; c.stackDepth++
         for (el in p.elements) {
             // iterator on stack: ITER_VALUE pushes next value or undefined when done
@@ -630,8 +722,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c.emit(Op.ITER_CLOSE)
     }
 
+    /** The initializer being destructured (`var {a} = init`): its text goes into "Cannot destructure property 'a' of 'init' as it is undefined." */
+    private var destructSrc: Node? = null
     private fun objectDestructure(p: ObjectPattern, target: (Node) -> Unit) {
-        c.emit(Op.REQUIRE_OBJECT_COERCIBLE)
+        val firstKey = p.props.firstOrNull()?.takeIf { !it.computed }?.let { (it.key as? StrLit)?.value }
+        c.emit(Op.REQUIRE_OBJECT_COERCIBLE, if (firstKey != null) c.const(firstKey) else -1)
+        destructSrc?.let { c.site(it) }; destructSrc = null
         val src = c.temp()
         c.emit(Op.STORE_REG, src)
         val keyRegs = ArrayList<Int>()
@@ -644,7 +740,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             } else {
                 val name = (pp.key as StrLit).value
                 if (p.rest != null) { val kr = c.temp(); c.emit(Op.PUSH_CONST, c.const(name)); c.emit(Op.STORE_REG, kr); keyRegs.add(kr) }
-                c.emit(Op.GET_PROP, c.const(name))
+                emitGet(c.const(name))
             }
             target(pp.value)
         }
@@ -726,7 +822,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             is Await -> { expr(e.arg); c.emit(Op.AWAIT) }
             is MetaProp -> {
-                if (e.meta == "new") { val r = pseudo(e); if (r == null || r.kind != 0) c.emit(Op.LOAD_NEW_TARGET_RAW) else loadRes("new.target", r) }
+                if (e.meta == "new") { val r = pseudo(e); if (r != null && r.v != null && r.kind == 2 && c.fn?.isArrow == true) c.emit(Op.LOAD_NAME, c.const("new.target")) else if (r == null || r.kind != 0) c.emit(Op.LOAD_NEW_TARGET_RAW) else loadRes("new.target", r) }
                 else c.emit(Op.IMPORT_META)
             }
             is ImportCall -> { expr(e.source); c.emit(Op.IMPORT_DYNAMIC) }
@@ -742,11 +838,17 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     private fun arrayLiteral(e: ArrayLit) {
+        // only constants: one op that copies a template (obfuscated code makes tables like [23, "W", "push"] at the start of every call)
+        if (e.elements.size in 1..32 && e.elements.all { it is NumLit || it is StrLit || it is NullLit || it is BoolLit }) {
+            val t = arrayOfNulls<Any?>(e.elements.size)
+            for ((i, el) in e.elements.withIndex()) t[i] = when (el) { is NumLit -> el.value; is StrLit -> el.value; is BoolLit -> el.value; else -> JSNull }
+            c.emit(Op.ARRAY_CONST, c.const(t)); return
+        }
         c.emit(Op.ARRAY, e.elements.size)
         for (el in e.elements) {
             when (el) {
                 null -> c.emit(Op.ARRAY_HOLE)
-                is Spread -> { expr(el.arg); c.emit(Op.ARRAY_SPREAD) }
+                is Spread -> { expr(el.arg); c.emit(Op.ARRAY_SPREAD); c.site(el.arg) }
                 else -> { expr(el); c.emit(Op.ARRAY_PUSH) }
             }
         }
@@ -754,7 +856,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
 
     private fun argsArray(args: List<Node>) {
         c.emit(Op.ARRAY, args.size)
-        for (a in args) { if (a is Spread) { expr(a.arg); c.emit(Op.ARRAY_SPREAD) } else { expr(a); c.emit(Op.ARRAY_PUSH) } }
+        for (a in args) { if (a is Spread) { expr(a.arg); c.emit(Op.ARRAY_SPREAD); c.site(a.arg) } else { expr(a); c.emit(Op.ARRAY_PUSH) } }
     }
 
     private fun objectLiteral(e: ObjectLit) {
@@ -765,7 +867,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 "proto" -> { expr(p.value!!); c.emit(Op.SET_PROTO_LIT) }
                 "init" -> {
                     if (p.computed) { expr(p.key); c.emit(Op.TO_PROPKEY); expr(p.value!!); c.emit(Op.DEFINE_ELEM) }
-                    else { val nm = (p.key as StrLit).value; expr(p.value!!); nameAnon(p.value, nm); c.emit(Op.DEFINE_PROP, c.const(nm)) }
+                    else { val nm = (p.key as StrLit).value; expr(p.value!!); nameAnon(p.value, nm); c.emit(Op.DEFINE_PROP, c.const(nm), c.ic()) }
                 }
                 "method", "get", "set" -> {
                     if (p.computed) { expr(p.key); c.emit(Op.TO_PROPKEY) } else c.emit(Op.PUSH_CONST, c.const((p.key as StrLit).value))
@@ -817,9 +919,9 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                     c.emit(Op.SET_PRIVATE); c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp); return
                 }
-                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); c.emit(Op.GET_PROP, c.const((a.prop as Ident).name)) }
+                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
                 if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
-                if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0)
+                if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
             }
             else -> { expr(a); c.emit(Op.POP); c.emit(Op.THROW_REF, c.const("Invalid left-hand side expression in update operation")) }
@@ -844,6 +946,36 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
     }
 
+    /**
+     * `x += value;` as a statement, where x is a `var`, `let` or parameter that lives in a register: APPEND_REG keeps a long string as a builder in
+     * that register (see [StrAcc]) so that building a string piece by piece is linear. Only when [value] cannot assign (so reading x after it, as the
+     * op does, is the same as reading it before) and cannot run code that sees x (no closure captured it).
+     */
+    private fun tryAppendStmt(e: Node): Boolean {
+        if (e !is Assign || e.op != "+=" || e.target !is Ident) return false
+        val id = e.target
+        val r = resolution(id)
+        val v = r.v ?: return false
+        if (r.kind != 0 || v.captured || (v.kind != "var" && v.kind != "let" && v.kind != "param") || !cannotAssign(e.value)) return false
+        if (v.lexical) c.emit(Op.CHECK_REG_TDZ, v.slot, c.const(id.name))
+        expr(e.value)
+        c.emit(Op.APPEND_REG, v.slot)
+        return true
+    }
+    /** An expression made only of reads, calls, operators and literals (a call cannot assign an uncaptured local; a direct `eval` makes the variable captured). */
+    private fun cannotAssign(n: Node?): Boolean = when (n) {
+        null -> true
+        is Ident, is NumLit, is StrLit, is BoolLit, is NullLit, is ThisExpr -> true
+        is TemplateLit -> n.exprs.all { cannotAssign(it) }
+        is Member -> cannotAssign(n.obj) && (!n.computed || cannotAssign(n.prop))
+        is Call -> cannotAssign(n.callee) && n.args.all { cannotAssign(it) }
+        is Binary -> cannotAssign(n.left) && cannotAssign(n.right)
+        is Logical -> cannotAssign(n.left) && cannotAssign(n.right)
+        is Unary -> n.op != "delete" && cannotAssign(n.arg)
+        is Cond -> cannotAssign(n.test) && cannotAssign(n.cons) && cannotAssign(n.alt)
+        else -> false
+    }
+
     private fun binOp(op: String): Int = when (op) {
         "+=" -> Op.ADD; "-=" -> Op.SUB; "*=" -> Op.MUL; "/=" -> Op.DIV; "%=" -> Op.MOD; "**=" -> Op.EXP
         "<<=" -> Op.SHL; ">>=" -> Op.SHR; ">>>=" -> Op.USHR; "&=" -> Op.BAND; "|=" -> Op.BOR; "^=" -> Op.BXOR
@@ -866,7 +998,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     when {
                         t.prop is PrivateName -> { load(Ident("#" + (t.prop as PrivateName).name)); expr(e.value); c.emit(Op.SET_PRIVATE) }
                         t.computed -> { expr(t.prop); expr(e.value); c.emit(Op.SET_ELEM, if (strict()) 1 else 0) }
-                        else -> { expr(e.value); c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0) }
+                        else -> { expr(e.value); c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic()) }
                     }
                 }
                 is ArrayPattern, is ObjectPattern -> { expr(e.value); c.emit(Op.DUP); assignPattern(t) }
@@ -898,11 +1030,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     } else { expr(e.value); c.emit(binOp(e.op)); c.emit(Op.SET_PRIVATE) }
                     return
                 }
-                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); c.emit(Op.GET_PROP, c.const((t.prop as Ident).name)) }
+                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
                 if (logical) {
                     val j = c.jump(if (e.op == "&&=") Op.JUMP_FALSE_KEEP else if (e.op == "||=") Op.JUMP_TRUE_KEEP else Op.JUMP_NOT_NULLISH_KEEP)
                     c.emit(Op.POP); expr(e.value)
-                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0)
+                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                     val k = c.jump(Op.JUMP)
                     c.patch(j)
                     // stack: obj [key] value -> value
@@ -910,7 +1042,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     c.patch(k)
                 } else {
                     expr(e.value); c.emit(binOp(e.op))
-                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0)
+                    if (t.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((t.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 }
             }
             else -> { expr(e.value); c.emit(Op.THROW_REF, c.const("Invalid left-hand side in assignment")) }
@@ -928,11 +1060,13 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         if (m.optional && exits != null) exits.add(c.jump(Op.JUMP_NULLISH_UNDEF))
         memberTail(m)
     }
+    /** A named property read; `.length` has its own op (arrays and strings answer without a lookup). */
+    private fun emitGet(nameConst: Int) { if (c.consts[nameConst] == "length") c.emit(Op.GET_LENGTH, nameConst, c.ic()) else c.emit(Op.GET_PROP, nameConst, c.ic()) }
     private fun memberTail(m: Member) {
         when {
             m.prop is PrivateName -> { load(Ident("#" + (m.prop as PrivateName).name)); c.emit(Op.GET_PRIVATE) }
             m.computed -> { expr(m.prop); c.line(m); c.emit(Op.GET_ELEM) }
-            else -> { c.line(m.prop); c.emit(Op.GET_PROP, c.const((m.prop as Ident).name)) }
+            else -> { c.line(m.prop); emitGet(c.const((m.prop as Ident).name)) }
         }
     }
 
@@ -960,9 +1094,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             callee is Member -> {
                 if (exits != null) chainExprInner(callee.obj, exits) else expr(callee.obj)
                 if (callee.optional && exits != null) exits.add(c.jump(Op.JUMP_NULLISH_UNDEF))
-                c.emit(Op.DUP)
-                memberTail(callee)
-                c.emit(Op.SWAP)
+                if (!callee.computed && callee.prop !is PrivateName) { c.line(callee.prop); c.emit(Op.GET_METHOD, c.const((callee.prop as Ident).name), c.ic()) }
+                else { c.emit(Op.DUP); memberTail(callee); c.emit(Op.SWAP) }
             }
             callee is Ident && resolution(callee).kind == 2 -> c.emit(Op.LOAD_NAME_CALLEE, c.const(callee.name))
             else -> {
@@ -988,9 +1121,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             return
         }
         // direct eval
-        if (e.callee is Ident && (e.callee as Ident).name == "eval" && resolution(e.callee as Ident).let { it.kind != 0 || it.v == null }) {
+        if (!e.optional && e.callee is Ident && (e.callee as Ident).name == "eval" && resolution(e.callee as Ident).let { it.kind != 0 || it.v == null }) {
             calleeAndThis(e.callee)
             for (a in e.args) expr(a)
+            c.line(e.callee)
             c.emit(Op.CALL_EVAL, e.args.size, c.const(c.scope), if (strict()) 1 else 0)
             return
         }
@@ -1029,6 +1163,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val ctorCode = compileFunction(ctorFn)
         ctorCode.isClassConstructor = true
         ctorCode.derived = cls.superClass != null
+        if (cls.srcStart >= 0) { ctorCode.srcStart = cls.srcStart; ctorCode.srcEnd = cls.srcEnd }   // a class's text is the whole class
         c.emit(Op.CLOSURE, c.const(ctorCode))
         c.emit(Op.CLASS_INIT, c.const(cls.name ?: cls.ctorName ?: ""))       // [heritage, ctor] -> [ctor, proto]
         // methods & accessors, field keys

@@ -634,7 +634,7 @@ object IntlBuiltins {
                     segs.add(o); start = end; end = bi.next()
                 }
                 val res = JSObject(objectProto)
-                res.defineData(symIterator, native("[Symbol.iterator]", 0) { _, _, _ -> call(arrayValuesFn, newArray(segs), emptyArray()) }, PWC)
+                res.defineData(symIterator, native("[Symbol.iterator]", 0) { _, _, _ -> call(arrayValuesFn, newArray(segs), NO_ARGS) }, PWC)
                 method(res, "containing", 1) { _, aa, _ -> val i = JS.toIntegerOrInfinity(aa.arg(0)); segs.firstOrNull { val st = (it.get("index") as Double); i >= st && i < st + (it.get("segment") as String).length } ?: Undefined }
                 res
             }

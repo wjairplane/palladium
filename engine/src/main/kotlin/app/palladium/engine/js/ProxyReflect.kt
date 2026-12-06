@@ -1,6 +1,7 @@
 package app.palladium.engine.js
 
 class JSProxy(var target: JSObject?, var handler: JSObject?, private val callable: Boolean, private val ctorLike: Boolean) : JSObject(null) {
+    init { exotic = true; toDict() }   // own-property lookups are overridden: never shape-cached, base-class code asks getOwnProperty
     private val r get() = Realm.current()
     override val className get() = "Object"
     override val isCallable get() = callable

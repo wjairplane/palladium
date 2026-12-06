@@ -7,7 +7,7 @@ class Env(val vw: Double, val vh: Double, val darkMode: Boolean = false, val res
 
 object StyleBuilder {
     val INHERITED = setOf(
-        "color", "font-family", "font-size", "font-style", "font-variant", "font-weight", "font-stretch", "line-height", "letter-spacing", "word-spacing", "text-align", "text-indent", "text-transform",
+        "color", "font-family", "font-size", "font-style", "font-variant", "font-weight", "font-stretch", "font-variation-settings", "line-height", "letter-spacing", "word-spacing", "text-align", "text-indent", "text-transform",
         "white-space", "visibility", "cursor", "direction", "list-style-type", "list-style-position", "list-style-image", "quotes", "border-collapse", "border-spacing-h", "border-spacing-v",
         "caption-side", "empty-cells", "tab-size", "text-shadow", "overflow-wrap", "word-break", "hyphens", "pointer-events", "color-scheme", "accent-color", "caret-color", "-webkit-text-fill-color",
         "writing-mode", "text-wrap", "text-size-adjust", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-opacity", "fill-opacity", "fill-rule", "stroke-dasharray",
@@ -87,6 +87,7 @@ object StyleBuilder {
         cs.fontStyle = m["font-style"]?.lowercase()?.let { if (it.startsWith("oblique")) "italic" else it } ?: parent?.fontStyle ?: "normal"
         cs.fontVariant = str("font-variant", parent?.fontVariant ?: "normal")
         cs.fontStretch = str("font-stretch", parent?.fontStretch ?: "normal")
+        cs.fontVariation = m["font-variation-settings"]?.trim()?.ifEmpty { null } ?: parent?.fontVariation ?: "normal"
         val lh = m["line-height"]
         if (lh == null) { cs.lineHeight = parent?.lineHeight; cs.lineHeightNum = parent?.lineHeightNum }
         else when {
@@ -172,7 +173,7 @@ object StyleBuilder {
         cs.outlineWidth = if (cs.outlineStyle == "none") 0.0 else (m["outline-width"] ?: "medium").let { when (it) { "thin" -> 1.0; "medium" -> 3.0; "thick" -> 5.0; else -> LenParser.parse(it, u)?.resolve(0.0) ?: 3.0 } }
         cs.outlineColor = color("outline-color", Color.CURRENT).let { if (it == Color.CURRENT) cs.color else it }
         cs.outlineOffset = m["outline-offset"]?.let { LenParser.parse(it, u)?.resolve(0.0) } ?: 0.0
-        cs.mixBlendMode = str("mix-blend-mode", "normal"); cs.isolation = str("isolation", "auto"); cs.clipPath = str("clip-path", "none"); cs.willChange = str("will-change", "auto"); cs.contain = str("contain", "none")
+        cs.mixBlendMode = str("mix-blend-mode", "normal"); cs.isolation = str("isolation", "auto"); cs.clipPath = str("clip-path", "none"); cs.clip = str("clip", "auto"); cs.willChange = str("will-change", "auto"); cs.contain = str("contain", "none")
         cs.lineClamp = m["line-clamp"]?.toIntOrNull()
         cs.webkitTextFillColor = m["-webkit-text-fill-color"]?.let { Color.parse(it) }?.let { if (it == Color.CURRENT) cs.color else it } ?: parent?.webkitTextFillColor
         cs.appearance = str("appearance", "auto"); cs.resize = str("resize", "none"); cs.scrollBehavior = str("scroll-behavior", "auto")

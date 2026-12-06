@@ -20,7 +20,7 @@ import kotlin.test.*
  */
 @Timeout(60)
 class AnalogClockTabTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0
@@ -34,7 +34,7 @@ class AnalogClockTabTest {
     /** PageView stand-in: relayout and repaint on every invalidation; the painter keeps the current matrix and notes the hand's direction. */
     private class FakeView : TabListener {
         val ui = Executors.newSingleThreadExecutor()
-        val frames = java.util.Collections.synchronizedList(ArrayList<String>())
+        val frames = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var invalidations = 0
         override fun onInvalidate(tab: Tab) {
             invalidations++

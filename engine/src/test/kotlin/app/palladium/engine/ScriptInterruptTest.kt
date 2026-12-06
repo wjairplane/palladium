@@ -11,7 +11,7 @@ import kotlin.test.*
 /** Every kind of runaway script must end by the time budget (or at once on shutdown), never hang the load or the app. */
 @Timeout(60)
 class ScriptInterruptTest {
-    private val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+    private val logs = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val platform = object : Platform {
         override val measurer = object : TextMeasurer {
             override fun width(text: String, font: FontSpec): Double = text.length * 8.0

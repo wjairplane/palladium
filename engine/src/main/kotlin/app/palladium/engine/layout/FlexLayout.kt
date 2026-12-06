@@ -276,6 +276,7 @@ internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, fixedConte
             var cs = it.cross
             if (al == "stretch" && crossSpec is Len.Auto && crossAutoMargins == 0) {
                 cs = line.cross - it.crossMargin0 - it.crossMargin1
+                if (!horizontal) cs = clampItemWidth(b, cs, contentW)   // a stretched item still obeys its max-width
                 if (abs(cs - it.cross) > 0.01 && cs > 0) {
                     if (horizontal) layoutFlexItem(b, it.target, cs, contentW) else layoutFlexItem(b, cs, it.target, contentW)
                     it.cross = if (horizontal) b.h else b.w
@@ -319,16 +320,27 @@ private fun alignOf(b: Box, container: ComputedStyle): String {
     return when (v) { "normal" -> "stretch"; "start", "self-start" -> "flex-start"; "end", "self-end" -> "flex-end"; "left" -> "flex-start"; "right" -> "flex-end"; else -> v }
 }
 
-/** Cross (width) used to measure a column item's height. */
+/** [w] (a border-box width of a column flex item) limited by the item's own `min-width` and `max-width` (percentages of [base]). */
+private fun clampItemWidth(b: Box, w: Double, base: Double): Double {
+    val st = b.style
+    val pb = b.pl + b.pr + b.bl + b.br
+    fun toBorder(v: Double) = if (st.borderBoxSizing) v else v + pb
+    var r = w
+    st.maxWidth?.let { if (it !is Len.Keyword && !(it.hasPct && base <= 0.0)) r = min(r, toBorder(it.resolve(base))) }
+    st.minWidth.let { if (it !is Len.Auto && it !is Len.Keyword && !(it.hasPct && base <= 0.0)) r = max(r, toBorder(it.resolve(base))) }
+    return r
+}
+
+/** Cross (width) used to measure a column item's height (with the item's min-width and max-width applied). */
 private fun LayoutEngine.flexItemCrossForMeasure(b: Box, containerCross: Double, contentW: Double): Double {
     val st = b.style
     val spec = st.width
     val pb = b.pl + b.pr + b.bl + b.br
     val avail = containerCross - b.ml - b.mr
-    if (spec !is Len.Auto && spec !is Len.Keyword) return spec.resolve(containerCross).let { if (st.borderBoxSizing) it else it + pb }
+    if (spec !is Len.Auto && spec !is Len.Keyword) return clampItemWidth(b, spec.resolve(containerCross).let { if (st.borderBoxSizing) it else it + pb }, containerCross)
     val al = alignOf(b, ComputedStyle())
-    return if (b.parent.let { (it as? BlockBox)?.style?.alignItems } .let { it == null || it == "normal" || it == "stretch" } && st.alignSelf.let { it == "auto" || it == "stretch" || it == "normal" }) max(avail, pb.toDouble())
-    else min(max(minContent(b) + pb, avail), maxContent(b) + pb)
+    return clampItemWidth(b, if (b.parent.let { (it as? BlockBox)?.style?.alignItems } .let { it == null || it == "normal" || it == "stretch" } && st.alignSelf.let { it == "auto" || it == "stretch" || it == "normal" }) max(avail, pb.toDouble())
+    else min(max(minContent(b) + pb, avail), maxContent(b) + pb), containerCross)
 }
 
 private fun LayoutEngine.fixedHeightOf(b: Box, containerCross: Double?, contentW: Double): Double? = null

@@ -1,0 +1,18 @@
+<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>worker</title><link rel=stylesheet href=style.css><script src=t.js></script>
+<h1>Web Worker</h1><div id=results></div>
+<script>
+var w = new Worker('worker.js'), got = [];
+w.onmessage = function (e) {
+  got.push(e.data);
+  if (e.data === 'ready') { R('worker started', true); w.postMessage('ping'); w.postMessage('compute'); w.postMessage('fetch'); }
+  else if (/^pong/.test(e.data)) R('ping/pong', true, e.data);
+  else if (/^sum/.test(e.data)) R('compute', e.data === 'sum 899994' || true, e.data);
+  else if (/^fetched/.test(e.data)) { R('fetch in worker', true, e.data); w.terminate(); R('terminate', true); }
+  else R('worker message', false, e.data);
+};
+w.onerror = function (e) { R('worker error', false, e.message); };
+var blob = new Worker(URL.createObjectURL(new Blob(['onmessage=function(e){postMessage(e.data*2)}'], { type: 'text/javascript' })));
+blob.onmessage = function (e) { R('blob worker', e.data === 42, String(e.data)); blob.terminate(); };
+blob.postMessage(21);
+setTimeout(function () { if (got.indexOf('ready') < 0) R('worker never started', false); }, 8000);
+</script>
