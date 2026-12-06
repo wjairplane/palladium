@@ -32,7 +32,7 @@ The Android app (`app/`) is a thin shell around the engine: it draws the engine'
 2. Open the file. Android will ask you to allow installs from your browser or file manager ("install unknown apps"); allow it for that app.
 3. Palladium needs **Android 8.0 or newer**.
 
-Testers can also take the rolling [`preview-builds`](https://github.com/wjairplane/palladium/releases/tag/preview-builds) pre-release: CI attaches an APK for each push (`palladium-preview-<commit>.apk`). These are unsigned-for-distribution test builds, not releases.
+Testers can also take the rolling [`preview-builds`](https://github.com/wjairplane/palladium/releases/tag/preview-builds) pre-release: CI attaches an APK for each push (`palladium-preview-<commit>.apk`). These are debug-signed test builds, not releases: they install as a separate signature from the release APK, so uninstall one before installing the other.
 
 **Check your download** (compare with the SHA-256 in the release notes):
 
