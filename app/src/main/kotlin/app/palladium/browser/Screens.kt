@@ -168,9 +168,9 @@ object SettingsScreen {
     }
 }
 
-/** About (opened from Settings). The square slot at the top is reserved for the periodic-table cell image a later task adds. */
+/** About (opened from Settings). The square slot at the top holds the periodic-table cell (about_cell.xml, made by scripts/icon/make_icon.py). */
 object AboutScreen {
-    /** The reserved spot: put the cell image into this FrameLayout (tag "about-cell-slot", 160 dp square, centred above the name). */
+    /** The reserved spot: holds the cell image (tag "about-cell-slot", 160 dp square, centred above the name). */
     const val CELL_SLOT_TAG = "about-cell-slot"
 
     fun show(a: MainActivity) {
@@ -178,6 +178,7 @@ object AboutScreen {
         val s = Scaffold(a, p, "About")
         val col = s.column
         val slot = FrameLayout(a).apply { tag = CELL_SLOT_TAG }
+        slot.addView(android.widget.ImageView(a).apply { setImageResource(R.drawable.about_cell); contentDescription = "Palladium, element 46"; scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         col.addView(slot, LinearLayout.LayoutParams(ui.dp(160), ui.dp(160)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(8); bottomMargin = ui.dp(8) })
         col.addView(ui.text("Palladium", 26f, 700, p.ink).apply { gravity = Gravity.CENTER; letterSpacing = -0.01f }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         col.addView(ui.text("Version ${BuildConfig.VERSION_NAME} · Apache 2.0", 14f, 400, p.muted).apply { gravity = Gravity.CENTER; setPadding(0, ui.dp(6), 0, ui.dp(20)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
