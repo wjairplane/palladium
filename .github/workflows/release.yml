@@ -63,7 +63,7 @@ jobs:
           apk=app/build/outputs/apk/release/app-release.apk
           apksigner=$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -1)
           "$apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apksigner.txt"
-          cert=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apksigner.txt" | head -1)
+          cert=$(sed -n -E 's/^(Signer #1|V[0-9.]+ Signer):? certificate SHA-256 digest: //p' "$RUNNER_TEMP/apksigner.txt" | head -1)
           [ -n "$cert" ] || { echo "::error::The APK is not signed"; exit 1; }
           mkdir -p dist
           cp "$apk" "dist/palladium-$VERSION.apk"
