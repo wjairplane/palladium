@@ -107,9 +107,10 @@ class MainActivity : Activity(), TabListener {
         super.onCreate(savedInstanceState)
         CrashReporter.install(this)
         // once per process, before anything logs: the lines survive a kill, and a stalled UI thread gets its stack logged
-        platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
+        // dev tools only (BuildConfig.DEV_TOOLS): the diagnostics log file and the stall watchdog; a release build has neither
+        if (BuildConfig.DEV_TOOLS) platform.diskLog = diskLog ?: DiskLog(filesDir).also { diskLog = it }
         if (platform.media == null) platform.media = AndroidMediaPlatform(applicationContext) { platform.log(it) }
-        if (watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
+        if (BuildConfig.DEV_TOOLS && watchdog == null) watchdog = MainThreadWatchdog { platform.log(it) }.also { it.start() }
         store = Store(this)
         SelfTestFiles.restoreJavascript(this, store)   // a self-test that was killed had turned JavaScript on
         setUpProfiler()
@@ -170,7 +171,7 @@ class MainActivity : Activity(), TabListener {
      * its times multiplied by the time scale. When it ends, `selftest.zip` and `selftest-report.txt` are in `Android/data/<id>/files/`.
      */
     private fun handleAdbIntent(i: Intent?) {
-        if (i == null || !(BuildConfig.DEBUG || BuildConfig.BUILD_TYPE == "preview")) return
+        if (i == null || !BuildConfig.DEV_TOOLS) return
         if (i.hasExtra("timescale")) {
             val f = i.getFloatExtra("timescale", 1f).toDouble().coerceIn(1.0, 100.0)
             app.palladium.engine.page.Page.timeScale = f
@@ -242,6 +243,7 @@ class MainActivity : Activity(), TabListener {
 
     /** The engine's sampling profiler (slow loads and layouts into the diagnostics log), and the device facts its reports start with. */
     private fun setUpProfiler() {
+        if (!BuildConfig.DEV_TOOLS) { Profiler.enabled = false; return }   // no profiler thread, no device facts in release
         val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val build = (if (debuggable) "debuggable" else "not debuggable") + " build, " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL +
             ", Android " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")"

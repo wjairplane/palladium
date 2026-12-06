@@ -114,6 +114,7 @@ class AndroidPlatform : Platform {
     private val lines = java.util.ArrayDeque<String>()
     private val time = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
     override fun log(msg: String) {
+        if (!BuildConfig.DEV_TOOLS) return   // release builds write no diagnostics at all: not to logcat, memory, the file or the self-test
         Log.d("Palladium", msg)
         val line = synchronized(lines) { (time.format(java.util.Date()) + " " + msg.take(4000)).also { if (lines.size >= 400) lines.removeFirst(); lines.addLast(it) } }
         diskLog?.add(line)
