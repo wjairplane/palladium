@@ -21,7 +21,7 @@ jobs:
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then mkdir -p ~/.android && echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > ~/.android/debug.keystore; fi
       - name: Test engine and build APKs
-        run: ./gradlew --no-daemon :engine:test :app:assembleDebug :app:assemblePreview
+        run: ./gradlew --no-daemon :engine:test :app:testDebugUnitTest :app:assembleDebug :app:assemblePreview
       - name: test262 regression check (a 1-in-10 sample; the expected failures are in desktop/test262/expectations.txt)
         run: |
           git clone --quiet --filter=blob:none https://github.com/tc39/test262 /tmp/test262
