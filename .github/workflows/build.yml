@@ -46,6 +46,13 @@ jobs:
           name="palladium-preview-${GITHUB_SHA::7}.apk"
           cp app/build/outputs/apk/preview/app-preview.apk "$name"
           gh release view preview-builds >/dev/null 2>&1 || gh release create preview-builds --prerelease --latest=false --title "Preview builds" --notes "Automatic preview APKs from CI. Not for distribution." --target "$GITHUB_SHA"
+          # point the tag at this commit (recreate it if it was deleted), so it never keeps an old commit reachable
+          if gh api "repos/$GH_REPO/git/refs/tags/preview-builds" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/preview-builds" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/preview-builds -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          gh release edit preview-builds --draft=false --prerelease --latest=false >/dev/null   # GitHub turns a release into a draft when its tag is deleted
           gh release upload preview-builds "$name" --clobber
           # keep the 5 newest assets
           gh api "repos/$GH_REPO/releases/tags/preview-builds" --jq '.assets | sort_by(.created_at) | reverse | .[5:] | .[].id' | while read -r id; do
