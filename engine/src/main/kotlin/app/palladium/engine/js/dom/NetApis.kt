@@ -123,6 +123,9 @@ object NetApis {
                 val pairs = ArrayList<Pair<String, String>>()
                 for ((k, vs) in resp.headers) if (k != null && k.lowercase() != "set-cookie" && k.lowercase() != "set-cookie2" && (!q.cross || k.lowercase() in SAFE_RESPONSE || k.lowercase() in exposed || "*" in exposed))
                     pairs.add(k.lowercase() to vs.joinToString(", "))
+                // diagnostics: what a YouTube/Google API said when it refused a request (its own error text names the invalid field) and what we sent
+                if (resp.status >= 400 && q.abs.contains("/youtubei/")) host.log("youtube HTTP ${resp.status} for ${q.method} ${q.abs.substringBefore('?').substringAfter("youtube.com")}: request body ${q.body?.size ?: 0} bytes (${q.headers.entries.firstOrNull { it.key.equals("content-encoding", true) }?.value ?: "plain"}), answer: " +
+                    String(resp.body, 0, minOf(resp.body.size, 600), Charsets.UTF_8).replace(Regex("\\s+"), " "))
                 if (q.abs.contains("/youtubei/v1/player")) host.log("youtube player response: HTTP ${resp.status}, ${playerSummary(resp.body)}")
                 return Result(resp.status, resp.url, q.cross, pairs, resp.body)
             } catch (e: java.io.IOException) { throw FetchError("Failed to fetch: ${e.message ?: e.javaClass.simpleName}") }

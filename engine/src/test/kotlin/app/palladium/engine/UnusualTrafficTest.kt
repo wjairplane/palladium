@@ -310,6 +310,9 @@ class UnusualTrafficTest {
         assertEquals("ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7", HttpClient.acceptLanguageFor(listOf("ko-KR")))
         assertEquals("en-US,en;q=0.9", HttpClient.acceptLanguageFor(listOf("en-US"))); assertEquals("en-GB,en;q=0.9", HttpClient.acceptLanguageFor(listOf("en-GB")))
         assertEquals("fr-FR,fr;q=0.9,de;q=0.8,en-US;q=0.7,en;q=0.6", HttpClient.acceptLanguageFor(listOf("fr-FR", "de")))
+        // Android's tags with Unicode extensions (the phone's was en-US-u-fw-sun-mu-celsius, ko-KR) are sent as plain languages, as Chromium does
+        assertEquals("en-US,en;q=0.9,ko-KR;q=0.8,ko;q=0.7", HttpClient.acceptLanguageFor(listOf("en-US-u-fw-sun-mu-celsius", "ko-KR")))
+        assertEquals("zh-Hant-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7", HttpClient.acceptLanguageFor(listOf("zh-Hant-TW-u-ca-roc", "zh-Hant-TW-x-private")))
     }
 
     @Test fun brotliBodiesAreDecodedWhenTheServerChoosesThem() {
@@ -368,7 +371,8 @@ class UnusualTrafficTest {
             q.loadHtml("<!doctype html><html><head><meta name=viewport content=\"width=device-width, initial-scale=1\"></head><body><script>document.documentElement.setAttribute('data-v', [innerWidth, innerHeight, outerWidth, outerHeight, devicePixelRatio, screen.width, screen.height, document.documentElement.clientWidth, visualViewport.width, matchMedia('(min-width: 652px)').matches].join(' '))</script></body></html>", "https://example.test/")
         }
         val v = p.doc.documentElement!!.getAttribute("data-v")!!.split(' ')
-        assertEquals(listOf("651.7647058823529", "359.52941176470586"), v.take(2))
-        assertEquals(v[0], v[2]); assertEquals(v[1], v[3]); assertEquals("2.125", v[4]); assertEquals(v[0], v[5]); assertEquals(v[1], v[6]); assertEquals(v[0], v[8])
+        // window and screen sizes are whole numbers (Chrome's long attributes; YouTube sends them as int32), the visual viewport's are exact
+        assertEquals(listOf("652", "360"), v.take(2))
+        assertEquals(v[0], v[2]); assertEquals(v[1], v[3]); assertEquals("2.125", v[4]); assertEquals(v[0], v[5]); assertEquals(v[1], v[6]); assertEquals(v[0], v[7]); assertEquals("651.7647058823529", v[8])
     }
 }
