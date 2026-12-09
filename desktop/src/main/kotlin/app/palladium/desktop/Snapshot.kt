@@ -16,24 +16,32 @@ object Snapshot {
     private fun key(u0: String): String {
         var u = u0
         for (p in strip) u = u.replace(Regex("([?&])" + Regex.escape(p) + "=[^&#]*(&|$)")) { m -> if (m.groupValues[2].isEmpty()) "" else m.groupValues[1] }
+        u = u.replace(Regex("/rch/[^/]+/"), "/rch/_/").replace(Regex("/(ci|pat)/([^/]+)/\\d+/[^?#]*"), "/$1/$2/_")
         return rawKey(u)
     }
     private fun rawKey(u: String) = MessageDigest.getInstance("SHA-1").digest(u.toByteArray()).joinToString("") { "%02x".format(it) }
+    private val postSeq = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    private fun postKey(req: Request): String = if (req.method == "POST") req.url + "#post" + postSeq.computeIfAbsent(req.url) { java.util.concurrent.atomic.AtomicInteger() }.getAndIncrement() else req.url
+    private val t0 = System.currentTimeMillis()
     fun install(http: HttpClient) {
         val dir = System.getenv("SNAP")?.let { File(it).also { d -> d.mkdirs() } } ?: return
         if (File(dir, "COMPLETE").exists()) http.replay = replay@{ req ->
             if (req.method == "OPTIONS") return@replay preflight(req)   // responses are keyed by URL, so a recorded preflight and its GET shared one entry: answer preflights alike
-            var k = key(req.url); var meta = File(dir, "$k.meta")
+            if (System.getenv("SNAP_TIME_LOG") == "1") System.err.println("snaptime ${System.currentTimeMillis() - t0} ${req.method} ${req.url.take(100)}")
+            var k = key(postKey(req)); var meta = File(dir, "$k.meta")
             // a request whose query changes on every load (a timestamp, a cache buster) is answered by the one recorded without its query, if any
             if (!meta.exists() && System.getenv("SNAP_IGNORE_QUERY") == "1") { val qless = key(req.url.substringBefore('?')); File(dir, "$qless.meta").takeIf { it.exists() }?.let { k = qless; meta = it } }
             if (!meta.exists()) { if (System.getenv("SNAP_MISS_LOG") == "1") System.err.println("snapshot miss: ${req.method} ${req.url}"); throw java.io.IOException("not in the snapshot: ${req.url}") }
             val lines = meta.readLines()
             val headers = lines.drop(2).filter { it.contains('\t') }.groupBy({ it.substringBefore('\t') }, { it.substringAfter('\t') })
-            Response(lines[0], lines[1].toInt(), headers, File(dir, "$k.body").readBytes())
+            var body = File(dir, "$k.body").readBytes()
+            // the Turnstile widget frame's URL holds an id api.js makes at random per load, and the frame page repeats it: put this load's id in the recorded page
+            Regex("/rch/([^/]+)/").find(req.url)?.groupValues?.get(1)?.let { nid -> Regex("/rch/([^/]+)/").find(lines[0])?.groupValues?.get(1)?.let { oid -> if (oid != nid) body = String(body, Charsets.ISO_8859_1).replace(oid, nid).toByteArray(Charsets.ISO_8859_1) } }
+            Response(lines[0], lines[1].toInt(), headers, body)
         } else {
             // saved under the URL asked for and the one answered (after redirects)
             val asked = ThreadLocal<String>()
-            http.replay = { req -> asked.set(req.url); null }
+            http.replay = { req -> asked.set(postKey(req)); null }
             http.rewrite = { r ->
                 val head = listOf(r.url, r.status.toString()) + r.headers.filterKeys { it != null }.flatMap { (h, vs) -> vs.map { v -> h + "\t" + v.replace('\n', ' ') } }
                 for (u in setOfNotNull(r.url, asked.get())) { val k = key(u); File(dir, "$k.meta").writeText(head.joinToString("\n")); File(dir, "$k.body").writeBytes(r.body) }
