@@ -134,7 +134,7 @@ private val CONTINUE = Any()
 class VM(val realm: Realm) {
     init { JsSampler.register(this) }
     private companion object {
-        const val POOL_REGS = 72; const val POOL_DEPTH = 64
+        const val POOL_REGS = 72; const val POOL_DEPTH = 256
         /** How many script-to-script calls may be open at once without a Java call each (their frames live on the heap, a few hundred bytes apiece): V8 reaches about 10,000 for a plain recursive function on its default stack, so a page tuned to it (a promise polyfill resolving synchronously through hundreds of `then`s) must not run out here first. Past it a call goes through [run] like a call from native code and the [MAX_RUN_DEPTH] limit takes over. */
         const val MAX_INLINE = 10400
     }
@@ -195,7 +195,7 @@ class VM(val realm: Realm) {
         if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 256) return
         // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
         java.util.Arrays.fill(f.regs, Undefined)
-        if (f.args === f.argBuf) java.util.Arrays.fill(f.argBuf, 0, minOf(f.argc, f.argBuf.size), null)
+        // the argument buffer keeps its stale entries too (every call overwrites the first argc of them): [scrubPools] clears them when a task ends
         f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.scope = null; f.caller = null; f.fn = null
         // rarely set: test before writing
         if (f.newTarget !== Undefined) f.newTarget = Undefined
@@ -215,7 +215,7 @@ class VM(val realm: Realm) {
      * The page's script runner calls this when a task ends.
      */
     fun scrubPools() {
-        for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); f = f.next } }
+        for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); java.util.Arrays.fill(f.argBuf, null); f = f.next } }
     }
     private fun takeFrame(fn: Closure): Frame {
         val n = fn.code.nRegs
