@@ -58,6 +58,9 @@ class JsTest {
     /** The fused and specialised interpreter ops (integer-constant operators, bit operators, constant array literals, constant indexes, runs of parameters) against Node 22 (fusion.expected). */
     @Test fun fusedOpsMatchNode() = matchesNode("fusion")
 
+    /** Compile-time folding of literal-only expressions and of effectively constant variables against Node 22 (constfold.expected), including every case that must not fold. */
+    @Test fun constantFoldingMatchesNode() = matchesNode("constfold")
+
     private fun matchesNode(name: String) {
         val got = runScript(resource("$name.js"))
         val want = resource("$name.expected").trimEnd().lines()

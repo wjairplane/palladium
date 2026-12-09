@@ -68,11 +68,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     }
                     put(s1, Op.ARG_RUN, ai, a, 1, 4); return true
                 }
-                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT) {
+                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) {
+                    val imm = if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!
                     val k = when (op) { Op.BAND -> Op.BAND_I; Op.BOR -> Op.BOR_I; Op.BXOR -> Op.BXOR_I; Op.SHL -> Op.SHL_I; Op.SHR -> Op.SHR_I; Op.USHR -> Op.USHR_I; Op.ADD -> Op.ADD_I; Op.SUB -> Op.SUB_I; else -> Op.MOD_I }
-                    put(s1, k, code[s1 + 1], 0, 0, 2); return true
+                    put(s1, k, imm, 0, 0, 2); return true
                 }
-                Op.GET_ELEM -> if (o1 == Op.PUSH_INT) { put(s1, Op.GET_ELEM_I, code[s1 + 1], 0, 0, 2); return true }
+                Op.GET_ELEM -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) { put(s1, Op.GET_ELEM_I, if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!, 0, 0, 2); return true }
                 Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
                 Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
                 Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
@@ -83,6 +84,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             return false
         }
+        /** The constant-table entry [i] as an Int when it is a whole number a `*_I` op can carry (not -0, within +-1e9), else null. */
+        private fun constInt(i: Int): Int? { val v = consts[i]; return if (v is Double && v == Math.floor(v) && v >= -1e9 && v <= 1e9 && !(v == 0.0 && 1 / v < 0)) v.toInt() else null }
         private fun ensure(k: Int) { if (pos + k > code.size) code = code.copyOf(maxOf(code.size * 2, pos + k)) }
         fun const(v: Any?): Int {
             if (v is String || v is Double) { constIdx[v]?.let { return it }; consts.add(v); constIdx[v] = consts.size - 1; return consts.size - 1 }
@@ -753,14 +756,24 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     // ================================================================== expressions
+    /** Pushes the number [v]: a small integer (the shared boxes of [Dbl]) as PUSH_INT, anything else from the constant table (PUSH_INT of a larger number would allocate a Double on every run). */
+    private fun numConst(v: Double) {
+        if (v == Math.floor(v) && v >= -128 && v <= 1023 && !(v == 0.0 && 1 / v < 0)) c.emit(Op.PUSH_INT, v.toInt()) else c.emit(Op.PUSH_CONST, c.const(v))
+    }
+    /** Emits [e] as one constant if [ConstFold] can evaluate it at compile time (literal-only operators, effectively constant variables); false if not. */
+    private fun foldConst(e: Node): Boolean {
+        val k = an.fold.eval(e) ?: return false
+        if (k is Double) numConst(k) else c.emit(Op.PUSH_CONST, c.const(k))
+        return true
+    }
     fun expr(e: Node) {
         when (e) {
-            is NumLit -> { val v = e.value; if (v == Math.floor(v) && v >= -1e9 && v <= 1e9 && !(v == 0.0 && 1 / v < 0)) c.emit(Op.PUSH_INT, v.toInt()) else c.emit(Op.PUSH_CONST, c.const(v)) }
+            is NumLit -> numConst(e.value)
             is StrLit -> c.emit(Op.PUSH_CONST, c.const(e.value))
             is BoolLit -> c.emit(if (e.value) Op.PUSH_TRUE else Op.PUSH_FALSE)
             is NullLit -> c.emit(Op.PUSH_NULL)
             is BigIntLit -> c.emit(Op.PUSH_CONST, c.const(e.value))
-            is Ident -> { if (e.name == "undefined" && resolution(e).let { it.kind == 1 }) c.emit(Op.PUSH_UNDEF) else load(e) }
+            is Ident -> { if (!foldConst(e)) { if (e.name == "undefined" && resolution(e).let { it.kind == 1 }) c.emit(Op.PUSH_UNDEF) else load(e) } }
             is ThisExpr -> loadThis(e)
             is TemplateLit -> {
                 c.emit(Op.PUSH_CONST, c.const(e.cooked[0] ?: ""))
@@ -782,9 +795,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is ObjectLit -> objectLiteral(e)
             is FuncExpr -> { val code = compileFunction(e.fn); c.emit(Op.CLOSURE, c.const(code)) }
             is ClassExpr -> classDef(e.cls)
-            is Unary -> unary(e)
+            is Unary -> { if (!foldConst(e)) unary(e) }
             is Update -> update(e)
             is Binary -> {
+                if (foldConst(e)) return
                 expr(e.left); expr(e.right)
                 c.emit(when (e.op) {
                     "+" -> Op.ADD; "-" -> Op.SUB; "*" -> Op.MUL; "/" -> Op.DIV; "%" -> Op.MOD; "**" -> Op.EXP
@@ -805,7 +819,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is Cond -> { expr(e.test); val j = c.jump(Op.JUMP_FALSE); expr(e.cons); val k = c.jump(Op.JUMP); c.patch(j); expr(e.alt); c.patch(k) }
             is Assign -> assign(e)
             is Seq -> { for ((i, x) in e.exprs.withIndex()) { expr(x); if (i < e.exprs.size - 1) c.emit(Op.POP) } }
-            is Member -> member(e, null)
+            is Member -> { if (!foldConst(e)) member(e, null) }
             is OptChain -> { val exits = ArrayList<Int>(); chainExpr(e.expr, exits); val end = c.n; for (x in exits) c.patchTo(x, end) }
             is Call -> call(e, null)
             is New -> {

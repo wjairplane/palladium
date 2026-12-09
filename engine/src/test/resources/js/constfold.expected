@@ -1,0 +1,56 @@
+shifts: [-2147483648,1,2,4294967295,1,-1,1,-2147483648,0,1,2147483647,1410065408,2884901888,1,-1,0,0]
+arithmetic: [Infinity,-Infinity,NaN,-0,2,-2,1.5,-0,1,0.30000000000000004,2147483648,0.5,1.4142135623730951,NaN,NaN,Infinity,NaN,1e+21,9007199254740992,5]
+unary: [-0,0,-6,0,5,0,3,0,-8,-3,4,-1,-1]
+zero sign: [true,true,true,true,true,true,true,true]
+strings: ["a12","3a","x0.10.2","x1e+21","x0","xNaN","xInfinity","x1e-7","x123456789012345680000","1x1","abc","é😀","0.000001","0.3333333333333333"]
+mixed arithmetic left alone: [4,10,1.5,NaN,9,16,8,2,1,NaN,"1","[object Object]1"]
+length: [3,0,2,1,2,1,0,0,8,893194725,2,1]
+long chain: 0
+precedence: [5,9,8,11,512,5,2,"3345"]
+big strings: "20x"
+const in case labels: ["d","d","k","d","d","d"]
+opaque constant: [893194720,7,-8,12345,893194722,undefined,undefined]
+chained constants: [5,10,"v10","v105","15v10"]
+const and let: [6,7,"x7",42]
+used by closures before the statement runs: [42,42]
+typeof and templates: ["number","7","7",[7],7,true,true,false]
+negative zero kept: [true,true,-Infinity,-Infinity]
+NaN and Infinity: [true,Infinity,-Infinity,NaN,NaN]
+large numbers: [9007199254740994,4294967295,-1,4294967295,9007203549708288,-65536]
+in a generator and async function: [3,4]
+arrow functions: [9,10]
+strict mode: [10,20]
+module-like nesting: [1,2,3]
+assigned again: [6,6]
+compound assignment: [6,2,7]
+redeclared: 2
+declared in a loop: [0,1,2]
+for-in and for-of targets: ["a",8]
+destructuring targets: [2,1,4]
+read before the declaration: ["undefined",5]
+read in an earlier initialiser: [NaN,2]
+read after a call: ["undefined","number"]
+hoisted function reads it: [undefined,5]
+parameter of the same name: 5
+parameter reassigned: 7
+function of the same name: "number"
+Annex B block function: "function"
+catch parameter: 5
+direct eval writes: 7
+direct eval in a nested function: 8
+direct eval reads: 6
+with: [5,9]
+with writes: [5,2]
+let in a block: [0,2,4]
+conditional declaration: undefined
+declared after a statement: [2,5]
+uninitialised: [undefined,3]
+TDZ: "ReferenceError"
+closure counter: 2
+arguments object: 5
+a name shadowed in a nested function: 6
+global var changed later: [9,9,9]
+global var through the global object: [6,7]
+global let changed later: [4,4]
+global const: [12,11,8]
+global const reassign throws: "TypeError 11"

@@ -62,6 +62,8 @@ class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, NO_ARGS, null
  */
 class Analyzer(private val program: Program, private val evalParent: ScopeInfo? = null, private val evalStrict: Boolean = false) {
     private val refs = ArrayList<Pair<Ident, ScopeInfo>>()
+    /** Compile-time constant folding of literal-only expressions (see [ConstFold]); the compiler asks it for every operator tree. */
+    val fold = ConstFold { null }
     private val collected = ArrayList<ScopeInfo>()
     private fun mk(kind: String, parent: ScopeInfo?, fn: FuncNode?): ScopeInfo = ScopeInfo(kind, parent, fn).also { collected.add(it) }
 
