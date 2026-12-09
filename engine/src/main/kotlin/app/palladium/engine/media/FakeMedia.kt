@@ -16,7 +16,28 @@ class FakeMediaPlatform(
     @Volatile var visible = true
     @Volatile var failCreate: String? = null
 
+    /**
+     * What the fake decoders accept beyond the type, declared like a phone's `MediaCodecList` profile and level lists: by default H.264 up to High profile
+     * level 5.2, VP9 profiles 0 and 2 (10-bit, HDR) up to level 6.2, any HEVC or AV1 the test has added to [decoders]. A test replaces it.
+     */
+    @Volatile var specFilter: (CodecSpec) -> Boolean = { c ->
+        when (c.family) {
+            "avc" -> c.profile in setOf(66, 77, 88, 100) && c.level <= 52
+            "vp9" -> c.profile in setOf(0, 2) && c.level <= 62
+            else -> true
+        }
+    }
+    /** The biggest frame and frame rate the fake video decoders take, and whether they count as hardware. */
+    @Volatile var maxWidth = 3840
+    @Volatile var maxHeight = 2160
+    @Volatile var maxFrameRate = 60.0
+    @Volatile var hardware = true
+
     override fun canDecode(codecMime: String) = codecMime in decoders
+    override fun decodes(codec: CodecSpec) = canDecode(codec.mime) && specFilter(codec)
+    override fun canDecodeSize(codec: CodecSpec, width: Int, height: Int, frameRate: Double, bitrate: Long) =
+        (width <= maxWidth && height <= maxHeight || width <= maxHeight && height <= maxWidth) && frameRate <= maxFrameRate
+    override fun isHardwareDecoder(codec: CodecSpec) = hardware && codec.family != "opus" && codec.family != "vorbis" && codec.family != "flac"
     override fun canOpenContainer(mime: String) = mime in containers
     override fun create(source: PlayerSource, listener: PlayerListener, label: String): MediaPlayer {
         failCreate?.let { throw IllegalStateException(it) }

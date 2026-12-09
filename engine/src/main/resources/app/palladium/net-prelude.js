@@ -331,6 +331,13 @@
     def(g, { MediaError, Audio });
   }
 
+  // navigator.mediaCapabilities for a browser that decodes nothing (media-prelude.js replaces it where the platform has decoders): nothing is supported
+  if (g.navigator && !('mediaCapabilities' in g.navigator)) {
+    const none = (config) => Promise.resolve({ supported: false, smooth: false, powerEfficient: false, keySystemAccess: null, configuration: config });
+    const caps = { decodingInfo: none, encodingInfo: none };
+    Object.defineProperty(g.navigator, 'mediaCapabilities', { get: function mediaCapabilities() { return caps; }, configurable: true, enumerable: true });
+  }
+
   // ---------------------------------------------------------------- crypto.subtle.digest (SHA-1/256/384/512; no keys or ciphers)
   // NYT's Apollo persisted queries hash the query with it; without it every GraphQL request failed before it was sent.
   if (g.crypto && !g.crypto.subtle) {
