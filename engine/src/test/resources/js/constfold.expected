@@ -65,3 +65,7 @@ switch table with constant variables as labels: ["k","m","s","km","-"]
 switch table with a non-constant label stays sequential: ["one","two","three","none","2223"]
 switch table in a generator: [[1,2],[2],[3,4],[4]]
 switch table in try finally: ["a","caught b","after","d","after",[1,2,3,4,5]]
+comma with leading constants: ["object",3,"b","obj",3,0,"undefined",7]
+array literals: [[[1,"x"],[1],[1,2,3],[1,["x",1],4],[1,"x",1,"x",1,"x",1,"x",1,"x"],[,1],[1,"x","x"],[2,"x2"],[1,"x"]],4,true,2,true,"x"]
+array literal order and throw: [[1,2,3],[1,2,3,4,"boom"]]
+array literal in generator: "[{\"value\":1,\"done\":false},{\"value\":[1,\"sent\",2],\"done\":true}]"

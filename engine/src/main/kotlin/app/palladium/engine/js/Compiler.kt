@@ -830,7 +830,11 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             is Cond -> { expr(e.test); val j = c.jump(Op.JUMP_FALSE); expr(e.cons); val k = c.jump(Op.JUMP); c.patch(j); expr(e.alt); c.patch(k) }
             is Assign -> assign(e)
-            is Seq -> { for ((i, x) in e.exprs.withIndex()) { expr(x); if (i < e.exprs.size - 1) c.emit(Op.POP) } }
+            is Seq -> {
+                // `(0, f)(x)`: a leading literal (or constant) has no effect, so it is neither pushed nor popped
+                val last = e.exprs.size - 1
+                for ((i, x) in e.exprs.withIndex()) { if (i < last && an.fold.eval(x) != null) continue; expr(x); if (i < last) c.emit(Op.POP) }
+            }
             is Member -> { if (!foldConst(e)) member(e, null) }
             is OptChain -> { val exits = ArrayList<Int>(); chainExpr(e.expr, exits); val end = c.n; for (x in exits) c.patchTo(x, end) }
             is Call -> call(e, null)
@@ -869,6 +873,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             val t = arrayOfNulls<Any?>(e.elements.size)
             for ((i, el) in e.elements.withIndex()) t[i] = when (el) { is NumLit -> el.value; is StrLit -> el.value; is BoolLit -> el.value; else -> JSNull }
             c.emit(Op.ARRAY_CONST, c.const(t)); return
+        }
+        if (e.elements.size in 1..8 && e.elements.all { it != null && it !is Spread }) {
+            for (el in e.elements) expr(el!!)
+            c.emit(Op.ARRAY_N, e.elements.size); return
         }
         c.emit(Op.ARRAY, e.elements.size)
         for (el in e.elements) {

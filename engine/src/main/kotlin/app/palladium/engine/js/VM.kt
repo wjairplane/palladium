@@ -506,6 +506,7 @@ class VM(val realm: Realm) {
                 Op.GET_ELEM_I -> { val o = f.stack[f.sp - 1]; f.pc = pc + 1; f.stack[f.sp - 1] = getElemI(o, code[pc++]) }
                 Op.BAND_I, Op.BOR_I, Op.BXOR_I, Op.SHL_I, Op.SHR_I, Op.USHR_I, Op.ADD_I, Op.SUB_I, Op.MOD_I -> { f.pc = pc + 1; binI(op, f, code[pc++]) }
                 Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { f.pc = pc; bitop(op, f) }
+                Op.ARRAY_N -> f.push(arrayN(f, code[pc++]))
                 Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
                 Op.DEFINE_PROP -> { val k = consts[code[pc]]!!; val ic = code[pc + 1]; pc += 2; val v = f.stack[--f.sp]; f.pc = pc; defineIC(f.stack[f.sp - 1] as JSObject, k, v, f.code, ic) }
                 Op.CLOSURE -> {
@@ -641,6 +642,14 @@ class VM(val realm: Realm) {
         return f
     }
 
+    /** The top [n] values of [f]'s stack become a new array (they are popped). */
+    private fun arrayN(f: Frame, n: Int): JSArray {
+        val a = JSArray(realm.arrayProto, n); val d = a.dense; val s = f.stack
+        var i = f.sp - n
+        while (i < f.sp) d.add(s[i++])
+        f.sp -= n
+        return a
+    }
     private fun arrayConst(t: Any?): JSArray {
         @Suppress("UNCHECKED_CAST") val src = t as Array<Any?>
         val a = JSArray(realm.arrayProto, src.size); val d = a.dense

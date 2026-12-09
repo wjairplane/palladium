@@ -52,6 +52,8 @@ object Op {
     const val GET_ELEM_I = 204
     /** `switch` whose case labels are all numbers or strings: [disc] -> [], jumps through a [SwitchTable] (operand: constant-pool entry) instead of testing the labels one by one. */
     const val SWITCH_TABLE = 205
+    /** An array literal of 1..8 plain elements (no holes, no spread): the elements are on the stack, one op builds the array. Operand: the count. */
+    const val ARRAY_N = 206
     const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
 }
 
