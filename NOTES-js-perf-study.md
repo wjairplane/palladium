@@ -194,3 +194,30 @@ c2 experiment: `PROFILE_PATCH_CMD="python3 -I patch-k.py" PROFILE_PATCH_URL=turn
 One challenge instance (managed Turnstile on w3.org, today, one datacenter address); the ratios were stable across three recordings but the VM Cloudflare serves can change. Timings have about +-3 % run-to-run noise (two base runs
 43.7/44.3 s), the micro-benchmarks +-15 %. The ops-per-second of the `OP_PROFILE` build is not comparable to the normal build. The GC-variant table is a proxy for allocation cost, not an ART measurement. All JIT and ART statements, all
 effort figures and the phone factor are estimates. The fold prototype was not run through `:engine:test`. QuickJS-ng, not Bellard's QuickJS, was the interpreter reference (the pip wheel was the quick route; building the upstream tarball was not done).
+
+## Results of the cheap interpreter fixes (2026-12-10)
+
+Base 5a22988, final 3509480. Each step is its own commit.
+
+Cloudflare replay, compute seconds (first to last frame `fo` POST; noise about +-4 %):
+
+| Build | Compute s |
+|---|---|
+| Baseline | 44.8 (43.2 / 45.4 / 45.9) |
+| Fold literal expressions, big integers from the constant table | 35.3 |
+| + effectively constant variables | 33.3 |
+| + switch table | 30.2 to 34.1 |
+| + comma/array/propkey/frame pool/superinstructions | 29.3 to 31.1 |
+| Final (HEAD) | 30.4 (28.6 / 31.4 / 31.3) |
+
+About 1.47x. Ops executed fell from 3.10G to 2.21G. The biggest single win was moving large integers out of PUSH_INT (they allocated a Double on every run): the fold step alone gave about 1.28x. Seq/ARRAY_N, the frame pool (256 per register count) and the three superinstructions (r[imm], === + jump if true, store then load) are each inside the noise on time; their op counts are deterministic (about 190M fewer ops from the superinstructions).
+
+Constant-variable rules (Analyzer, `markConstVars`): only declarations in a scope's prologue (function declarations, directives, declarations whose initialiser is a constant, function literal or absent); the initialiser must fold from already-known constants; exactly one write, no Annex B extra write; kind var/let/const; scope not dynamic (eval/with) and not an eval scope; in the global scope only `const` (top-level `var` is a property of the global object and is never folded). The declaration and its store stay; only reads in the same program are replaced.
+
+JsBench (generic page-shaped cases): geometric mean 1.06 over three interleaved rounds, noise dominated (rounds 1.065 / 1.056 / 1.31); a second five-build comparison gave 0.93 to 1.04. No regression and no real gain on generic micro-cases.
+
+Page loads, 'scripts ms' replaying recorded snapshots (3 rounds, base then new): BBC 9733 -> 8044 (8595/10151/10454 vs 9403/7620/7110), Wikipedia Cat 4261 -> 4060, NYT capped at the 16 s limit in both (no signal), React page 3572 -> 4035 (slower, within the spread of live content but not a gain). Live runs through the proxy showed no difference (Wikipedia 4721 vs 4641, BBC 9991 vs 10368, Google 1109 vs 1544 with different content). Zero js errors in every run. Ordinary page scripts are not constant-heavy; the gain is for obfuscated VMs such as Cloudflare's.
+
+Dropped: a bigger boxed-integer cache (160M hits, only 1.7M below 4096, 60M above 2^20: no gain); unboxed number representation (bitop results are 65 % cache hits, the rest is inherent without a redesign); Parallel GC (no gain). Nothing was measured on ART, where allocation costs more, so the reduced Double allocation may matter more on the phone than here.
+
+Tests: `:engine:test` green (TapTest flaky, passes alone), `:desktop:test` green, test262 40723 pass with 0 regressions, VM.loop 7717 bytes.
