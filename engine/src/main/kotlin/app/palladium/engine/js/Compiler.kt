@@ -640,13 +640,20 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val loop = pushLoop(false)
         loop.labels.let { }
         val caseJumps = IntArray(s.cases.size) { -1 }
-        for ((i, cs) in s.cases.withIndex()) {
-            if (cs.test == null) continue
-            c.emit(Op.LOAD_REG, disc); expr(cs.test); c.emit(Op.SEQ)
-            caseJumps[i] = c.jump(Op.JUMP_TRUE)
+        // labels that are all numbers or strings known at compile time (possibly folded): one table lookup instead of a compare and a jump per label
+        val keys = s.cases.map { cs -> cs.test?.let { an.fold.eval(it) } }
+        val table = if (s.cases.count { it.test != null } >= 3 && s.cases.indices.all { s.cases[it].test == null || keys[it] != null }) SwitchTable() else null
+        var toDefault = -1
+        if (table != null) { c.emit(Op.LOAD_REG, disc); c.emit(Op.SWITCH_TABLE, c.const(table)) }
+        else {
+            for ((i, cs) in s.cases.withIndex()) {
+                if (cs.test == null) continue
+                c.emit(Op.LOAD_REG, disc); expr(cs.test); c.emit(Op.SEQ)
+                caseJumps[i] = c.jump(Op.JUMP_TRUE)
+            }
+            toDefault = c.jump(Op.JUMP)
         }
         val defaultIdx = s.cases.indexOfFirst { it.test == null }
-        val toDefault = c.jump(Op.JUMP)
         val bodyStart = IntArray(s.cases.size)
         for ((i, cs) in s.cases.withIndex()) {
             bodyStart[i] = c.n
@@ -654,7 +661,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         }
         val end = c.n
         for ((i, j) in caseJumps.withIndex()) if (j >= 0) c.patchTo(j, bodyStart[i])
-        c.patchTo(toDefault, if (defaultIdx >= 0) bodyStart[defaultIdx] else end)
+        val defaultTarget = if (defaultIdx >= 0) bodyStart[defaultIdx] else end
+        if (toDefault >= 0) c.patchTo(toDefault, defaultTarget)
+        if (table != null) {
+            table.default = defaultTarget
+            for ((i, k) in keys.withIndex()) if (k != null && !(k is Double && k.isNaN())) table.targets.putIfAbsent(if (k is Double && k == 0.0) SwitchTable.ZERO else k, bodyStart[i])
+        }
         // break in switch: treat switch as breakable
         c.loops.remove(loop)
         for (p in loop.breaks) c.patch(p)

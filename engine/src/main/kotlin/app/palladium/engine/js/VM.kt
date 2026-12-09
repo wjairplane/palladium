@@ -745,6 +745,7 @@ class VM(val realm: Realm) {
         val consts = f.code.consts
         val regs = f.regs
         when (op) {
+                Op.SWITCH_TABLE -> { val t = consts[code[pc++]] as SwitchTable; pc = t.target(f.stack[--f.sp]) }
                 Op.ROT3 -> { val s = f.stack; val c = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = c }
                 Op.ROT4 -> { val s = f.stack; val d = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = s[f.sp - 4]; s[f.sp - 4] = d }
                 Op.CHECK_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }

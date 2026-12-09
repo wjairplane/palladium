@@ -133,4 +133,23 @@ class ConstFoldTest {
         val o = fn("function o(){ var k = 5; return function(){ return typeof eval } }", "o")
         assertTrue(words(o, Op.STORE_REG, Op.STORE_SCOPE))
     }
+
+    // ---- switch jump tables
+
+    @Test fun switchWithConstantLabelsUsesATable() {
+        assertTrue(words(fn("function f(v){ switch (v) { case 1: return 1; case 'a': return 2; case 1 + 2: return 3 } }"), Op.SWITCH_TABLE))
+        assertTrue(!words(fn("function f(v){ switch (v) { case 1: return 1; case 'a': return 2; case 1 + 2: return 3 } }"), Op.SEQ))
+        // labels known only through an effectively constant variable also qualify
+        assertTrue(words(fn("function o(){ var k = 5; function f(v){ switch (v) { case k: return 1; case k + 1: return 2; case 'x': return 3 } } }"), Op.SWITCH_TABLE))
+        // a label that is evaluated at run time keeps the sequential tests (their order of evaluation is observable), and so do tiny switches
+        assertTrue(!words(fn("function f(v, n){ switch (v) { case 1: return 1; case 'a': return 2; case n: return 3 } }"), Op.SWITCH_TABLE))
+        assertTrue(!words(fn("function f(v){ switch (v) { case 1: return 1; case 2: return 2 } }"), Op.SWITCH_TABLE))
+    }
+
+    @Test fun switchTableMatchesLikeStrictEquality() {
+        val t = SwitchTable(); t.default = 99
+        t.targets[0.0] = 1; t.targets[5.0] = 2; t.targets["a"] = 3
+        assertEquals(1, t.target(-0.0)); assertEquals(1, t.target(0.0)); assertEquals(2, t.target(5.0)); assertEquals(3, t.target("a"))
+        assertEquals(99, t.target(Double.NaN)); assertEquals(99, t.target("5")); assertEquals(99, t.target(5L)); assertEquals(99, t.target(null)); assertEquals(99, t.target(true))
+    }
 }

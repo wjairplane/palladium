@@ -81,3 +81,33 @@ const GC = 11;
 function readGC() { return GC + 1; }
 T('global const', function () { return [readGC(), GC, GC ^ 3]; });
 T('global const reassign throws', function () { try { GC = 1; } catch (e) { return e.constructor.name + ' ' + GC; } });
+
+// ---- switch with constant labels (a jump table): strict equality, order, fall through, default anywhere
+function sw(v) {
+  var out = [];
+  switch (v) {
+    case 1: out.push('one');
+    case 2: out.push('two'); break;
+    case 'a': out.push('str a'); break;
+    case 0: out.push('zero'); break;
+    default: out.push('default');
+    case 3: out.push('three'); break;
+    case 'b' + 'c': out.push('bc'); break;
+    case 1: out.push('dup one'); break;
+    case NaN: out.push('nan'); break;
+    case 2 ** 40: out.push('big'); break;
+    case -5: out.push('minus five'); break;
+  }
+  return out.join(',');
+}
+T('switch table values', function () { return [1, 2, 3, 0, -0, 'a', 'bc', 'b', '1', 1.0, 2 ** 40, -5, 5, NaN, undefined, null, true, false, {}, [], [1], 'A', '', 1n, Symbol.iterator ? 7 : 7].map(sw); });
+T('switch table coercions never apply', function () { return [{ valueOf: function () { return 1; } }, { toString: function () { return 'a'; } }, new Number(1), new String('a'), [2], [3]].map(sw); });
+T('switch table without default', function () { function f(v) { switch (v) { case 'x': return 1; case 'y': return 2; case 3: return 3; case 4 + 4: return 8; } return 'none'; } return ['x', 'y', 3, 8, 'z', 4, undefined, 3.5].map(f); });
+T('switch table with default first', function () { function f(v) { var r = ''; switch (v) { default: r += 'd'; case 1: r += '1'; break; case 2: r += '2'; case 3: r += '3'; } return r; } return [0, 1, 2, 3, 4, 'x'].map(f); });
+T('switch table in loops', function () { var out = []; for (var i = 0; i < 8; i++) { switch (i & 3) { case 0: continue; case 1: out.push('a'); break; case 2: out.push('b'); case 3: out.push('c'); } out.push('|'); } return out.join(''); });
+T('switch table nested and labelled', function () { var out = []; outer: for (var i = 0; i < 4; i++) { switch (i) { case 0: out.push('z'); break; case 1: switch ('q') { case 'p': out.push('p'); break; case 'q': out.push('q'); continue outer; case 'r': out.push('r'); } out.push('no'); break; case 2: out.push('two'); break outer; case 3: out.push('three'); } } return out; });
+T('switch table scopes and closures', function () { var fns = []; for (var i = 0; i < 4; i++) { switch (i) { case 0: let a = 'A'; fns.push(function () { return a; }); break; case 1: fns.push(function () { return typeof a; }); break; case 2: function g() { return 'g'; } fns.push(g); break; case 3: fns.push(function () { return 3; }); } } return fns.map(function (f) { try { return f(); } catch (e) { return e.constructor.name; } }); });
+T('switch table with constant variables as labels', function () { return (function () { var k = 3, m = k + 1, s = 'a' + k; function f(v) { switch (v) { case k: return 'k'; case m: return 'm'; case s: return 's'; case k * m: return 'km'; default: return '-'; } } return [3, 4, 'a3', 12, 5].map(f); })(); });
+T('switch table with a non-constant label stays sequential', function () { var n = 2, log = []; function lab(x) { log.push(x); return x; } function f(v) { switch (v) { case 1: return 'one'; case lab(2): return 'two'; case 3: return 'three'; case lab(n + 1): return 'n+1'; } return 'none'; } return [f(1), f(2), f(3), f(4), log.join('')]; });
+T('switch table in a generator', function () { function* g(v) { switch (v) { case 'a': yield 1; case 'b': yield 2; break; case 'c': yield 3; default: yield 4; } } return [Array.from(g('a')), Array.from(g('b')), Array.from(g('c')), Array.from(g('z'))]; });
+T('switch table in try finally', function () { function f(v) { try { switch (v) { case 1: return 'a'; case 2: throw 'b'; case 3: break; case 4: return 'd'; } return 'after'; } catch (e) { return 'caught ' + e; } finally { out.push(v); } } var out = []; return [f(1), f(2), f(3), f(4), f(5), out]; });
