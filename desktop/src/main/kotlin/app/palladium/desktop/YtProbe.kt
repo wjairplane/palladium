@@ -37,7 +37,7 @@ object YtProbe {
             override fun onLoadFinished(tab: Tab) { loadedRef.countDown() }
             override fun onScriptAction(tab: Tab, action: () -> Unit) { ui.execute(action) }
         })
-        tab.javascriptEnabled = true; tab.deviceWidth = 411.0; tab.deviceHeight = 785.0; System.getenv("DPR")?.let { tab.devicePixelRatio = it.toDouble() }
+        tab.javascriptEnabled = true; tab.deviceWidth = System.getenv("DW")?.toDouble() ?: 411.0; tab.deviceHeight = 785.0; System.getenv("DPR")?.let { tab.devicePixelRatio = it.toDouble() }
         System.getenv("PRELOAD")?.let { pre -> ui.submit { tab.load(pre) }.get(); Thread.sleep(12000); println("-- preloaded $pre; cookies: " + http.cookies.all().joinToString { it.name }) }
         val loaded2 = CountDownLatch(1); loadedRef = loaded2
         ui.submit { tab.load(url, referrer = ref) }.get()
