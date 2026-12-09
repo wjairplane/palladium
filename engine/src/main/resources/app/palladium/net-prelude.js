@@ -338,6 +338,13 @@
     Object.defineProperty(g.navigator, 'mediaCapabilities', { get: function mediaCapabilities() { return caps; }, configurable: true, enumerable: true });
   }
 
+  // PerformanceObserver.supportedEntryTypes: Chrome's list (the observer itself only accepts calls). Google's results page reads
+  // `PerformanceObserver.supportedEntryTypes.includes("event")` and threw "Cannot read properties of undefined (reading 'includes')" without it.
+  if (g.PerformanceObserver && !('supportedEntryTypes' in g.PerformanceObserver)) {
+    const types = Object.freeze(['back-forward-cache-restoration', 'element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'soft-navigation', 'taskattribution', 'visibility-state']);
+    Object.defineProperty(g.PerformanceObserver, 'supportedEntryTypes', { get: function supportedEntryTypes() { return types; }, configurable: true, enumerable: true });
+  }
+
   // ---------------------------------------------------------------- crypto.subtle.digest (SHA-1/256/384/512; no keys or ciphers)
   // NYT's Apollo persisted queries hash the query with it; without it every GraphQL request failed before it was sent.
   if (g.crypto && !g.crypto.subtle) {
