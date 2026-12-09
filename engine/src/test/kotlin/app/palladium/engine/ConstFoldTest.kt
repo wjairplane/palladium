@@ -67,4 +67,70 @@ class ConstFoldTest {
         assertEquals(Op.PUSH_INT, fn("function f(){ return 1000 }").code[0])
         assertEquals(Op.PUSH_CONST, fn("function f(){ return 1024 }").code[0])
     }
+
+    // ---- effectively constant variables
+
+    private val loadsOfK = intArrayOf(Op.LOAD_SCOPE, Op.LOAD_SCOPE_TDZ, Op.LOAD_REG, Op.LOAD_REG_TDZ, Op.LOAD_REG2, Op.LOAD_GLOBAL)
+    private fun readsK(c: FunctionCode) = words(c, *loadsOfK)
+
+    @Test fun anOpaqueConstantIsPropagatedIntoNestedFunctions() {
+        val src = """~function(){ function f(x){ return x ^ g; } var k = (a => a).length + 893194719; var g = 893194727 ^ k; var h = ~g; function p(){ return k ^ g ^ h; } }()"""
+        val f = fn(src, "f")
+        assertTrue(words(f, Op.BXOR_I), "x ^ g becomes an operator with an immediate: ${f.code.toList()}")
+        val p = fn(src, "p")
+        assertEquals(listOf(Op.PUSH_CONST, p.code[1], Op.RETURN), p.code.toList().take(3), "k ^ g ^ h is one constant")
+    }
+
+    @Test fun constLetAndVarAllFoldInFunctions() {
+        for (kw in listOf("var", "let", "const")) {
+            val c = fn("function o(){ $kw k = 5; function f(){ return k + 1 } }")
+            assertEquals(listOf(Op.PUSH_INT, 6, Op.RETURN), c.code.toList().take(3), kw)
+        }
+    }
+
+    @Test fun readsBeforeTheDeclarationRunDoNotFold() {
+        val c = fn("function o(){ var r = g(); var k = 5; function g(){ return k } function f(){ return k } }")
+        assertTrue(readsK(c), "k read in f stays a load: ${c.code.toList()}")
+        // the earlier initialiser must not see k as 2: running it gives NaN
+        val i = nested(compile("function o(){ var a = k + 1, k = 2; return a }"), "o")!!
+        assertTrue(words(i, Op.ADD, Op.ADD_I))
+    }
+
+    @Test fun anyOtherWriteKeepsTheVariable() {
+        for (body in listOf("k = 6", "k++", "k += 1", "for (k in {a:1});", "[k] = [1]", "var k = 7", "eval('k = 1')", "with ({}) { k = 1 }", "{ function k(){} }", "(function(){ k = 2 })()")) {
+            val c = fn("function o(){ var k = 5; $body; function f(){ return k } }")
+            assertTrue(readsK(c), "$body: ${c.code.toList()}")
+        }
+    }
+
+    @Test fun parametersFunctionsAndDeclarationsNotAtTheTopKeepTheVariable() {
+        assertTrue(readsK(fn("function o(k){ var k = 5; function f(){ return k } }")))
+        assertTrue(readsK(fn("function o(){ var k = 5; function k(){}; function f(){ return k } }")))
+        assertTrue(readsK(fn("function o(){ var r = Math.max(1); var k = 5; function f(){ return k } }")), "after a call")
+        assertTrue(readsK(fn("function o(c){ if (c) { var k = 5; } function f(){ return k } }")), "in a block")
+        assertTrue(readsK(fn("function o(){ for (var i = 0; i < 2; i++) { var k = 5; } function f(){ return k } }")), "in a loop")
+        assertTrue(readsK(fn("function o(){ var k; function f(){ return k } }")), "no initialiser")
+        assertTrue(readsK(fn("function o(){ var k = Math.PI; function f(){ return k } }")), "not a literal")
+        assertTrue(readsK(fn("function o(){ var k = 'a' - 1 + x; function f(){ return k } }")))
+    }
+
+    @Test fun topLevelOnlyConstFolds() {
+        // a classic script's var and let can be changed by other scripts (var is a property of the global object): only const folds there
+        fun top(kw: String) = fn("$kw K = 5; function f(){ return K + 1 }")
+        assertEquals(listOf(Op.PUSH_INT, 6, Op.RETURN), top("const").code.toList().take(3))
+        assertTrue(words(top("var"), Op.LOAD_GLOBAL))
+        assertTrue(words(top("let"), Op.LOAD_GLOBAL))
+    }
+
+    @Test fun directEvalAndWithInTheScopeStopFolding() {
+        assertTrue(readsK(fn("function o(){ var k = 5; function f(){ return k } eval('1') }")))
+        assertTrue(readsK(fn("function o(){ var k = 5; function f(){ return k } function w(){ eval('k = 2') } }")))
+        assertTrue(readsK(fn("function o(){ var k = 5; function f(){ return k } with ({}) {} }")))
+    }
+
+    @Test fun theDeclarationItselfStillStoresTheValue() {
+        // eval, debuggers and closures made before the statement see the same variable: the store stays
+        val o = fn("function o(){ var k = 5; return function(){ return typeof eval } }", "o")
+        assertTrue(words(o, Op.STORE_REG, Op.STORE_SCOPE))
+    }
 }

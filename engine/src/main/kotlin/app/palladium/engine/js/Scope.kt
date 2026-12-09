@@ -4,6 +4,12 @@ class VarInfo(val name: String, var kind: String, val scope: ScopeInfo) {
     var captured = false
     var slot = -1
     var used = false
+    /** How many places write this binding (declarators with an initialiser, assignments, `++`/`--`, `for-in/of` targets, destructuring targets); counted by [Analyzer]. */
+    @JvmField var writes = 0
+    /** Written by something that is not an identifier in the tree: Annex B's block-function hoisting assigns the `var` when the function statement runs. */
+    @JvmField var extraWrite = false
+    /** The value ([Double] or [String]) this binding always has once its declaration has run, when [Analyzer.markConstVars] proved it; null otherwise. */
+    @JvmField var constValue: Any? = null
     /** A `var` only because Annex B hoists a block-level function declaration into the function scope: a let/const/class of the same name wins and nothing is hoisted. */
     var annexB = false
     /** The shared [Analyzer.Resolution] of each kind for this variable (a reference to it need not allocate one). */
@@ -62,8 +68,18 @@ class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, NO_ARGS, null
  */
 class Analyzer(private val program: Program, private val evalParent: ScopeInfo? = null, private val evalStrict: Boolean = false) {
     private val refs = ArrayList<Pair<Ident, ScopeInfo>>()
-    /** Compile-time constant folding of literal-only expressions (see [ConstFold]); the compiler asks it for every operator tree. */
-    val fold = ConstFold { null }
+    /** The identifiers that are written (assignment, update, declarator, loop or destructuring target): what [VarInfo.writes] counts. */
+    private val writeRefs = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Ident, Boolean>())
+    /** The statement lists of the program and of every function, with their scopes: [markConstVars] reads their opening statements. */
+    private val prologues = ArrayList<Pair<List<Node>, ScopeInfo>>()
+    /** Compile-time constant folding (see [ConstFold]); the compiler uses the same instance, so what the analysis proved is what it folds. */
+    val fold = ConstFold { id -> constOf(id) }
+    private fun constOf(id: Ident): Any? {
+        val r = resolutions[id] ?: return null
+        val v = r.v ?: return null
+        val k = v.constValue ?: return null
+        return if (r.kind == 0 || (r.kind == 1 && v.scope.kind == "global")) k else null
+    }
     private val collected = ArrayList<ScopeInfo>()
     private fun mk(kind: String, parent: ScopeInfo?, fn: FuncNode?): ScopeInfo = ScopeInfo(kind, parent, fn).also { collected.add(it) }
 
@@ -74,6 +90,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         program.scope = root
         hoistVars(program.body, root)
         declareLexical(program.body, root)
+        prologues.add(program.body to root)
         if (kind == "eval" && !root.strict) {
             // `eval("var b = 1")` creates b in the CALLER's variable environment: the eval's own scope has no binding for it, so every use is by name
             val names = root.vars.values.filter { it.kind == "var" || it.kind == "function" }.map { it.name }
@@ -111,7 +128,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                 is FuncDecl -> if (!topLevel && !fnScope.strict && n.fn.name != null && !n.fn.isAsync && !n.fn.isGenerator) {
                     val nm = n.fn.name!!
                     val outer = if (direct && lexStack.isNotEmpty()) lexStack.subList(0, lexStack.size - 1) else lexStack
-                    if (outer.none { nm in it }) { val fresh = !fnScope.vars.containsKey(nm); fnScope.declare(nm, "var").also { if (fresh) it.annexB = true } } // Annex B block function
+                    if (outer.none { nm in it }) { val fresh = !fnScope.vars.containsKey(nm); fnScope.declare(nm, "var").also { if (fresh) it.annexB = true; it.extraWrite = true } } // Annex B block function
                 }
                 is If -> { walk(n.cons, false); walk(n.alt, false) }
                 is For -> { val ln = (n.init as? VarDecl)?.takeIf { it.kind != "var" }?.let { lexNames(listOf(it)) }; if (ln != null) lexStack.add(ln); walk(n.init, false); walk(n.body, false); if (ln != null) lexStack.removeAt(lexStack.size - 1) }
@@ -175,6 +192,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         if (fn.isExpression && fn.name != null && !fn.nameInferred && !fs.vars.containsKey(fn.name!!)) fs.declare(fn.name!!, "fnname")
         hoistVars(fn.body, fs)
         declareLexical(fn.body, fs)
+        if (fn.exprBody == null) prologues.add(fn.body to fs)
         val savedParamScopes = paramScopes
         paramScopes = savedParamScopes + fs
         for (p in fn.params) visitPattern(p, fs)
@@ -185,7 +203,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
 
     private fun visitPattern(p: Node, s: ScopeInfo) {
         when (p) {
-            is Ident -> ref(p, s)
+            is Ident -> { ref(p, s); writeRefs.add(p) }
             is AssignPattern -> { visitPattern(p.target, s); visit(p.default, s) }
             is ArrayPattern -> { p.elements.forEach { it?.let { e -> visitPattern(e, s) } }; p.rest?.let { visitPattern(it, s) } }
             is ObjectPattern -> { p.props.forEach { if (it.computed) visit(it.key, s); visitPattern(it.value, s) }; p.rest?.let { visitPattern(it, s) } }
@@ -235,10 +253,10 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             is ClassExpr -> visitClass(n.cls, s)
             is ClassDecl -> { n.cls.name?.let { ref(Ident(it), s) }; visitClass(n.cls, s) }
             is Unary -> { visit(n.arg, s); if (n.op == "typeof" && n.arg is Ident) {} }
-            is Update -> visit(n.arg, s)
+            is Update -> { visit(n.arg, s); if (n.arg is Ident) writeRefs.add(n.arg) }
             is Binary -> { visit(n.left, s); visit(n.right, s) }
             is Logical -> { visit(n.left, s); visit(n.right, s) }
-            is Assign -> { if (n.target is Ident) ref(n.target, s) else visitPattern(n.target, s); visit(n.value, s) }
+            is Assign -> { if (n.target is Ident) { ref(n.target, s); writeRefs.add(n.target) } else visitPattern(n.target, s); visit(n.value, s) }
             is Cond -> { visit(n.test, s); visit(n.cons, s); visit(n.alt, s) }
             is Call -> {
                 visit(n.callee, s); n.args.forEach { visit(it, s) }
@@ -380,7 +398,12 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
     val resolutions = java.util.IdentityHashMap<Ident, Resolution>()
 
     private fun resolveAll() {
-        for ((id, s) in refs) resolutions[id] = resolve(id.name, s, true, paramRefs[id])
+        for ((id, s) in refs) {
+            val r = resolve(id.name, s, true, paramRefs[id])
+            resolutions[id] = r
+            if (r.v != null && id in writeRefs) r.v.writes++
+        }
+        for ((body, scope) in prologues) markConstVars(body, scope)
         assignSlots(program.scope!!)
     }
 
@@ -403,6 +426,44 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             s = s.parent
         }
         return res(if (dynamic) 2 else 1, null)
+    }
+
+    /**
+     * Effectively constant variables. A `var`/`let`/`const` gets [VarInfo.constValue] (and the compiler replaces its reads by the value, see [ConstFold]) when
+     *  1. it is declared in the opening statements of a function, module or program body ("prologue"): function declarations, `;`, directives, and
+     *     declarations whose initialisers are constants, function literals, or absent. Nothing in that stretch can call anything, so no code that could
+     *     read the variable (a closure, hoisted or not) runs before its declarator has; later reads, in the body or in nested functions, see the value;
+     *  2. its initialiser folds to a number or string, using only constants that were already set (so `var a = b + 1, b = 2` is not folded);
+     *  3. the declarator is its only write anywhere ([VarInfo.writes] == 1: no assignment, `++`, `for-in/of` or destructuring target, second `var`
+     *     declaration; no Annex B block-function assignment) and its kind is still var/let/const (a parameter or function of the same name is not);
+     *  4. no direct `eval` or `with` can reach its scope ([ScopeInfo.dynamic]);
+     *  5. it is not a global object property that other scripts or the page could change: a classic script's top-level `var` is one, and so is a top-level
+     *     `let` (another script may assign it), so only a top-level `const` qualifies there. Eval code is never folded.
+     * The declaration and its store stay as they were (eval, debuggers and `arguments` see the same variable); only reads in this program's own code are replaced.
+     */
+    private fun markConstVars(body: List<Node>, scope: ScopeInfo) {
+        if (scope.dynamic || scope.kind == "eval") return
+        for (st in body) {
+            when (st) {
+                is Empty, is FuncDecl -> continue
+                is ExprStmt -> if (st.expr is StrLit) continue else return
+                is VarDecl -> {
+                    for (d in st.decls) {
+                        val init = d.init ?: continue
+                        val t = d.target as? Ident ?: return
+                        val value = fold.eval(init)
+                        if (value == null) { if (init is FuncExpr && init.fn.kind == "normal") continue else return }
+                        val v = scope.vars[t.name] ?: continue
+                        if (resolutions[t]?.v !== v) continue
+                        if (v.kind != "var" && v.kind != "let" && v.kind != "const") continue
+                        if (scope.kind == "global" && v.kind != "const") continue
+                        if (v.writes != 1 || v.extraWrite) continue
+                        v.constValue = value
+                    }
+                }
+                else -> return
+            }
+        }
     }
 
     /** Assign registers (per function) and runtime slots (per scope). */
