@@ -405,6 +405,9 @@ class VM(val realm: Realm) {
                 Op.LOAD_REG2 -> { val a = StrAcc.rv(regs[code[pc]]); val b = StrAcc.rv(regs[code[pc + 1]]); pc += 2; f.push(a); f.push(b) }
                 Op.GET_PROP_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
                 Op.GET_METHOD_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
+                Op.GET_ELEM_REG_I -> { val o = StrAcc.rv(regs[code[pc]]); val i = code[pc + 1]; pc += 2; f.pc = pc; f.push(getElemI(o, i)) }
+                Op.JSEQ_T -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (JS.strictEquals(a, b)) { if (t < pc) tick(); pc = t } }
+                Op.STORE_REG_KEEP -> regs[code[pc++]] = f.stack[f.sp - 1]
                 Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!lt(a, b, f, pc)) pc = t }
                 Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!gt(a, b, f, pc)) pc = t }
                 Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!le(a, b, f, pc)) pc = t }

@@ -70,3 +70,7 @@ array literals: [[[1,"x"],[1],[1,2,3],[1,["x",1],4],[1,"x",1,"x",1,"x",1,"x",1,"
 array literal order and throw: [[1,2,3],[1,2,3,4,"boom"]]
 array literal in generator: "[{\"value\":1,\"done\":false},{\"value\":[1,\"sent\",2],\"done\":true}]"
 element compound assignment with number keys: ["12,4,6",5,3,10,"1,3,-1,1e+21",5,1,2,"44,1,255",true,"abc","TypeError","TypeError","20,25,30",6,"0,,,,1,3"]
+constant index of a local: [10,30,undefined,undefined,3,"y",undefined,"zero","one",-6,undefined,undefined,10,undefined,"TypeError Cannot read properties of undefined (reading '0')","TypeError Cannot read properties of null (reading '1')"]
+constant index in loops and closures: [550,6]
+equality jump: ["a","d",2,6,"yes",true,"ok"]
+store then load of the same variable: [5,2,"qrs",3,8,16,6,6]

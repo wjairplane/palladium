@@ -56,6 +56,8 @@ object Op {
     const val ARRAY_N = 206
     /** TO_PROPKEY for the key of `a[k] op= v` and `a[k]++`, which GET_ELEM and SET_ELEM take as any value: a number is left alone (converting it has no effect a script can see, and made a string per access, parsed back to an index), objects and the like are converted once as before. */
     const val TO_PROPKEY_ELEM = 207
+    /** Merged by the peephole: `r[imm]` (LOAD_REG + GET_ELEM_I; operands: register, index), `a === b` + JUMP_TRUE (jump when equal), and `STORE_REG r` + `LOAD_REG r` (stores the top of the stack and keeps it). */
+    const val GET_ELEM_REG_I = 208; const val JSEQ_T = 209; const val STORE_REG_KEEP = 210
     const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
 }
 

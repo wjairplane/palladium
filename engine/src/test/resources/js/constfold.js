@@ -133,3 +133,27 @@ T('element compound assignment with number keys', function () {
   var big = [0]; big[5] = 1; big[5] += 2; big[4] |= 1; r.push(big.length, big.join());
   return r;
 });
+
+// ---- merged ops: r[imm], a === b jumping when equal, store then load of the same variable
+T('constant index of a local', function () {
+  var a = [10, 20, 30], h = [1, , 3], s = 'xyz', u, n = null, o = { 0: 'zero', 1: 'one' }, ta = new Int16Array([5, -6]), big = [];
+  var r = [a[0], a[2], a[3], h[1], h[2], s[1], s[5], o[0], o[1], ta[1], ta[2], big[0], a[-1 + 1], a[893194719]];
+  try { u[0]; } catch (e) { r.push(e.constructor.name + ' ' + e.message); }
+  try { n[1]; } catch (e) { r.push(e.constructor.name + ' ' + e.message); }
+  return r;
+});
+T('constant index in loops and closures', function () { var t = [1, 2, 3, 4], sum = 0; for (var i = 0; i < 100; i++) { sum += t[i & 3] + t[2]; } return [sum, (function () { return t[1] + t[3]; })()]; });
+T('equality jump', function () {
+  var out = [], i = 0, v = 3, w = '3', x = NaN, y = -0, z = 0;
+  if (v === 3) out.push('a'); if (v === w) out.push('b'); if (x === x) out.push('c'); if (y === z) out.push('d');
+  do { i++; } while (i === 1 || i === 3); out.push(i);
+  while (v === 3 && i < 9) { i += 2; if (i === 6) break; } out.push(i);
+  out.push(v === 3 ? 'yes' : 'no', w === '3' || 'x', [1, 2].length === 2 && 'ok');
+  return out;
+});
+T('store then load of the same variable', function () {
+  var a, b, o = { p: 5 }; a = o; b = a.p; var c = [a, a.p]; var s = 'q'; s = s + 'r'; s = s + 's'; var d = s.length;
+  var f = function () { return 7; }; var g = f(); g = g + 1; var h = g * 2;
+  var u; u = 5; var k = u + 1; u = u + 1;
+  return [b, c.length, s, d, g, h, k, u];
+});

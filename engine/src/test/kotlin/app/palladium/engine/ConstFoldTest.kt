@@ -63,7 +63,7 @@ class ConstFoldTest {
         // ... but an operator with such a constant on the right still takes it as an immediate
         val x = fn("function f(a){ return a ^ 893194719 }")
         assertTrue(words(x, Op.BXOR_I)); assertTrue(!words(x, Op.BXOR))
-        assertTrue(words(fn("function f(a){ return a[893194719] }"), Op.GET_ELEM_I))
+        assertTrue(words(fn("function f(a){ return a[893194719] }"), Op.GET_ELEM_I, Op.GET_ELEM_REG_I))
         assertEquals(Op.PUSH_INT, fn("function f(){ return 1000 }").code[0])
         assertEquals(Op.PUSH_CONST, fn("function f(){ return 1024 }").code[0])
     }
@@ -151,5 +151,14 @@ class ConstFoldTest {
         t.targets[0.0] = 1; t.targets[5.0] = 2; t.targets["a"] = 3
         assertEquals(1, t.target(-0.0)); assertEquals(1, t.target(0.0)); assertEquals(2, t.target(5.0)); assertEquals(3, t.target("a"))
         assertEquals(99, t.target(Double.NaN)); assertEquals(99, t.target("5")); assertEquals(99, t.target(5L)); assertEquals(99, t.target(null)); assertEquals(99, t.target(true))
+    }
+
+    // ---- merged ops
+
+    @Test fun peepholeMergesElementEqualityAndStoreLoad() {
+        assertTrue(words(fn("function f(a){ return a[0] }"), Op.GET_ELEM_REG_I))
+        assertTrue(words(fn("function f(a){ if (a === 5) return 1; return 2 }"), Op.JSEQ_F) && !words(fn("function f(a){ if (a === 5) return 1; return 2 }"), Op.SEQ))
+        assertTrue(words(fn("function f(a, b){ do { a++ } while (a === b); return a }"), Op.JSEQ_T))
+        assertTrue(words(fn("function f(g){ var a = g(); return a.x + a.y }"), Op.STORE_REG_KEEP))
     }
 }

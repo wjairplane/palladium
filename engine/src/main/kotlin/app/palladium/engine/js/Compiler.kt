@@ -45,6 +45,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 ls[ls.size - 3] = to
             }
         }
+        /** A source-position entry lies strictly inside the ops from [from] up to the one being emitted at [pos] (an entry at [pos] itself moves with the merged op, see [relocLine]). */
+        private fun hasLineInside(from: Int): Boolean { var i = lines.size - 3; while (i >= 0 && lines[i] > from) { if (lines[i] < pos) return true; i -= 3 }; return false }
         private fun hasLineAfter(p: Int) = lines.size >= 3 && lines[lines.size - 3] > p
         /** Rewrites the last op as the merged [op] with operands, restarting at [at]. */
         private fun put(at: Int, op: Int, a: Int, b: Int, c: Int, words: Int) {
@@ -73,10 +75,20 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     val k = when (op) { Op.BAND -> Op.BAND_I; Op.BOR -> Op.BOR_I; Op.BXOR -> Op.BXOR_I; Op.SHL -> Op.SHL_I; Op.SHR -> Op.SHR_I; Op.USHR -> Op.USHR_I; Op.ADD -> Op.ADD_I; Op.SUB -> Op.SUB_I; else -> Op.MOD_I }
                     put(s1, k, imm, 0, 0, 2); return true
                 }
-                Op.GET_ELEM -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) { put(s1, Op.GET_ELEM_I, if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!, 0, 0, 2); return true }
-                Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                Op.GET_ELEM -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) {
+                    val imm = if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!
+                    // `r[imm]`: LOAD_REG, PUSH_INT, GET_ELEM become one op (no source position between them, no jump target in them)
+                    if (o2 == Op.LOAD_REG && s2 + 2 == s1 && barrier <= s2 && !hasLineInside(s2)) put(s2, Op.GET_ELEM_REG_I, code[s2 + 1], imm, 0, 3)
+                    else put(s1, Op.GET_ELEM_I, imm, 0, 0, 2)
+                    return true
+                }
+                Op.LOAD_REG -> {
+                    if (o1 == Op.STORE_REG && code[s1 + 1] == a) { put(s1, Op.STORE_REG_KEEP, a, 0, 0, 2); return true }
+                    if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                }
                 Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
                 Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
+                Op.JUMP_TRUE -> if (o1 == Op.SEQ) { put(s1, Op.JSEQ_T, a, 0, 0, 2); return true }
                 Op.JUMP_FALSE -> {
                     val f = when (o1) { Op.LT -> Op.JLT_F; Op.GT -> Op.JGT_F; Op.LE -> Op.JLE_F; Op.GE -> Op.JGE_F; Op.SEQ -> Op.JSEQ_F; Op.SNE -> Op.JSNE_F; else -> 0 }
                     if (f != 0) { put(s1, f, a, 0, 0, 2); return true }
