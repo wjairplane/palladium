@@ -54,6 +54,8 @@ object Op {
     const val SWITCH_TABLE = 205
     /** An array literal of 1..8 plain elements (no holes, no spread): the elements are on the stack, one op builds the array. Operand: the count. */
     const val ARRAY_N = 206
+    /** TO_PROPKEY for the key of `a[k] op= v` and `a[k]++`, which GET_ELEM and SET_ELEM take as any value: a number is left alone (converting it has no effect a script can see, and made a string per access, parsed back to an index), objects and the like are converted once as before. */
+    const val TO_PROPKEY_ELEM = 207
     const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
 }
 

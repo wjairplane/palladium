@@ -953,7 +953,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                     c.emit(Op.SET_PRIVATE); c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp); return
                 }
-                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
+                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY_ELEM); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
                 if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                 if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
@@ -1064,7 +1064,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     } else { expr(e.value); c.emit(binOp(e.op)); c.emit(Op.SET_PRIVATE) }
                     return
                 }
-                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
+                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY_ELEM); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
                 if (logical) {
                     val j = c.jump(if (e.op == "&&=") Op.JUMP_FALSE_KEEP else if (e.op == "||=") Op.JUMP_TRUE_KEEP else Op.JUMP_NOT_NULLISH_KEEP)
                     c.emit(Op.POP); expr(e.value)

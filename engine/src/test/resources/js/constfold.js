@@ -117,3 +117,19 @@ T('comma with leading constants', function () { var o = { x: 5, f: function () {
 T('array literals', function () { var a = 1, b = 'x', n = 0; function side() { return ++n; } var r = [[a, b], [a], [side(), side(), side()], [a, [b, a], side()], [a, b, a, b, a, b, a, b, a, b], [, a], [a, ...[b, b]], [a + 1, b + 2], [(0, a), (1, b)]]; return [r, n, r[2] === r[2], r[0].length, Array.isArray(r[0]), r[3][1][0]]; });
 T('array literal order and throw', function () { var log = []; function t(x) { log.push(x); return x; } var arr = [t(1), t(2), t(3)]; try { [t(4), (function () { throw 'boom'; })(), t(5)]; } catch (e) { log.push(e); } return [arr, log]; });
 T('array literal in generator', function () { function* g(a) { var r = [a, yield a, a + 1]; return r; } var it = g(1); var x = it.next(); var y = it.next('sent'); return JSON.stringify([x, y]); });
+
+// ---- a[k] op= v and a[k]++ with number keys (no string made from the key)
+T('element compound assignment with number keys', function () {
+  var a = [1, 2, 3], o = {}, ta = new Uint8Array(3), n = 0, log = [];
+  var key = { toString: function () { log.push('key'); return '1'; }, valueOf: function () { log.push('valueOf'); return 7; } };
+  a[0]++; ++a[1]; a[2] ^= 5; a[-0] += 10; a[1.5] = 4; a[1.5] += 1; a[NaN] = 1; a[NaN] *= 3; a[2 ** 32] = 9; a[2 ** 32]++;
+  o[3] = 1; o[3] += 4; o[-1] = 2; o[-1]--; o[1e21] = 1; o[1e21]++;
+  ta[0] += 300; ta[1]++; ta[5]++; ta[2] |= 255;
+  a[key]++; o[key] += 2; var r = [a.join(), a[1.5], a[NaN], a[2 ** 32], Object.keys(o).join(), o[3], o[-1], o[1e21], ta.join(), log.length > 0];
+  var s = 'abc', i = 1; s[i] += 'x'; r.push(s);
+  try { null[0]++; } catch (e) { r.push(e.constructor.name); }
+  try { var u; u[2] += 1; } catch (e) { r.push(e.constructor.name); }
+  var m = [5, 6, 7]; for (var j = 0; j < 3; j++) { m[j] <<= 2; m[j] += j; } r.push(m.join());
+  var big = [0]; big[5] = 1; big[5] += 2; big[4] |= 1; r.push(big.length, big.join());
+  return r;
+});

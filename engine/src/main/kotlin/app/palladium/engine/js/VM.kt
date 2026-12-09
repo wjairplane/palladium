@@ -538,6 +538,7 @@ class VM(val realm: Realm) {
                 }
                 Op.LOAD_ARG -> { val i = code[pc++]; f.push(if (i < f.argc) f.args[i] else Undefined) }
                 Op.LOAD_THIS_RAW -> f.push(f.thisVal)
+                Op.TO_PROPKEY_ELEM -> { val v = f.stack[f.sp - 1]; if (v !is Double && v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
                 Op.TO_PROPKEY -> { val v = f.stack[f.sp - 1]; if (v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
                 else -> pc = coldOp(op, f, pc)
             }
