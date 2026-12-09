@@ -68,13 +68,14 @@ class WithScope(parent: Scope?, val obj: JSObject) : Scope(parent, NO_ARGS, null
  */
 class Analyzer(private val program: Program, private val evalParent: ScopeInfo? = null, private val evalStrict: Boolean = false) {
     private val refs = ArrayList<Pair<Ident, ScopeInfo>>()
-    /** The identifiers that are written (assignment, update, declarator, loop or destructuring target): what [VarInfo.writes] counts. */
-    private val writeRefs = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Ident, Boolean>())
     /** The statement lists of the program and of every function, with their scopes: [markConstVars] reads their opening statements. */
     private val prologues = ArrayList<Pair<List<Node>, ScopeInfo>>()
     /** Compile-time constant folding (see [ConstFold]); the compiler uses the same instance, so what the analysis proved is what it folds. */
     val fold = ConstFold { id -> constOf(id) }
+    /** Set when any variable of this program got a [VarInfo.constValue]; until then an identifier read costs no lookup. */
+    private var anyConst = false
     private fun constOf(id: Ident): Any? {
+        if (!anyConst) return null
         val r = resolutions[id] ?: return null
         val v = r.v ?: return null
         val k = v.constValue ?: return null
@@ -203,7 +204,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
 
     private fun visitPattern(p: Node, s: ScopeInfo) {
         when (p) {
-            is Ident -> { ref(p, s); writeRefs.add(p) }
+            is Ident -> { ref(p, s); p.isWrite = true }
             is AssignPattern -> { visitPattern(p.target, s); visit(p.default, s) }
             is ArrayPattern -> { p.elements.forEach { it?.let { e -> visitPattern(e, s) } }; p.rest?.let { visitPattern(it, s) } }
             is ObjectPattern -> { p.props.forEach { if (it.computed) visit(it.key, s); visitPattern(it.value, s) }; p.rest?.let { visitPattern(it, s) } }
@@ -253,10 +254,10 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
             is ClassExpr -> visitClass(n.cls, s)
             is ClassDecl -> { n.cls.name?.let { ref(Ident(it), s) }; visitClass(n.cls, s) }
             is Unary -> { visit(n.arg, s); if (n.op == "typeof" && n.arg is Ident) {} }
-            is Update -> { visit(n.arg, s); if (n.arg is Ident) writeRefs.add(n.arg) }
+            is Update -> { visit(n.arg, s); if (n.arg is Ident) n.arg.isWrite = true }
             is Binary -> { visit(n.left, s); visit(n.right, s) }
             is Logical -> { visit(n.left, s); visit(n.right, s) }
-            is Assign -> { if (n.target is Ident) { ref(n.target, s); writeRefs.add(n.target) } else visitPattern(n.target, s); visit(n.value, s) }
+            is Assign -> { if (n.target is Ident) { ref(n.target, s); n.target.isWrite = true } else visitPattern(n.target, s); visit(n.value, s) }
             is Cond -> { visit(n.test, s); visit(n.cons, s); visit(n.alt, s) }
             is Call -> {
                 visit(n.callee, s); n.args.forEach { visit(it, s) }
@@ -401,7 +402,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
         for ((id, s) in refs) {
             val r = resolve(id.name, s, true, paramRefs[id])
             resolutions[id] = r
-            if (r.v != null && id in writeRefs) r.v.writes++
+            if (r.v != null && id.isWrite) r.v.writes++
         }
         for ((body, scope) in prologues) markConstVars(body, scope)
         assignSlots(program.scope!!)
@@ -458,7 +459,7 @@ class Analyzer(private val program: Program, private val evalParent: ScopeInfo? 
                         if (v.kind != "var" && v.kind != "let" && v.kind != "const") continue
                         if (scope.kind == "global" && v.kind != "const") continue
                         if (v.writes != 1 || v.extraWrite) continue
-                        v.constValue = value
+                        v.constValue = value; anyConst = true
                     }
                 }
                 else -> return

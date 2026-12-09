@@ -1,9 +1,16 @@
 package app.palladium.engine.js
 
-sealed class Node { var line = 0; var col = 0; var start = 0; var end = 0 }
+sealed class Node {
+    var line = 0; var col = 0; var start = 0; var end = 0
+    /** [ConstFold]'s answer for this node, kept here so a deep operator chain is evaluated once: null = not asked yet, [ConstFold.NONE] = not a constant. */
+    @JvmField var folded: Any? = null
+}
 
 // ---------------- expressions
-class Ident(val name: String) : Node()
+class Ident(val name: String) : Node() {
+    /** Set by [Analyzer] when this identifier is written (assignment, update, declarator, loop or destructuring target): what [VarInfo.writes] counts. */
+    @JvmField var isWrite = false
+}
 class NumLit(val value: Double) : Node()
 class BigIntLit(val value: java.math.BigInteger) : Node()
 class StrLit(val value: String) : Node()

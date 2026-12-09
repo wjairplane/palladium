@@ -12,9 +12,7 @@ package app.palladium.engine.js
  * string arithmetic such as `"5" - 1`).
  */
 class ConstFold(private val identValue: (Ident) -> Any?) {
-    private val memo = java.util.IdentityHashMap<Node, Any>()
-
-    /** The constant [n] always evaluates to, or null. Memoised per node: a left-deep chain of 1000 operators costs 1000 steps, not 500,000. */
+    /** The constant [n] always evaluates to, or null. Memoised in the node ([Node.folded]): a left-deep chain of 1000 operators costs 1000 steps, not 500,000. */
     fun eval(n: Node): Any? {
         when (n) {
             is NumLit -> return n.value
@@ -23,7 +21,7 @@ class ConstFold(private val identValue: (Ident) -> Any?) {
             is Unary, is Binary, is Member -> {}
             else -> return null
         }
-        val m = memo[n]
+        val m = n.folded
         if (m != null) return if (m === NONE) null else m
         val r: Any? = when (n) {
             is Unary -> { val a = eval(n.arg); if (a == null) null else unary(n.op, a) }
@@ -31,7 +29,7 @@ class ConstFold(private val identValue: (Ident) -> Any?) {
             is Member -> member(n)
             else -> null
         }
-        memo[n] = r ?: NONE
+        n.folded = r ?: NONE
         return r
     }
 
@@ -46,7 +44,7 @@ class ConstFold(private val identValue: (Ident) -> Any?) {
     }
 
     companion object {
-        private val NONE = Any()
+        @JvmField val NONE = Any()
         const val MAX_STRING = 4096
 
         fun unary(op: String, a: Any): Any? {
