@@ -50,7 +50,26 @@ object Op {
     const val ARRAY_CONST = 203
     /** `obj[imm]` with an integer constant (PUSH_INT + GET_ELEM). */
     const val GET_ELEM_I = 204
+    /** `switch` whose case labels are all numbers or strings: [disc] -> [], jumps through a [SwitchTable] (operand: constant-pool entry) instead of testing the labels one by one. */
+    const val SWITCH_TABLE = 205
+    /** An array literal of 1..8 plain elements (no holes, no spread): the elements are on the stack, one op builds the array. Operand: the count. */
+    const val ARRAY_N = 206
+    /** TO_PROPKEY for the key of `a[k] op= v` and `a[k]++`, which GET_ELEM and SET_ELEM take as any value: a number is left alone (converting it has no effect a script can see, and made a string per access, parsed back to an index), objects and the like are converted once as before. */
+    const val TO_PROPKEY_ELEM = 207
+    /** Merged by the peephole: `r[imm]` (LOAD_REG + GET_ELEM_I; operands: register, index), `a === b` + JUMP_TRUE (jump when equal), and `STORE_REG r` + `LOAD_REG r` (stores the top of the stack and keeps it). */
+    const val GET_ELEM_REG_I = 208; const val JSEQ_T = 209; const val STORE_REG_KEEP = 210
     const val JLT_F = 186; const val JGT_F = 187; const val JLE_F = 188; const val JGE_F = 189; const val JSEQ_F = 190; const val JSNE_F = 191
+}
+
+/** The jump table of a `switch` with constant case labels (strict equality: numbers by value with -0 == 0 and NaN matching nothing, strings by content; the first of equal labels wins). Filled in once the case bodies are placed. */
+class SwitchTable {
+    @JvmField val targets = HashMap<Any, Int>()
+    @JvmField var default = 0
+    fun target(v: Any?): Int {
+        val k: Any = if (v is Double) { if (v == 0.0) ZERO else if (v.isNaN()) return default else v } else if (v is String) v else return default
+        return targets[k] ?: default
+    }
+    companion object { @JvmField val ZERO: Any = 0.0 }
 }
 
 class FunctionCode(

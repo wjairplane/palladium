@@ -66,6 +66,11 @@ object MediaApis {
         method(n, "log", 1) { _, a, _ -> if (logged++ < 80) mgr.log("media: js " + str(a.arg(0)).take(200)); Undefined }
         method(n, "canPlayType", 1) { _, a, _ -> mgr.support.canPlayType(str(a.arg(0))) }
         method(n, "isTypeSupported", 1) { _, a, _ -> mgr.support.isTypeSupported(str(a.arg(0))) }
+        // navigator.mediaCapabilities.decodingInfo(contentType, mse, width, height, frameRate, bitrate) -> "<supported><smooth><powerEfficient>" as 0/1
+        method(n, "decodingInfo", 6) { _, a, _ ->
+            val d = mgr.support.decodingInfo(str(a.arg(0)), a.arg(1) == true, num(a.arg(2)).toInt(), num(a.arg(3)).toInt(), num(a.arg(4)), num(a.arg(5)).toLong())
+            (if (d.supported) "1" else "0") + (if (d.smooth) "1" else "0") + (if (d.powerEfficient) "1" else "0")
+        }
 
         // ---- MediaSource
         method(n, "mseCreate", 0) { _, _, _ ->

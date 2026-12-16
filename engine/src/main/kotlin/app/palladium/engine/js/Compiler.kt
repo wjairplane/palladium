@@ -45,6 +45,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                 ls[ls.size - 3] = to
             }
         }
+        /** A source-position entry lies strictly inside the ops from [from] up to the one being emitted at [pos] (an entry at [pos] itself moves with the merged op, see [relocLine]). */
+        private fun hasLineInside(from: Int): Boolean { var i = lines.size - 3; while (i >= 0 && lines[i] > from) { if (lines[i] < pos) return true; i -= 3 }; return false }
         private fun hasLineAfter(p: Int) = lines.size >= 3 && lines[lines.size - 3] > p
         /** Rewrites the last op as the merged [op] with operands, restarting at [at]. */
         private fun put(at: Int, op: Int, a: Int, b: Int, c: Int, words: Int) {
@@ -68,14 +70,25 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     }
                     put(s1, Op.ARG_RUN, ai, a, 1, 4); return true
                 }
-                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT) {
+                Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR, Op.ADD, Op.SUB, Op.MOD -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) {
+                    val imm = if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!
                     val k = when (op) { Op.BAND -> Op.BAND_I; Op.BOR -> Op.BOR_I; Op.BXOR -> Op.BXOR_I; Op.SHL -> Op.SHL_I; Op.SHR -> Op.SHR_I; Op.USHR -> Op.USHR_I; Op.ADD -> Op.ADD_I; Op.SUB -> Op.SUB_I; else -> Op.MOD_I }
-                    put(s1, k, code[s1 + 1], 0, 0, 2); return true
+                    put(s1, k, imm, 0, 0, 2); return true
                 }
-                Op.GET_ELEM -> if (o1 == Op.PUSH_INT) { put(s1, Op.GET_ELEM_I, code[s1 + 1], 0, 0, 2); return true }
-                Op.LOAD_REG -> if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                Op.GET_ELEM -> if (o1 == Op.PUSH_INT || o1 == Op.PUSH_CONST && constInt(code[s1 + 1]) != null) {
+                    val imm = if (o1 == Op.PUSH_INT) code[s1 + 1] else constInt(code[s1 + 1])!!
+                    // `r[imm]`: LOAD_REG, PUSH_INT, GET_ELEM become one op (no source position between them, no jump target in them)
+                    if (o2 == Op.LOAD_REG && s2 + 2 == s1 && barrier <= s2 && !hasLineInside(s2)) put(s2, Op.GET_ELEM_REG_I, code[s2 + 1], imm, 0, 3)
+                    else put(s1, Op.GET_ELEM_I, imm, 0, 0, 2)
+                    return true
+                }
+                Op.LOAD_REG -> {
+                    if (o1 == Op.STORE_REG && code[s1 + 1] == a) { put(s1, Op.STORE_REG_KEEP, a, 0, 0, 2); return true }
+                    if (o1 == Op.LOAD_REG) { put(s1, Op.LOAD_REG2, code[s1 + 1], a, 0, 3); return true }
+                }
                 Op.GET_PROP -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_PROP_REG, code[s1 + 1], a, b, 4); return true }
                 Op.GET_METHOD -> if (o1 == Op.LOAD_REG) { put(s1, Op.GET_METHOD_REG, code[s1 + 1], a, b, 4); return true }
+                Op.JUMP_TRUE -> if (o1 == Op.SEQ) { put(s1, Op.JSEQ_T, a, 0, 0, 2); return true }
                 Op.JUMP_FALSE -> {
                     val f = when (o1) { Op.LT -> Op.JLT_F; Op.GT -> Op.JGT_F; Op.LE -> Op.JLE_F; Op.GE -> Op.JGE_F; Op.SEQ -> Op.JSEQ_F; Op.SNE -> Op.JSNE_F; else -> 0 }
                     if (f != 0) { put(s1, f, a, 0, 0, 2); return true }
@@ -83,6 +96,8 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             return false
         }
+        /** The constant-table entry [i] as an Int when it is a whole number a `*_I` op can carry (not -0, within +-1e9), else null. */
+        private fun constInt(i: Int): Int? { val v = consts[i]; return if (v is Double && v == Math.floor(v) && v >= -1e9 && v <= 1e9 && !(v == 0.0 && 1 / v < 0)) v.toInt() else null }
         private fun ensure(k: Int) { if (pos + k > code.size) code = code.copyOf(maxOf(code.size * 2, pos + k)) }
         fun const(v: Any?): Int {
             if (v is String || v is Double) { constIdx[v]?.let { return it }; consts.add(v); constIdx[v] = consts.size - 1; return consts.size - 1 }
@@ -637,13 +652,20 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         val loop = pushLoop(false)
         loop.labels.let { }
         val caseJumps = IntArray(s.cases.size) { -1 }
-        for ((i, cs) in s.cases.withIndex()) {
-            if (cs.test == null) continue
-            c.emit(Op.LOAD_REG, disc); expr(cs.test); c.emit(Op.SEQ)
-            caseJumps[i] = c.jump(Op.JUMP_TRUE)
+        // labels that are all numbers or strings known at compile time (possibly folded): one table lookup instead of a compare and a jump per label
+        val keys = s.cases.map { cs -> cs.test?.let { an.fold.eval(it) } }
+        val table = if (s.cases.count { it.test != null } >= 3 && s.cases.indices.all { s.cases[it].test == null || keys[it] != null }) SwitchTable() else null
+        var toDefault = -1
+        if (table != null) { c.emit(Op.LOAD_REG, disc); c.emit(Op.SWITCH_TABLE, c.const(table)) }
+        else {
+            for ((i, cs) in s.cases.withIndex()) {
+                if (cs.test == null) continue
+                c.emit(Op.LOAD_REG, disc); expr(cs.test); c.emit(Op.SEQ)
+                caseJumps[i] = c.jump(Op.JUMP_TRUE)
+            }
+            toDefault = c.jump(Op.JUMP)
         }
         val defaultIdx = s.cases.indexOfFirst { it.test == null }
-        val toDefault = c.jump(Op.JUMP)
         val bodyStart = IntArray(s.cases.size)
         for ((i, cs) in s.cases.withIndex()) {
             bodyStart[i] = c.n
@@ -651,7 +673,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
         }
         val end = c.n
         for ((i, j) in caseJumps.withIndex()) if (j >= 0) c.patchTo(j, bodyStart[i])
-        c.patchTo(toDefault, if (defaultIdx >= 0) bodyStart[defaultIdx] else end)
+        val defaultTarget = if (defaultIdx >= 0) bodyStart[defaultIdx] else end
+        if (toDefault >= 0) c.patchTo(toDefault, defaultTarget)
+        if (table != null) {
+            table.default = defaultTarget
+            for ((i, k) in keys.withIndex()) if (k != null && !(k is Double && k.isNaN())) table.targets.putIfAbsent(if (k is Double && k == 0.0) SwitchTable.ZERO else k, bodyStart[i])
+        }
         // break in switch: treat switch as breakable
         c.loops.remove(loop)
         for (p in loop.breaks) c.patch(p)
@@ -753,14 +780,24 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
     }
 
     // ================================================================== expressions
+    /** Pushes the number [v]: a small integer (the shared boxes of [Dbl]) as PUSH_INT, anything else from the constant table (PUSH_INT of a larger number would allocate a Double on every run). */
+    private fun numConst(v: Double) {
+        if (v == Math.floor(v) && v >= -128 && v <= 1023 && !(v == 0.0 && 1 / v < 0)) c.emit(Op.PUSH_INT, v.toInt()) else c.emit(Op.PUSH_CONST, c.const(v))
+    }
+    /** Emits [e] as one constant if [ConstFold] can evaluate it at compile time (literal-only operators, effectively constant variables); false if not. */
+    private fun foldConst(e: Node): Boolean {
+        val k = an.fold.eval(e) ?: return false
+        if (k is Double) numConst(k) else c.emit(Op.PUSH_CONST, c.const(k))
+        return true
+    }
     fun expr(e: Node) {
         when (e) {
-            is NumLit -> { val v = e.value; if (v == Math.floor(v) && v >= -1e9 && v <= 1e9 && !(v == 0.0 && 1 / v < 0)) c.emit(Op.PUSH_INT, v.toInt()) else c.emit(Op.PUSH_CONST, c.const(v)) }
+            is NumLit -> numConst(e.value)
             is StrLit -> c.emit(Op.PUSH_CONST, c.const(e.value))
             is BoolLit -> c.emit(if (e.value) Op.PUSH_TRUE else Op.PUSH_FALSE)
             is NullLit -> c.emit(Op.PUSH_NULL)
             is BigIntLit -> c.emit(Op.PUSH_CONST, c.const(e.value))
-            is Ident -> { if (e.name == "undefined" && resolution(e).let { it.kind == 1 }) c.emit(Op.PUSH_UNDEF) else load(e) }
+            is Ident -> { if (!foldConst(e)) { if (e.name == "undefined" && resolution(e).let { it.kind == 1 }) c.emit(Op.PUSH_UNDEF) else load(e) } }
             is ThisExpr -> loadThis(e)
             is TemplateLit -> {
                 c.emit(Op.PUSH_CONST, c.const(e.cooked[0] ?: ""))
@@ -782,9 +819,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             is ObjectLit -> objectLiteral(e)
             is FuncExpr -> { val code = compileFunction(e.fn); c.emit(Op.CLOSURE, c.const(code)) }
             is ClassExpr -> classDef(e.cls)
-            is Unary -> unary(e)
+            is Unary -> { if (!foldConst(e)) unary(e) }
             is Update -> update(e)
             is Binary -> {
+                if (foldConst(e)) return
                 expr(e.left); expr(e.right)
                 c.emit(when (e.op) {
                     "+" -> Op.ADD; "-" -> Op.SUB; "*" -> Op.MUL; "/" -> Op.DIV; "%" -> Op.MOD; "**" -> Op.EXP
@@ -804,8 +842,12 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             }
             is Cond -> { expr(e.test); val j = c.jump(Op.JUMP_FALSE); expr(e.cons); val k = c.jump(Op.JUMP); c.patch(j); expr(e.alt); c.patch(k) }
             is Assign -> assign(e)
-            is Seq -> { for ((i, x) in e.exprs.withIndex()) { expr(x); if (i < e.exprs.size - 1) c.emit(Op.POP) } }
-            is Member -> member(e, null)
+            is Seq -> {
+                // `(0, f)(x)`: a leading literal (or constant) has no effect, so it is neither pushed nor popped
+                val last = e.exprs.size - 1
+                for ((i, x) in e.exprs.withIndex()) { if (i < last && an.fold.eval(x) != null) continue; expr(x); if (i < last) c.emit(Op.POP) }
+            }
+            is Member -> { if (!foldConst(e)) member(e, null) }
             is OptChain -> { val exits = ArrayList<Int>(); chainExpr(e.expr, exits); val end = c.n; for (x in exits) c.patchTo(x, end) }
             is Call -> call(e, null)
             is New -> {
@@ -843,6 +885,10 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
             val t = arrayOfNulls<Any?>(e.elements.size)
             for ((i, el) in e.elements.withIndex()) t[i] = when (el) { is NumLit -> el.value; is StrLit -> el.value; is BoolLit -> el.value; else -> JSNull }
             c.emit(Op.ARRAY_CONST, c.const(t)); return
+        }
+        if (e.elements.size in 1..8 && e.elements.all { it != null && it !is Spread }) {
+            for (el in e.elements) expr(el!!)
+            c.emit(Op.ARRAY_N, e.elements.size); return
         }
         c.emit(Op.ARRAY, e.elements.size)
         for (el in e.elements) {
@@ -919,7 +965,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                     c.emit(Op.SET_PRIVATE); c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp); return
                 }
-                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
+                if (a.computed) { expr(a.prop); c.emit(Op.TO_PROPKEY_ELEM); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((a.prop as Ident).name)) }
                 if (e.prefix) { c.emit(op); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp) } else { c.emit(Op.TO_NUMERIC); c.emit(Op.DUP); c.emit(Op.STORE_REG, tmp); c.emit(op) }
                 if (a.computed) c.emit(Op.SET_ELEM, if (strict()) 1 else 0) else c.emit(Op.SET_PROP, c.const((a.prop as Ident).name), if (strict()) 1 else 0, c.ic())
                 c.emit(Op.POP); c.emit(Op.LOAD_REG, tmp)
@@ -1030,7 +1076,7 @@ class Compiler(private val an: Analyzer, private val fileName: String = "script"
                     } else { expr(e.value); c.emit(binOp(e.op)); c.emit(Op.SET_PRIVATE) }
                     return
                 }
-                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
+                if (t.computed) { expr(t.prop); c.emit(Op.TO_PROPKEY_ELEM); c.emit(Op.DUP2); c.emit(Op.GET_ELEM) } else { c.emit(Op.DUP); emitGet(c.const((t.prop as Ident).name)) }
                 if (logical) {
                     val j = c.jump(if (e.op == "&&=") Op.JUMP_FALSE_KEEP else if (e.op == "||=") Op.JUMP_TRUE_KEEP else Op.JUMP_NOT_NULLISH_KEEP)
                     c.emit(Op.POP); expr(e.value)

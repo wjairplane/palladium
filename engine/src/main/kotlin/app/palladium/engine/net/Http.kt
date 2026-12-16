@@ -353,7 +353,8 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             put("Sec-Fetch-Dest", req.destination)
         }
         RequestPolicy.referer(req.referrer, url, req.referrerPolicy)?.let { put("Referer", it) }
-        put("Accept-Encoding", "gzip, deflate, br")
+        // a caller that names its own (media Range requests send `identity;q=1, *;q=0`, as Chromium does: a compressed byte range is meaningless) keeps it
+        if (!has("accept-encoding")) put("Accept-Encoding", "gzip, deflate, br")
         put("Accept-Language", acceptLanguage)
         if (cookie != null) put("Cookie", cookie)
         if (stale != null) { stale.etag?.let { put("If-None-Match", it) }; stale.lastModified?.let { put("If-Modified-Since", it) } }
@@ -396,7 +397,10 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         /** `Accept-Language` for the device's languages (BCP 47 tags, most preferred first): `ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7`, as Chromium forms it; English is always last so servers have a fallback. */
         fun acceptLanguageFor(tags: List<String>): String {
             val all = ArrayList<String>()
-            for (t in tags.map { it.replace('_', '-') }.filter { it.isNotBlank() && it != "und" }) { all.add(t); if ('-' in t && t.substringBefore('-') !in all) all.add(t.substringBefore('-')) }
+            // Chromium sends the language only: Android's tags carry Unicode extensions (`en-US-u-fw-sun-mu-celsius`: first weekday, temperature unit), which would
+            // reach navigator.language and Google's `hl=` as nonsense (`hl=en-KR` was seen); everything from the first singleton subtag (`-u-`, `-x-`) on is cut
+            fun plain(t: String): String { val p = t.replace('_', '-').split('-'); val cut = p.drop(1).indexOfFirst { it.length == 1 }; return if (cut < 0) p.joinToString("-") else p.take(cut + 1).joinToString("-") }
+            for (t in tags.map { plain(it) }.filter { it.isNotBlank() && it != "und" }) { all.add(t); if ('-' in t && t.substringBefore('-') !in all) all.add(t.substringBefore('-')) }
             if (all.none { it.startsWith("en") }) { all.add("en-US"); all.add("en") }
             return all.distinct().take(8).mapIndexed { i, t -> if (i == 0) t else "$t;q=${"%.1f".format(java.util.Locale.US, maxOf(0.1, 1.0 - 0.1 * i))}" }.joinToString(",")
         }

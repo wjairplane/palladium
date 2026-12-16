@@ -134,7 +134,7 @@ private val CONTINUE = Any()
 class VM(val realm: Realm) {
     init { JsSampler.register(this) }
     private companion object {
-        const val POOL_REGS = 72; const val POOL_DEPTH = 64
+        const val POOL_REGS = 72; const val POOL_DEPTH = 256
         /** How many script-to-script calls may be open at once without a Java call each (their frames live on the heap, a few hundred bytes apiece): V8 reaches about 10,000 for a plain recursive function on its default stack, so a page tuned to it (a promise polyfill resolving synchronously through hundreds of `then`s) must not run out here first. Past it a call goes through [run] like a call from native code and the [MAX_RUN_DEPTH] limit takes over. */
         const val MAX_INLINE = 10400
     }
@@ -195,7 +195,7 @@ class VM(val realm: Realm) {
         if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 256) return
         // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
         java.util.Arrays.fill(f.regs, Undefined)
-        if (f.args === f.argBuf) java.util.Arrays.fill(f.argBuf, 0, minOf(f.argc, f.argBuf.size), null)
+        // the argument buffer keeps its stale entries too (every call overwrites the first argc of them): [scrubPools] clears them when a task ends
         f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.scope = null; f.caller = null; f.fn = null
         // rarely set: test before writing
         if (f.newTarget !== Undefined) f.newTarget = Undefined
@@ -215,7 +215,7 @@ class VM(val realm: Realm) {
      * The page's script runner calls this when a task ends.
      */
     fun scrubPools() {
-        for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); f = f.next } }
+        for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); java.util.Arrays.fill(f.argBuf, null); f = f.next } }
     }
     private fun takeFrame(fn: Closure): Frame {
         val n = fn.code.nRegs
@@ -405,6 +405,9 @@ class VM(val realm: Realm) {
                 Op.LOAD_REG2 -> { val a = StrAcc.rv(regs[code[pc]]); val b = StrAcc.rv(regs[code[pc + 1]]); pc += 2; f.push(a); f.push(b) }
                 Op.GET_PROP_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)) }
                 Op.GET_METHOD_REG -> { val o = StrAcc.rv(regs[code[pc]]); val key = consts[code[pc + 1]]; val ic = code[pc + 2]; pc += 3; f.pc = pc; f.push(getPropIC(o, key!!, f.code, ic)); f.push(o) }
+                Op.GET_ELEM_REG_I -> { val o = StrAcc.rv(regs[code[pc]]); val i = code[pc + 1]; pc += 2; f.pc = pc; f.push(getElemI(o, i)) }
+                Op.JSEQ_T -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (JS.strictEquals(a, b)) { if (t < pc) tick(); pc = t } }
+                Op.STORE_REG_KEEP -> regs[code[pc++]] = f.stack[f.sp - 1]
                 Op.JLT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!lt(a, b, f, pc)) pc = t }
                 Op.JGT_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!gt(a, b, f, pc)) pc = t }
                 Op.JLE_F -> { val b = f.stack[--f.sp]; val a = f.stack[--f.sp]; val t = code[pc++]; if (!le(a, b, f, pc)) pc = t }
@@ -506,6 +509,7 @@ class VM(val realm: Realm) {
                 Op.GET_ELEM_I -> { val o = f.stack[f.sp - 1]; f.pc = pc + 1; f.stack[f.sp - 1] = getElemI(o, code[pc++]) }
                 Op.BAND_I, Op.BOR_I, Op.BXOR_I, Op.SHL_I, Op.SHR_I, Op.USHR_I, Op.ADD_I, Op.SUB_I, Op.MOD_I -> { f.pc = pc + 1; binI(op, f, code[pc++]) }
                 Op.BAND, Op.BOR, Op.BXOR, Op.SHL, Op.SHR, Op.USHR -> { f.pc = pc; bitop(op, f) }
+                Op.ARRAY_N -> f.push(arrayN(f, code[pc++]))
                 Op.ARRAY_PUSH -> { val v = f.stack[--f.sp]; (f.stack[f.sp - 1] as JSArray).dense.add(v) }
                 Op.DEFINE_PROP -> { val k = consts[code[pc]]!!; val ic = code[pc + 1]; pc += 2; val v = f.stack[--f.sp]; f.pc = pc; defineIC(f.stack[f.sp - 1] as JSObject, k, v, f.code, ic) }
                 Op.CLOSURE -> {
@@ -537,6 +541,7 @@ class VM(val realm: Realm) {
                 }
                 Op.LOAD_ARG -> { val i = code[pc++]; f.push(if (i < f.argc) f.args[i] else Undefined) }
                 Op.LOAD_THIS_RAW -> f.push(f.thisVal)
+                Op.TO_PROPKEY_ELEM -> { val v = f.stack[f.sp - 1]; if (v !is Double && v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
                 Op.TO_PROPKEY -> { val v = f.stack[f.sp - 1]; if (v !is String && v !is JSSymbol) { f.pc = pc; f.stack[f.sp - 1] = JS.toPropertyKey(v) } }
                 else -> pc = coldOp(op, f, pc)
             }
@@ -641,6 +646,14 @@ class VM(val realm: Realm) {
         return f
     }
 
+    /** The top [n] values of [f]'s stack become a new array (they are popped). */
+    private fun arrayN(f: Frame, n: Int): JSArray {
+        val a = JSArray(realm.arrayProto, n); val d = a.dense; val s = f.stack
+        var i = f.sp - n
+        while (i < f.sp) d.add(s[i++])
+        f.sp -= n
+        return a
+    }
     private fun arrayConst(t: Any?): JSArray {
         @Suppress("UNCHECKED_CAST") val src = t as Array<Any?>
         val a = JSArray(realm.arrayProto, src.size); val d = a.dense
@@ -745,6 +758,7 @@ class VM(val realm: Realm) {
         val consts = f.code.consts
         val regs = f.regs
         when (op) {
+                Op.SWITCH_TABLE -> { val t = consts[code[pc++]] as SwitchTable; pc = t.target(f.stack[--f.sp]) }
                 Op.ROT3 -> { val s = f.stack; val c = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = c }
                 Op.ROT4 -> { val s = f.stack; val d = s[f.sp - 1]; s[f.sp - 1] = s[f.sp - 2]; s[f.sp - 2] = s[f.sp - 3]; s[f.sp - 3] = s[f.sp - 4]; s[f.sp - 4] = d }
                 Op.CHECK_REG_TDZ -> { val v = regs[code[pc++]]; val k = code[pc++]; if (v === TDZ) { f.pc = pc; throw tdzError(consts[k]) } }

@@ -126,3 +126,18 @@ Android code is only compiled against `android.jar` in this environment (no emul
 * Whether a codec plays depends on the device's MediaCodecList (HEVC/AV1/VP9 vary); an unplayable `<source>` falls to the next, a lone `src` ends with `error` (MEDIA_ERR_SRC_NOT_SUPPORTED).
 * YouTube: not verified (this build environment is blocked by Google's "unusual traffic" page). The top-level embed address shows **Error 153** (no embedding Referer) before any media code runs; the plan has a step that loads the embed
   with a Referer (`referrer` in a plan step) and taps the play button. YouTube's current players may also use SABR (a protobuf streaming protocol over POST) and BotGuard tokens: if the log shows no `media: ... open blob:` after the tap, that is the next thing to look at.
+
+## YouTube after the second device run (b388f81) and the capability answers
+
+* **The 400s were ours: fractional window sizes.** Every youtubei POST (player, next, log_event, qoe) was answered 400 `Invalid value at 'context.client.screen_width_points' (TYPE_INT32), 392.72727272727275`
+  (and `window_width_points`): `innerWidth`/`outerWidth`/`screen.width`/`availWidth` returned the phone's CSS width unrounded (1440 px at density 3.5 = 411.43) and YouTube posts them as int32. They are whole numbers now (Chrome's long
+  attributes; `visualViewport` stays exact). Found on the Android emulator (density 2.75 gives 392.727) with the new log line `js: youtube HTTP 400 for POST ...: request body N bytes (gzip), answer: <the server's error>`; the body was
+  never malformed (YouTube gzips it itself in script; a Chromium recording has the same headers and gzip magic). `YtProbe` (desktop) loads the embed with a Referer, taps, and dumps the youtubei requests and answers
+  (`DW=392.727 DPR=2.75 DUMP=googlevideo PALLADIUM_MEDIA=fake java -cp ... app.palladium.desktop.YtProbe <url> <referrer> <wait> <wait> movie_player`).
+* **How far playback gets from this container**: player 200 (playabilityStatus OK, `serverAbrStreamingUrl`), `media: #N play()`, `open blob:` (the MediaSource), two SABR POSTs to googlevideo (1.1 KB redirect part, 151 B part), then a second
+  player call that answers UNPLAYABLE "Video unavailable / This content isn't available". Chromium 153 (Playwright) from the same address does exactly the same (same sizes: 1120 and 151 bytes, same second player answer), so this is the
+  datacenter address, not the engine. The Waa/GenerateIT (BotGuard) POSTs answer 200 (phone and desktop). Whether the media itself then streams (SABR parts, `appendBuffer`) is for a run from a residential address.
+* **Type probes follow Chromium** (`CodecSpec`, `MediaSupport`): codec strings are validated like Chromium's parsers and checked against the platform's profile/level lists (`MediaPlatform.decodes`; Android: `MediaCodecList` profileLevels,
+  FakeMediaPlatform: `specFilter`). Chromium 153 ignores `width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`, `decode-to-texture`, `cryptoblockformat`, `experimental`, `tunnelmode` in isTypeSupported/canPlayType (all true
+  with `width=99999`), so they are ignored here; sizes and rates are answered by `navigator.mediaCapabilities.decodingInfo` (`MediaSupport.decodingInfo`, `MediaPlatform.canDecodeSize` / `isHardwareDecoder`).
+  MSE without `codecs` is false (as in Chromium).

@@ -76,6 +76,32 @@ class MediaScriptTest {
         assertEquals("true true function function function", l[11]); assertEquals("0.5 true 1.5", l[12]); assertEquals("IndexSizeError", l[13]); assertEquals("undefined undefined", l[14])
     }
 
+    @Test fun mediaCapabilitiesAnswersFromTheDecoders() {
+        val p = page("""
+            var mc = navigator.mediaCapabilities;
+            log(Object.prototype.toString.call(mc) + ' ' + (typeof mc.decodingInfo));
+            var v = function (ct, w, h, f) { return { type: 'media-source', video: { contentType: ct, width: w, height: h, bitrate: 1e6, framerate: f } }; };
+            mc.decodingInfo(v('video/webm; codecs="vp09.00.10.08"', 1280, 720, 30)).then(function (r) { log('a ' + r.supported + r.smooth + r.powerEfficient); });
+            mc.decodingInfo(v('video/webm; codecs="vp9"', 99999, 720, 30)).then(function (r) { log('b ' + r.supported); });
+            mc.decodingInfo(v('video/webm; codecs="vp9"', 1280, 720, 9999)).then(function (r) { log('c ' + r.supported); });
+            mc.decodingInfo(v('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"', 1280, 720, 30)).then(function (r) { log('d ' + r.supported); });
+            mc.decodingInfo({ type: 'file', video: { contentType: 'video/webm' } }).catch(function (e) { log('e ' + e.name); });
+            mc.decodingInfo({ type: 'file' }).catch(function (e) { log('f ' + e.name); });
+            mc.decodingInfo({ type: 'media-source', audio: { contentType: 'audio/webm; codecs="opus"' } }).then(function (r) { log('g ' + r.supported + r.powerEfficient); });
+            mc.decodingInfo({ type: 'media-source', video: { contentType: 'audio/webm; codecs="opus"', width: 1, height: 1, bitrate: 1, framerate: 1 } }).catch(function (e) { log('h ' + e.name); });
+        """)
+        waitLog(p, "h TypeError")
+        val l = log(p)
+        for (x in listOf("[object MediaCapabilities] function", "a truefalse".replace("truefalse", "truetruetrue"), "b false", "c false", "d false", "e TypeError", "f TypeError", "g truefalse", "h TypeError")) assertTrue(x in l.split(','), "$x in $l")
+    }
+
+    @Test fun performanceObserverListsTheEntryTypesLikeChrome() {
+        val p = page("""
+            log(typeof PerformanceObserver.supportedEntryTypes + ' ' + PerformanceObserver.supportedEntryTypes.includes('event') + ' ' + Object.isFrozen(PerformanceObserver.supportedEntryTypes));
+        """)
+        assertEquals("object true true", log(p))
+    }
+
     @Test fun eventsPromisesAndTimeRangesThroughAMutedPlay() {
         val p = page("""
             var v = document.createElement('video'); v.muted = true; document.body.appendChild(v);
@@ -199,7 +225,7 @@ class MediaScriptTest {
     @Test fun sourceBufferRulesThrowTheStandardsErrors() {
         val p = page("""
             var ms = new MediaSource();
-            try { ms.addSourceBuffer('video/mp4'); } catch (e) { log(e.name); }
+            try { ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"'); } catch (e) { log(e.name); }
             var v = document.createElement('video'); v.src = URL.createObjectURL(ms);
             ms.addEventListener('sourceopen', function () {
                 try { ms.addSourceBuffer('video/x-flv'); } catch (e) { log(e.name); }
@@ -222,7 +248,7 @@ class MediaScriptTest {
         val p = page("""
             var ms = new MediaSource(), v = document.createElement('video'); v.src = URL.createObjectURL(ms);
             ms.addEventListener('sourceopen', function () {
-                var sb = ms.addSourceBuffer('video/mp4');
+                var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
                 sb.addEventListener('error', function () { log('error'); });
                 sb.addEventListener('updateend', function () { log('updateend ' + sb.updating); setTimeout(function () { log(ms.readyState); }, 50); });
                 sb.appendBuffer(new Uint8Array(64));

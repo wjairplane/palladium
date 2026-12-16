@@ -54,6 +54,15 @@ class ScriptGeometryTest {
         assertEquals("980|1960|980|400|2|980|964|false", title(p))
     }
 
+    /** A phone's width in CSS px is fractional (1080 px at density 2.75): the window and screen sizes are still whole numbers, as in Chrome. YouTube sends them as int32 and answered 400. */
+    @Test fun windowAndScreenSizesAreWholeNumbersOnAFractionalPhone() {
+        val t = run("", "innerWidth, innerHeight, outerWidth, outerHeight, screen.width, screen.height, screen.availWidth, screen.availHeight, JSON.stringify({ w: innerWidth, sw: screen.width })",
+            setup = { it.deviceWidth = 1080 / 2.75; it.deviceHeight = 2340 / 2.75; it.devicePixelRatio = 2.75 })
+        val parts = t.split('|')
+        for (i in 0..7) assertEquals(parts[i].toDouble().toLong().toDouble(), parts[i].toDouble(), "part $i of $t")
+        assertEquals("393", parts[0]); assertEquals("393", parts[4]); assertEquals("""{"w":393,"sw":393}""", parts[8])
+    }
+
     @Test fun rootAndBodySizes() {
         val t = run("<div style='height:3000px'></div>", "document.documentElement.scrollHeight, document.documentElement.scrollWidth, document.body.offsetHeight, document.body.clientHeight, document.documentElement.offsetHeight",
             head = "<style>body{margin:8px}</style>")

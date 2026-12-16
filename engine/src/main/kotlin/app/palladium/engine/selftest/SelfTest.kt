@@ -35,6 +35,8 @@ interface SelfTestHost {
     fun pressKey(key: String): String = "skipped: this host cannot press keys"
     /** Whether the page's scripts are still live (timers pending). */
     fun scriptsLive(): String
+    /** The tab's top-level URL and document title now (for the report's "final page" line); empty if the host can't say. */
+    fun pageSummary(): String = ""
 }
 
 enum class SelfTestStop(val text: String) {
@@ -269,6 +271,7 @@ class SelfTestRunner(
         c.waitedMs = timeline!!.endMs
         sampleHeap(c)
         showAgain(c)
+        safe { host.pageSummary() }.takeIf { it.isNotEmpty() }?.let { c.actions.add("final page: $it") }
         c.completed = true
         if (c.index < steps.size) { startStep(c.index); return null }
         phase = Phase.DONE

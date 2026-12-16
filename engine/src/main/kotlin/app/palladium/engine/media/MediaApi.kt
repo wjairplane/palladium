@@ -102,6 +102,15 @@ sealed class PlayerSource {
 interface MediaPlatform {
     /** True if a decoder for the platform MIME type (`video/avc`, `audio/mp4a-latm`...) exists on this device. */
     fun canDecode(codecMime: String): Boolean
+    /**
+     * True if a decoder takes this codec as the codec string says it: its profile and level (the numbers of [CodecSpec]) and bit depth, not only its type.
+     * The default knows nothing beyond [canDecode]; the Android platform asks `MediaCodecList`'s profile and level lists.
+     */
+    fun decodes(codec: CodecSpec): Boolean = canDecode(codec.mime)
+    /** True if a decoder for [codec] handles frames of [width] x [height] at [frameRate] (0: not said) and [bitrate] bits per second (0: not said). Default: yes. */
+    fun canDecodeSize(codec: CodecSpec, width: Int, height: Int, frameRate: Double, bitrate: Long): Boolean = true
+    /** True if the decoder it would use is hardware (`powerEfficient` in the Media Capabilities API). Default: no. */
+    fun isHardwareDecoder(codec: CodecSpec): Boolean = false
     /** True if progressive files of this container MIME type (`video/mp4`, `audio/mpeg`, `audio/ogg`...) can be opened. */
     fun canOpenContainer(mime: String): Boolean
     /** Starts a player; its results come through [listener]. Opening is asynchronous. */

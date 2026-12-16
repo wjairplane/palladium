@@ -22,8 +22,11 @@ object WindowApis {
         fun env() = layout.env()
         /** A window property that reads live; assigning replaces it with a plain value, as these are [Replaceable] on the web. */
         fun live(name: String, f: () -> Any?) = g.defineAccessor(name, native("get $name", 0) { _, _, _ -> f() }, native("set $name", 1) { _, a, _ -> g.defineData(name, a.arg(0), PWEC); Undefined }, PC or PE)
-        live("innerWidth") { env().vw }; live("innerHeight") { env().vh }
-        live("outerWidth") { env().vw }; live("outerHeight") { env().vh }
+        // whole numbers, as in Chrome (long attributes): a phone's width in CSS px is fractional (1080 px at density 2.75 is 392.727...), and YouTube sends
+        // innerWidth/screen.width as `screen_width_points` and `window_width_points`, int32 fields its server answers 400 "Invalid value" for when fractional
+        fun whole(v: Double) = Math.round(v).toDouble()
+        live("innerWidth") { whole(env().vw) }; live("innerHeight") { whole(env().vh) }
+        live("outerWidth") { whole(env().vw) }; live("outerHeight") { whole(env().vh) }
         live("devicePixelRatio") { env().resolution }
         live("scrollX") { layout.scrollX }; live("pageXOffset") { layout.scrollX }
         live("scrollY") { layout.scrollY }; live("pageYOffset") { layout.scrollY }
@@ -46,8 +49,8 @@ object WindowApis {
 
         // ---- screen (CSS px) and the visual viewport (no pinch zoom is tracked: it is the layout viewport)
         val screen = JSObject(objectProto)
-        getter(screen, "width") { _, _, _ -> layout.screenWidth }; getter(screen, "height") { _, _, _ -> layout.screenHeight }
-        getter(screen, "availWidth") { _, _, _ -> layout.screenWidth }; getter(screen, "availHeight") { _, _, _ -> layout.screenHeight }
+        getter(screen, "width") { _, _, _ -> whole(layout.screenWidth) }; getter(screen, "height") { _, _, _ -> whole(layout.screenHeight) }
+        getter(screen, "availWidth") { _, _, _ -> whole(layout.screenWidth) }; getter(screen, "availHeight") { _, _, _ -> whole(layout.screenHeight) }
         getter(screen, "availLeft") { _, _, _ -> 0.0 }; getter(screen, "availTop") { _, _, _ -> 0.0 }
         getter(screen, "colorDepth") { _, _, _ -> 24.0 }; getter(screen, "pixelDepth") { _, _, _ -> 24.0 }
         val orientation = JSObject(objectProto)

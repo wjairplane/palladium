@@ -29,7 +29,7 @@ class HttpRangeSource private constructor(
     @Volatile var bytesFetched = 0L; private set
     @Volatile private var maxEnd = 0L
 
-    private fun request(start: Long, endIncl: Long) = Request(url, "GET", mapOf("Range" to "bytes=$start-$endIncl", "Accept" to "*/*"), null, referrer,
+    private fun request(start: Long, endIncl: Long) = Request(url, "GET", mapOf("Range" to "bytes=$start-$endIncl", "Accept" to "*/*", "Accept-Encoding" to "identity;q=1, *;q=0"), null, referrer,
         credentials = true, mode = "no-cors", destination = dest, referrerPolicy = policy)
 
     /** Fetches block [idx] and stores it. Returns false past the end. */

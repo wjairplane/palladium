@@ -291,6 +291,55 @@
   }
   def(g, { MediaSource, SourceBuffer, SourceBufferList });
 
+  // ---------------------------------------------------------------- navigator.mediaCapabilities (decoding only)
+  // What the player pages ask before they pick a rendition: the codec string, the size, the frame rate and the bitrate, answered from the device's decoders
+  // (MediaSupport.decodingInfo). The type checks are Chromium's (TypeError for a configuration that is not one); encodingInfo says nothing can be encoded.
+  if (g.navigator) {
+    const isMime = (t, kind) => typeof t === 'string' && new RegExp('^' + kind + '/[a-z0-9.+-]+(;.*)?$', 'i').test(t.trim());
+    const rate = (v) => { if (typeof v === 'string' && v.indexOf('/') > 0) { const p = v.split('/'); const n = Number(p[0]), d = Number(p[1]); return d > 0 && n > 0 ? n / d : NaN; } const n = Number(v); return n > 0 && isFinite(n) ? n : NaN; };
+    const ucount = (v) => { const n = Number(v); return n >= 0 && isFinite(n) ? Math.floor(n) : NaN; };
+    const bad = (m) => new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': " + m);
+    class MediaCapabilities {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      decodingInfo(config) {
+        try {
+          if (arguments.length < 1 || config === null || typeof config !== 'object') throw bad("1 argument required, but only 0 present.");
+          const type = config.type;
+          if (type !== 'file' && type !== 'media-source' && type !== 'webrtc') throw bad("The provided value '" + type + "' is not a valid enum value of type MediaDecodingType.");
+          if (!config.video && !config.audio) throw bad('The configuration dictionary has neither video nor audio.');
+          const mse = type === 'media-source';
+          let ok = type !== 'webrtc', smooth = ok, power = ok;
+          const ask = (ct, w, h, fps, br) => { const r = String(N.decodingInfo(String(ct), mse, w, h, fps, br)); if (r[0] !== '1') ok = false; if (r[1] !== '1') smooth = false; if (r[2] !== '1') power = false; };
+          const v = config.video, a = config.audio;
+          if (v) {
+            if (typeof v !== 'object') throw bad('The provided value is not of type VideoConfiguration.');
+            if (!isMime(v.contentType, 'video')) throw bad('The provided type is not a valid video MIME type.');
+            const w = ucount(v.width), h = ucount(v.height), f = rate(v.framerate), b = ucount(v.bitrate);
+            if (!(w > 0) || !(h > 0)) throw bad('The width and height must be greater than zero.');
+            if (!(f > 0)) throw bad('The framerate must be greater than zero.');
+            if (isNaN(b)) throw bad('The bitrate is required.');
+            if (type !== 'webrtc') ask(v.contentType, w, h, f, b);
+          }
+          if (a) {
+            if (typeof a !== 'object') throw bad('The provided value is not of type AudioConfiguration.');
+            if (!isMime(a.contentType, 'audio')) throw bad('The provided type is not a valid audio MIME type.');
+            if (type !== 'webrtc') ask(a.contentType, 0, 0, 0, 0);
+          }
+          return Promise.resolve({ supported: ok, smooth: ok && smooth, powerEfficient: ok && power, keySystemAccess: null, configuration: config });
+        } catch (e) { return Promise.reject(e); }
+      }
+      encodingInfo(config) {
+        if (arguments.length < 1 || config === null || typeof config !== 'object') return Promise.reject(new TypeError("Failed to execute 'encodingInfo' on 'MediaCapabilities': 1 argument required, but only 0 present."));
+        return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: config });
+      }
+    }
+    for (const k of ['decodingInfo', 'encodingInfo']) { const d = Object.getOwnPropertyDescriptor(MediaCapabilities.prototype, k); d.enumerable = true; Object.defineProperty(MediaCapabilities.prototype, k, d); }
+    Object.defineProperty(MediaCapabilities.prototype, Symbol.toStringTag, { value: 'MediaCapabilities', configurable: true });
+    const caps = Object.create(MediaCapabilities.prototype);
+    def(g, { MediaCapabilities });
+    Object.defineProperty(g.navigator, 'mediaCapabilities', { get: function mediaCapabilities() { return caps; }, configurable: true, enumerable: true });
+  }
+
   // ---------------------------------------------------------------- encrypted media: refused cleanly
   if (g.navigator) {
     Object.defineProperty(g.navigator, 'requestMediaKeySystemAccess', { value: function requestMediaKeySystemAccess(keySystem) {
