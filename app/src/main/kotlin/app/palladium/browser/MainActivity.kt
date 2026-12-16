@@ -158,6 +158,8 @@ class MainActivity : Activity(), TabListener {
             if (host.contains("google")) platform.log("net: $l")
             // YouTube: the player, its media requests and their answers (the request line without headers)
             else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + (if (u.contains("/youtubei/") && !l.startsWith("  ")) l.take(1800) else l.substringBefore(" | ").take(300)))
+            // Cloudflare's challenge (self-test step "Cloudflare challenge"): every request and answer (method, URL, status, Location, cookie names only; the trace never holds cookie values)
+            else if (host == "www.w3.org" || host == "challenges.cloudflare.com") platform.log("net: " + l.take(700))
             // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
             if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
         }
