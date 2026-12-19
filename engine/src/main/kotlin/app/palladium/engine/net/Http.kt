@@ -260,7 +260,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             val hdrs = requestHeaders(req, url, method, redirects > 0 && method != req.method, stale?.takeIf { redirects == 0 },
                 if (req.credentials) cookies.header(url, site = site) else null)
             for ((k, v) in hdrs) conn.setRequestProperty(k, v)
-            trace?.let { t -> t(url, describe(method, url, hdrs, if (req.credentials) cookies.names(url, site) else emptyList())) }
+            trace?.let { t -> t(url, NetworkTrace.request(method, url, hdrs)) }
             networkRequests.incrementAndGet()
             try {
                 // a POST/PUT/PATCH without a body still says `Content-Length: 0`, as browsers do: without it servers answer 411 (Google's `gen_204` beacons did, which its own error reporter then reports)
@@ -269,7 +269,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
                 val headers = conn.headerFields.filterKeys { it != null }
                 headers.entries.filter { it.key.equals("accept-ch", true) || it.key.equals("critical-ch", true) }.flatMap { it.value }.flatMap { it.split(',') }.map { it.trim().lowercase() }.filter { it.startsWith("sec-ch-") }.toSet()
                     .takeIf { it.isNotEmpty() }?.let { hintsAsked[RequestPolicy.origin(url)] = it }
-                trace?.let { t -> t(url, "  -> $status" + (conn.getHeaderField("Location")?.let { " Location: $it" } ?: "") + " set-cookie: " + headers.entries.filter { it.key.equals("set-cookie", true) }.flatMap { it.value }.joinToString(", ") { it.substringBefore('=') }) }
+                trace?.let { t -> t(url, NetworkTrace.response(status, conn.getHeaderField("Location"), headers)) }
                 if (req.credentials) headers.entries.filter { it.key.equals("set-cookie", true) }.forEach { e -> e.value.forEach { cookies.set(url, it) } }
                 if (status in REDIRECTS && redirects < 20) {
                     val loc = conn.getHeaderField("Location")
@@ -360,9 +360,6 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         if (stale != null) { stale.etag?.let { put("If-None-Match", it) }; stale.lastModified?.let { put("If-Modified-Since", it) } }
         return h
     }
-
-    private fun describe(method: String, url: String, h: Map<String, String>, cookieNames: List<String>): String =
-        "$method $url | " + h.entries.joinToString(" | ") { (k, v) -> "$k: " + (if (k.equals("cookie", true)) cookieNames.joinToString(", ", "[", "]") else v) }
 
     fun clearCache() = cache.clear()
 

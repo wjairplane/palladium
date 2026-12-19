@@ -38,6 +38,7 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Cookie
 import app.palladium.engine.net.CookieJar
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.NetworkTrace
 import app.palladium.engine.page.Profiler
 import app.palladium.engine.selftest.SelfTestPlan
 import app.palladium.engine.selftest.SelfTestReport
@@ -155,11 +156,11 @@ class MainActivity : Activity(), TabListener {
         // the request headers Google's servers get from us (cookie names only, never values), in the step logs
         http.trace = { u, l ->
             val host = u.substringAfter("://").substringBefore('/')
-            if (host.contains("google")) platform.log("net: $l")
+            if (host.contains("google")) platform.log("net: " + NetworkTrace.bounded(l))
             // YouTube: the player, its media requests and their answers (the request line without headers)
-            else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + (if (u.contains("/youtubei/") && !l.startsWith("  ")) l.take(1800) else l.substringBefore(" | ").take(300)))
+            else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + (if (u.contains("/youtubei/") && !l.startsWith("  ")) NetworkTrace.bounded(l, 1800) else NetworkTrace.bounded(l.substringBefore(" | "), 300)))
             // Cloudflare's challenge (self-test step "Cloudflare challenge"): every request and answer (method, URL, status, Location, cookie names only; the trace never holds cookie values)
-            else if (host == "www.w3.org" || host == "challenges.cloudflare.com") platform.log("net: " + l.take(700))
+            else if (host == "www.w3.org" || host == "challenges.cloudflare.com") platform.log("net: " + NetworkTrace.bounded(l, 700))
             // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
             if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
         }

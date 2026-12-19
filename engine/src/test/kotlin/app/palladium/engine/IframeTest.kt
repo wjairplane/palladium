@@ -104,6 +104,24 @@ class IframeTest {
         assertEquals("21|$base|true", eval(frame(p), "out = window.heard"))
     }
 
+    @Test fun postedMessagesUseTheReceivingRealmAndExposeTheFrameWindow() {
+        pages["/main"] = """<!doctype html><body><iframe src="$cross/child"></iframe><script>1</script>"""
+        pages["/child"] = """<!doctype html><body><script>
+            const Original = MessageEvent;
+            window.MessageEvent = function () { throw Error('should not be called'); };
+            window.addEventListener('message', function (e) {
+                window.result = [e instanceof Original, e.source === parent, this === window,
+                    e.target === window, e.currentTarget === window, e.composedPath()[0] === window].join(' ');
+                window.saved = e;
+            });
+        </script>"""
+        val p = open("/main")
+        eval(p, "frames[0].postMessage('hello', '*')")
+        waitUntil { eval(frame(p), "out = typeof window.result") == "string" }
+        assertEquals("true true true true true true", eval(frame(p), "out = window.result"))
+        assertEquals("true true", eval(frame(p), "out = [saved.currentTarget === null, saved.target === window].join(' ')"))
+    }
+
     @Test fun postMessageTargetOriginMismatchIsDropped() {
         pages["/main"] = "<!doctype html><body><iframe id=f src=\"$cross/child\"></iframe><script>1</script>"
         pages["/child"] = "<!doctype html><body><script>window.n = 0; window.addEventListener('message', function () { window.n++ });</script>"

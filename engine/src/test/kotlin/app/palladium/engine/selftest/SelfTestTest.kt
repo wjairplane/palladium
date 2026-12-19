@@ -113,6 +113,43 @@ class SelfTestRunnerTest {
         assertTrue(o.report.contains("load: not finished"))
     }
 
+    @Test fun errorTotalsIncludeLateAndNestedFrameErrorsOnce() {
+        val d = Driver(plan(step("One", 1.0), step("Two", 1.0)))
+        d.runner.start()
+        val frame = "[frame 1 example.org] "
+        d.runner.onLogLine("js error: top")
+        d.runner.onLogLine("scripts: 1 found, 1 run, 1 error")
+        d.runner.onLogLine("${frame}js error: child")
+        d.runner.onLogLine("${frame}scripts: 1 found, 1 run, 1 error")
+        d.runner.onLoadFinished()
+        d.runner.onLogLine("12:00:00.100 ${frame}[frame 2 null] js error: late")
+        d.runner.onLogLine("${frame}console: js error: misleading text")
+        d.advance(1000)
+        d.runner.onLoadFinished()
+        repeat(SelfTestRunner.MAX_STEP_LINES) { d.runner.onLogLine("console: busy") }
+        d.runner.onLogLine("${frame}js unhandled rejection: late")
+        d.advance(1000)
+        val outcome = d.finished.single()
+        assertEquals(4, outcome.scriptErrors)
+        val summary = SelfTestReport.summaryOf(outcome.report)
+        assertTrue(summary.contains("Script errors in frames (included above): 3"))
+        assertTrue(summary.contains("script errors: 3 (including 2 in frames)"))
+        assertTrue(summary.contains("script errors: 1 (including 1 in frames)"))
+        assertTrue(summary.contains("[frame 2 null] js error: late"))
+    }
+
+    @Test fun cappedErrorsAreNotRepeatedAtStopOrLostOnReload() {
+        val d = Driver(plan(step("One", 1.0)))
+        d.runner.start()
+        d.runner.onLogLine("js error: first")
+        d.runner.onLogLine("scripts: 2 found, 2 run, 3 errors (2 not shown)")
+        d.runner.onLogLine("scripts: stopped (navigating away), 3 more errors not shown")
+        d.runner.onLogLine("scripts: 1 found, 1 run, 1 error")
+        d.runner.onLoadFinished()
+        d.advance(1000)
+        assertEquals(5, d.finished.single().scriptErrors)
+    }
+
     @Test fun reportHasTheNumbersTheLinesAndTheHeader() {
         val d = Driver(plan(step("One", 2.0, check = "The photo must be visible")))
         d.runner.start()

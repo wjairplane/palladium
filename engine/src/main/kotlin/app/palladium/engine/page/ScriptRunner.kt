@@ -1310,7 +1310,7 @@ class ScriptRunner(private val page: Page, shared: ScheduledThreadPoolExecutor? 
             g.defineData("name", fc.element.getAttribute("name") ?: "", PWEC)
             // inside a frame `window`, `self`, `frames` and `document.defaultView` are the frame's WindowProxy (the same object the parent gets from `iframe.contentWindow`)
             val me = fc.windowObject()
-            host?.windowSelf = { me }
+            host?.hub?.windowProxy = me
             g.defineData("window", me, PWC); g.defineData("self", me, PWC)
         }
         live("frames") { fc?.windowObject() ?: global }

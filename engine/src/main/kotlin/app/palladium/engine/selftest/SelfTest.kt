@@ -76,15 +76,48 @@ class SelfTestStepResult(val index: Int, val step: SelfTestStep, val startedWall
     val loadLine: String? get() = lines.lastOrNull { message(it).startsWith("load: ") && it.contains("total ") }
     val profileHeaders: List<String> get() = lines.filter { message(it).startsWith("profile: ") && it.contains(" samples every ") }
     val tapLines: List<String> get() = lines.filter { message(it).startsWith("tap:") }
-    /** The `scripts:` summary's error count, from the load's last such line. */
-    val scriptErrors: Int get() = lines.lastOrNull { message(it).startsWith("scripts: ") && it.contains(" found") }
-        ?.let { ERRORS.find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
+    var scriptErrors = 0
+        private set
+    var frameErrors = 0
+        private set
+
+    // A load summary repeats earlier errors, but omits later callbacks. Track each live
+    // document independently, including nested frame paths, even past the step log limit.
+    private class ErrorCount(var shown: Int = 0, var total: Int = 0)
+    private val documents = mutableMapOf<String, ErrorCount>()
+    internal fun countErrors(line: String) {
+        val m = message(line)
+        val path = FRAME_PATH.find(m)?.value.orEmpty()
+        val body = m.substring(path.length)
+        if (!isError(body) && !body.startsWith("scripts: ")) return
+        val doc = documents.getOrPut(path) { ErrorCount() }
+        val count = when {
+            body.startsWith("scripts: stopped") -> {
+                documents.remove(path)
+                doc.shown + (HIDDEN.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0)
+            }
+            body.startsWith("scripts: ") -> {
+                if (!body.contains(" found,")) return
+                ERRORS.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: return
+            }
+            else -> ++doc.shown
+        }
+        if (count <= doc.total) return
+        scriptErrors += count - doc.total
+        if (path.isNotEmpty()) frameErrors += count - doc.total
+        doc.total = count
+    }
     val flagged: List<String> get() = lines.filter { isFlagged(message(it)) } + oomNotes
 
     companion object {
         val TIME_PREFIX = Regex("^\\d\\d:\\d\\d:\\d\\d\\.\\d{3} ")
         private val ERRORS = Regex("(\\d+) errors?")
+        private val FRAME_PATH = Regex("""^(?:\[frame \d+ [^\]]+\] )+""")
+        private val HIDDEN = Regex("""(\d+) more errors not shown""")
+        private fun isError(body: String) = body.startsWith("js error:") ||
+            body.startsWith("js unhandled rejection:") || body.startsWith("js: engine error in ")
         fun isFlagged(m: String): Boolean {
+            if (isError(m.replaceFirst(FRAME_PATH, ""))) return true
             val b = m.substringBefore(", url ")   // the page's URL on a load line is not a message
             return m.startsWith("memory:") || m.startsWith("watchdog:") || b.contains("script ran too long") ||
                 b.contains("paused while the page is hidden") || b.contains("out of memory", ignoreCase = true) || b.contains("OutOfMemory") ||
@@ -179,6 +212,7 @@ class SelfTestRunner(
             if (phase == Phase.DONE || phase == Phase.IDLE) return
             if (log.size < MAX_LOG_LINES) log.add(line) else logDropped++
             val c = cur ?: return
+            c.countErrors(line)
             if (c.lines.size < MAX_STEP_LINES) c.lines.add(line) else c.linesDropped++
         }
     }
@@ -351,19 +385,20 @@ object SelfTestReport {
         for (m in header) sb.append(m).append('\n')
         sb.append("\nSUMMARY\n")
         val rows = ArrayList<List<String>>()
-        rows.add(listOf("#", "step", "load", "total ms", "scripts ms", "JS err", "GCs", "heap MB end", "low MB", "flags"))
+        rows.add(listOf("#", "step", "load", "total ms", "scripts ms", "JS err", "GCs", "heap MB end", "low MB", "flags", "incl. frame JS"))
         for (i in steps.indices) {
             val r = results.getOrNull(i)
-            if (r == null) { rows.add(listOf("${i + 1}", steps[i].label, "not run", "-", "-", "-", "-", "-", "-", "-")); continue }
+            if (r == null) { rows.add(listOf("${i + 1}", steps[i].label, "not run", "-", "-", "-", "-", "-", "-", "-", "-")); continue }
             val ll = r.loadLine; val ph = r.profileHeaders.firstOrNull()
             val gc = ph?.let { GCS.find(it) }
             rows.add(listOf("${i + 1}", steps[i].label, loadText(r), num(ll, TOTAL), num(ll, SCRIPTS), if (r.lines.isEmpty() && r.load == LoadOutcome.NOT_FINISHED) "-" else "${r.scriptErrors}",
-                gc?.let { "${it.groupValues[1]}/${it.groupValues[2]}ms" } ?: "-", if (r.heapUsedMb >= 0) "${r.heapUsedMb}/${r.heapMaxMb}" else "-", num(ll, LOW), "${r.flagged.size}"))
+                gc?.let { "${it.groupValues[1]}/${it.groupValues[2]}ms" } ?: "-", if (r.heapUsedMb >= 0) "${r.heapUsedMb}/${r.heapMaxMb}" else "-", num(ll, LOW), "${r.flagged.size}", "${r.frameErrors}"))
         }
         val w = rows[0].indices.map { c -> rows.maxOf { it[c].length } }
         for (row in rows) sb.append(row.indices.joinToString("  ") { row[it].padEnd(w[it]) }.trimEnd()).append('\n')
         val loaded = results.count { it.load == LoadOutcome.LOADED }
         sb.append("${loaded}/${steps.size} steps loaded, ${results.sumOf { it.scriptErrors }} script errors, max heap used $maxHeapMb MB, ${results.sumOf { it.flagged.size }} flagged lines\n")
+        sb.append("Script errors in frames (included above): ${results.sumOf { it.frameErrors }}\n")
         sb.append("\nSTEPS\n")
         for (i in steps.indices) {
             val s = steps[i]; val r = results.getOrNull(i)
@@ -376,7 +411,7 @@ object SelfTestReport {
             else if (r.load != LoadOutcome.NOT_FINISHED) sb.append("waited: ${SelfTestTimeline.fmt(r.waitedMs)} s, then the step was cut short\n")
             for (a in r.actions) sb.append("action: ").append(a).append('\n')
             if (r.heapUsedMb >= 0) sb.append("java heap at the end of the wait: used ${r.heapUsedMb} of max ${r.heapMaxMb} MB\n")
-            sb.append("script errors: ${r.scriptErrors}\n")
+            sb.append("script errors: ${r.scriptErrors} (including ${r.frameErrors} in frames)\n")
             if (r.oomCount > 0) sb.append("out-of-memory reports from the engine: ${r.oomCount}\n")
             if (r.shots.isNotEmpty()) sb.append("screenshots: ${r.shots.joinToString(", ")}\n")
             if (!r.completed) sb.append("(this step did not complete)\n")
