@@ -168,8 +168,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     /**
      * Load [url]. [referrer] is the page that started it (null: the user, from the address bar), [userActivated] a navigation the user made
      * (a tap, typing; `Sec-Fetch-User`), [referrerPolicy] overrides the page's policy (`rel=noreferrer`, a link's `referrerpolicy`).
+     * [localHtml] supplies one in-memory about: document on the loader thread. The supplier is never saved in history
+     * or registered on the shared HTTP client, so ordinary navigations cannot trigger it.
      */
-    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null) {
+    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null, localHtml: (() -> String)? = null) {
+        require(localHtml == null || url.startsWith("about:"))
         // same-document fragment navigation
         val cur = history.getOrNull(index)?.url
         if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory && !loading) {
@@ -213,7 +216,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
                 p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
                 val resp: Response
-                if (scheme == "file") {
+                if (localHtml != null) {
+                    resp = Response(url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), localHtml().toByteArray())
+                } else if (scheme == "file") {
                     val f = java.io.File(java.net.URI(url))
                     resp = Response(url, 200, mapOf("content-type" to listOf(if (f.name.endsWith(".htm") || f.name.endsWith(".html")) "text/html" else "text/plain")), f.readBytes())
                 } else {

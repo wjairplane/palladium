@@ -82,6 +82,8 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
     private var cancelTick: (() -> Unit)? = null
     private var lastTickPos = -1.0
     private var loadStartMs = 0L
+    private var playRequestedAt: Long? = null
+    private var playToFrame = "pending"
     private var candidates: List<SourceRef> = emptyList()
     private var candidateIndex = 0
     private var attemptedSrcAttr = false
@@ -112,12 +114,14 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         startLoad(if (fromSourceChild) "source added" else "src changed")
     }
 
-    private fun startLoad(why: String) {
+    private fun startLoad(why: String, requestTime: Long? = null) {
         if (released) return
         generation++
         val g = generation
         val hadPlayer = player != null
         dropPlayer("load ($why)")
+        playRequestedAt = requestTime
+        playToFrame = "pending"
         if (networkState == NETWORK_LOADING || networkState == NETWORK_IDLE) fire("abort")
         if (networkState != NETWORK_EMPTY) {
             fire("emptied")
@@ -242,10 +246,12 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (haveFrame) return
         haveFrame = true
         if (readyState < HAVE_CURRENT_DATA) readyState = HAVE_CURRENT_DATA
-        val ms = env.now() - loadStartMs
+        val now = env.now()
+        val ms = now - loadStartMs
+        playToFrame = playRequestedAt?.let { "${now - it} ms" } ?: "preloaded"
         player?.stats?.firstFrameMs = ms
         fire("loadeddata")
-        env.log("media: $label first frame after $ms ms (${player?.stats?.codec ?: ""} ${player?.stats?.decoder ?: ""})" + (player?.stats?.io?.invoke()?.let { if (it.isEmpty()) "" else " | $it" } ?: ""))
+        env.log("media: $label first frame after $ms ms from load | play to first frame $playToFrame (${player?.stats?.codec ?: ""} ${player?.stats?.decoder ?: ""})" + (player?.stats?.io?.invoke()?.let { if (it.isEmpty()) "" else " | $it" } ?: ""))
         frameCache = player?.frame
         evaluate()
         env.repaint()
@@ -335,7 +341,10 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (errorCode == MediaErr.SRC_NOT_SUPPORTED || (networkState == NETWORK_NO_SOURCE && owner.attr("src") == null && owner.sources().isEmpty())) {
             env.post { w.reject("NotSupportedError", if (errorCode != 0) "Failed to load because no supported source was found." else "The element has no supported sources.") }; return@synchronized
         }
-        if (networkState == NETWORK_EMPTY) { startLoad("play()") }
+        // Start before opening a deferred resource. A decoder may deliver a frame
+        // synchronously. Multiple pending play() calls share the original request.
+        if (networkState == NETWORK_EMPTY) startLoad("play()", env.now())
+        else if (paused && !haveFrame) playRequestedAt = env.now()
         if (deferred) { deferred = false; networkState = NETWORK_LOADING; tryCandidate(generation, force = true) }
         if (paused) {
             paused = false
@@ -353,7 +362,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
 
     fun pause() = synchronized(this) {
         if (!paused) {
-            paused = true; autoplayPending = false
+            paused = true; autoplayPending = false; playRequestedAt = null
             closePlayedRange()
             player?.pause()
             fire("timeupdate"); fire("pause")
@@ -451,7 +460,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         ensureTicking()
     }
 
-    private fun pauseSilently() { paused = true; closePlayedRange(); player?.pause(); fire("timeupdate"); fire("pause"); rejectWaiters("AbortError", "The element was removed.") }
+    private fun pauseSilently() { paused = true; playRequestedAt = null; closePlayedRange(); player?.pause(); fire("timeupdate"); fire("pause"); rejectWaiters("AbortError", "The element was removed.") }
 
     // ------------------------------------------------------------------ resolving promises, events
     private fun resolveWaiters() { val l = ArrayList(waiters); waiters.clear(); for (w in l) env.post { w.resolve() } }
@@ -471,7 +480,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         player = null
         mse?.removeListener(mseListener); mse = null
         val s = p.stats
-        env.log("media: $label release ($why) | ${shortUrl(currentSrc)} | codec ${s.codec.ifEmpty { "?" }} | decoder ${s.decoder.ifEmpty { "?" }} | first frame ${if (s.firstFrameMs >= 0) "${s.firstFrameMs} ms" else "never"} | decoded ${s.decoded} | stalls ${s.stalls} | dropped ${s.dropped}" + s.io().let { if (it.isEmpty()) "" else " | $it" })
+        env.log("media: $label release ($why) | ${shortUrl(currentSrc)} | codec ${s.codec.ifEmpty { "?" }} | decoder ${s.decoder.ifEmpty { "?" }} | first frame ${if (s.firstFrameMs >= 0) "${s.firstFrameMs} ms" else "never"} | play to first frame ${if (haveFrame) playToFrame else "never"} | decoded ${s.decoded} | stalls ${s.stalls} | dropped ${s.dropped}" + s.io().let { if (it.isEmpty()) "" else " | $it" })
         try { p.release() } catch (e: Throwable) { env.log("media: $label release failed: $e") }
         frameCache = null
         cancelTick?.invoke(); cancelTick = null
@@ -483,6 +492,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (player == null) return@synchronized
         pos = currentTimeUnlocked()
         dropPlayer(why)
+        playRequestedAt = null
         generation++
         if (networkState == NETWORK_LOADING) networkState = NETWORK_IDLE
         if (!paused) { paused = true; fire("pause") }

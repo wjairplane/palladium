@@ -20,6 +20,8 @@ import app.palladium.engine.layout.RenderTree
 import app.palladium.engine.paint.ContentCountingGfx
 import app.palladium.engine.paint.Highlight
 import app.palladium.engine.paint.PaintOptions
+import app.palladium.engine.selftest.TapTarget
+import app.palladium.engine.selftest.findTapTarget
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
@@ -307,6 +309,15 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
             log?.invoke("tap: ${tapAt(event)} → read as a scroll (moved ${Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()).toInt()} px in ${event.eventTime - downTime} ms)")
         }
         return true
+    }
+
+    fun selfTestTarget(e: Element, fx: Double, fy: Double): TapTarget? {
+        resetZoomForNewDoc()
+        val page = tab?.page ?: return null
+        val tr = tree?.takeIf { it.doc === page.doc } ?: page.tree ?: return null
+        val initial = screenRectOf(e)?.let { r -> (r[0] + r[2] * fx) / scale to (r[1] + r[3] * fy) / scale }
+        val options = opts()
+        return findTapTarget(e, tr, options, fx, fy, initial) { x, y -> page.hitTestTree(tr, x, y, options) }
     }
 
     /** Screen rect (px) of an element's border box, or null. */

@@ -1,0 +1,60 @@
+package app.palladium.engine
+
+import app.palladium.engine.media.HttpRangeSource
+import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.Response
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.test.*
+
+class HttpRangeSourceTest {
+    private val url = "https://example.test/video"
+    private val mib = 1024 * 1024
+    private val file = ByteArray(2 * mib + 321) { (it xor (it shr 18)).toByte() }
+
+    private fun verifyBytes(source: HttpRangeSource) {
+        val out = ByteArray(file.size)
+        var p = 0
+        while (p < out.size) {
+            val n = source.read(p.toLong(), out, p, out.size - p)
+            assertTrue(n > 0)
+            p += n
+        }
+        assertContentEquals(file, out)
+        assertContentEquals(longArrayOf(0, file.size.toLong()), source.cached().single())
+        assertEquals(-1, source.read(p.toLong(), out, 0, 1))
+    }
+
+    @Test fun extractionAndTailCanStartBeforeTheRestOfTheFirstMiB() {
+        val http = HttpClient()
+        val ranges = CopyOnWriteArrayList<String>()
+        val tail = CountDownLatch(1)
+        http.replay = { req ->
+            val range = req.headers.getValue("Range")
+            ranges.add(range)
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            val end = minOf(range.substringAfter('-').toInt(), file.lastIndex)
+            if (start == 2 * mib) tail.countDown()
+            Response(req.url, 206, mapOf("Content-Range" to listOf("bytes $start-$end/${file.size}")), file.copyOfRange(start, end + 1))
+        }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            assertTrue(tail.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("bytes=0-262143", "bytes=2097152-3145727"), ranges.toList())
+            source.prefetch(0, mib.toLong())
+            verifyBytes(source)
+            assertEquals(listOf("bytes=262144-1048575", "bytes=1048576-2097151"), ranges.drop(2))
+        } finally { source.close() }
+    }
+
+    @Test fun wholeFileFallbackRetainsBothSidesOfSplit() {
+        val http = HttpClient()
+        http.replay = { req -> Response(req.url, 200, emptyMap(), file) }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            verifyBytes(source)
+            assertEquals(1, source.requests)
+        } finally { source.close() }
+    }
+}

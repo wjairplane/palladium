@@ -52,6 +52,29 @@ class MediaStateTest {
     private val info = MediaInfo(10.0, 320, 180, hasVideo = true, hasAudio = true, videoCodec = "avc1", audioCodec = "mp4a", decoder = "fake")
     private fun player() = fake.players.last()
 
+    @Test fun firstFrameTimingUsesTheOutstandingPlayRequestAndResetsOnReuse() {
+        val s = state(Owner(hashMapOf("src" to "clip.mp4", "preload" to "none")))
+        val waiter = PlayWaiter({}, { _, _ -> })
+        env.activated = true
+        s.load(); env.run(); env.advance(5000)
+        s.play(waiter); env.advance(90); s.play(waiter); env.advance(10)
+        player().firstFrame()
+        assertTrue(env.logs.any { "first frame after 5100 ms from load | play to first frame 100 ms" in it })
+        s.releasePlayer("idle")
+        env.advance(3000); s.play(waiter); env.advance(100); s.pause()
+        env.advance(1000); s.play(waiter); env.advance(25); player().firstFrame()
+        assertTrue("play to first frame 25 ms" in env.logs.last { "first frame after" in it })
+    }
+
+    @Test fun preloadedFrameHasNoInventedPlayLatency() {
+        val s = state()
+        env.activated = true
+        s.play(PlayWaiter({}, { _, _ -> })); env.run()
+        s.load(); env.run(); env.advance(200); player().firstFrame()
+        s.play(PlayWaiter({}, { _, _ -> }))
+        assertTrue("play to first frame preloaded" in env.logs.single { "first frame after" in it })
+    }
+
     @Test fun aSourceStartsTheLoadAndTheEventsComeInTheOrderOfTheStandard() {
         val s = state(); s.load(); env.run()
         assertEquals(MediaElementState.NETWORK_LOADING, s.networkState)

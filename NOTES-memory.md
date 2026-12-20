@@ -258,3 +258,11 @@ The S24 run of a75c939 recorded 16 style passes during the NYT load. The memory 
 StyleEngine reuses immutable cascade matches for up to 4,096 declarations per engine, compares primitive sort keys, and resolves keywords in the expansion map. Each element still resolves variables and inheritance independently. CascadeReuseTest covers ordering and inheritance.
 
 A synthetic Temurin 17 run measured current-thread allocation with ThreadMXBean across 16 style passes on 1,000 articles (5,004 elements, 53 rules, parsing excluded). With shared styles the last warm round fell from 24.88 to 22.45 MiB. With distinct inline left margins per article it fell from 605.99 to 463.50 MiB. The color checksum was unchanged. These numbers measure cumulative allocation. Compare guard events, GC time and screenshots on NYT and BBC after NYT on the same phone before drawing conclusions about Android memory pressure.
+
+## 2026-12-20 — Offline article list v1
+
+Phone self-test step 19 loads an in-memory document at `about:selftest-memory`. No request handler, disk file or network listener is installed. The plan supplies the document for that one navigation. Entering the address or reloading it uses the ordinary blank about page.
+
+The fixture renders 600 article cards with mixed classes and inline margins. Four alternating compact and regular layouts must produce repeatable heights before the title and status strip read `Memory v1: 600 articles, 4 passes`. The initial and final paints may add layout work. Treat a missing marker as incomplete, even if the navigation succeeded.
+
+Compare the same device, viewport, settings and fixture version across runs. Record peak sampled heap, end heap, cache drops, load time, and allocation and GC metrics where the profiler emits them. Heap readings include the whole process and the prior page's retirement. The peak can miss short spikes. This isolates repeatable DOM and CSS work from live ads and network variability. Keep step 4 for actual NYT behavior.

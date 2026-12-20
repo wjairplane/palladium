@@ -24,6 +24,7 @@ import android.widget.Toast
 import app.palladium.engine.browser.Tab
 import app.palladium.engine.css.CssParser
 import app.palladium.engine.dom.Element
+import app.palladium.engine.selftest.MemoryFixture
 import app.palladium.engine.selftest.SelfTestHost
 import app.palladium.engine.selftest.SelfTestOutcome
 import app.palladium.engine.selftest.SelfTestPlan
@@ -221,7 +222,10 @@ class SelfTestController(
     // ------------------------------------------------------------------ SelfTestHost
     override fun uptimeMs(): Long = SystemClock.uptimeMillis()
     override fun wallClockMs(): Long = System.currentTimeMillis()
-    override fun startLoad(url: String) { tab.javascriptEnabled = true; tab.load(url) }
+    override fun startLoad(url: String) {
+        tab.javascriptEnabled = true
+        if (url == MemoryFixture.URL) tab.load(url, localHtml = MemoryFixture::html) else tab.load(url)
+    }
     override fun startLoadFrom(url: String, referrer: String) { tab.javascriptEnabled = true; tab.load(url, referrer = referrer) }
     override fun heapUsedMb(): Long { val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
     override fun heapMaxMb(): Long = Runtime.getRuntime().maxMemory() shr 20
@@ -269,23 +273,30 @@ class SelfTestController(
 
     override fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String {
         if (tab.page.doc.documentElement == null) return "no document"
+        var missed: String? = null
         for (sel in selectors) {
-            val el = findAcrossFrames(sel) ?: continue
-            pageView.ensureVisible(el)
-            val r = pageView.screenRectOf(el)
-            val hitNode = if (r != null) pageView.hit((r[0] + r[2] * fx).toFloat(), (r[1] + r[3] * fy).toFloat(), "self-test tap") else null
-            val at = if (r != null) "(${(r[0] + r[2] * fx).toInt()},${(r[1] + r[3] * fy).toInt()})" else "(no box)"
-            tab.click(hitNode ?: el, "$at y=${pageView.scrollYc.toInt()} [self-test tap-selector $sel]")
-            val hitNote = if (hitNode == null) "nothing was hit there, tapped the element itself" else if (hitNode === el) "hit the element" else "hit <${(hitNode as? Element)?.localName ?: "text"}> inside or over it"
-            return "tapped <${el.localName}${el.getAttribute("class")?.let { " class=" + it.take(40) } ?: ""}> matching '$sel' at $at, $hitNote (the tap: line follows in the log)"
+            for (el in matchesAcrossFrames(sel).take(4)) {
+                pageView.ensureVisible(el)
+                val target = pageView.selfTestTarget(el, fx, fy)
+                if (target == null) {
+                    if (missed == null) missed = "skipped '$sel': no visible point hit the selected element or a descendant"
+                    // Media pages contain multiple samples. Only the first is part of the test.
+                    if (el.localName == "video" || el.localName == "audio") break
+                    continue
+                }
+                val at = "(${(target.x * pageView.scale).toInt()},${(target.y * pageView.scale).toInt()})"
+                tab.click(target.node, "$at y=${pageView.scrollYc.toInt()} [self-test tap-selector $sel]")
+                val hitNote = if (target.node === el) "hit the element" else "hit a descendant"
+                return "tapped <${el.localName}${el.getAttribute("class")?.let { " class=" + it.take(40) } ?: ""}> matching '$sel' at $at, $hitNote (the tap: line follows in the log)"
+            }
         }
-        return "no element matched $selectors"
+        return missed ?: "no element matched $selectors"
     }
 
     override fun typeText(selectors: List<String>, text: String): String {
         if (tab.page.doc.documentElement == null) return "no document"
         for (sel in selectors) {
-            val el = findAcrossFrames(sel) ?: continue
+            val el = matchesAcrossFrames(sel).firstOrNull() ?: continue
             pageView.ensureVisible(el)
             tab.typeInto(el, text)
             main.post { syncEditor(el) }   // after the focus callback that opens the editor
@@ -305,25 +316,23 @@ class SelfTestController(
      * A selector that may reach into iframes: `iframe[title*=reCAPTCHA] >>> #recaptcha-anchor`. Every part but the last finds an iframe in the document
      * the parts before it led to; the last finds the element in that frame's document. Without `>>>` it is [find] in the page.
      */
-    private fun findAcrossFrames(sel: String): Element? {
+    private fun matchesAcrossFrames(sel: String): Sequence<Element> {
         var page = tab.page
         val parts = sel.split(">>>").map { it.trim() }
-        for ((i, part) in parts.withIndex()) {
-            val all = page.doc.documentElement?.deepDescendants()?.toList() ?: return null
-            val el = find(all, part) ?: return null
-            if (i == parts.size - 1) return el
-            page = page.frames.forElement(el)?.page ?: return null
+        for (part in parts.dropLast(1)) {
+            val frame = find(page.doc.documentElement?.deepDescendants() ?: return emptySequence(), part).firstOrNull() ?: return emptySequence()
+            page = page.frames.forElement(frame)?.page ?: return emptySequence()
         }
-        return null
+        return find(page.doc.documentElement?.deepDescendants() ?: return emptySequence(), parts.last())
     }
 
     /** `text=Learn` (a button or link with exactly that text), `tag=name`, `part=name`, or a CSS selector matched against each element (shadow trees included). */
-    private fun find(all: List<Element>, sel: String): Element? {
-        if (sel.startsWith("text=")) { val t = sel.substring(5); return all.firstOrNull { (it.localName == "button" || it.localName == "a") && it.textContent.trim() == t } }
-        if (sel.startsWith("tag=")) return all.firstOrNull { it.localName == sel.substring(4) }
-        if (sel.startsWith("part=")) return all.firstOrNull { (it.getAttribute("part") ?: "").split(' ').contains(sel.substring(5)) }
+    private fun find(all: Sequence<Element>, sel: String): Sequence<Element> {
+        if (sel.startsWith("text=")) { val t = sel.substring(5); return all.filter { (it.localName == "button" || it.localName == "a") && it.textContent.trim() == t } }
+        if (sel.startsWith("tag=")) return all.filter { it.localName == sel.substring(4) }
+        if (sel.startsWith("part=")) return all.filter { (it.getAttribute("part") ?: "").split(' ').contains(sel.substring(5)) }
         val list = try { CssParser.parseSelectorList(sel) } catch (e: Exception) { emptyList() }
-        if (list.isEmpty()) return null
-        return all.firstOrNull { e -> list.any { it.matches(e) } }
+        if (list.isEmpty()) return emptySequence()
+        return all.filter { e -> list.any { it.matches(e) } }
     }
 }

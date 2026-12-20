@@ -5,7 +5,7 @@ import app.palladium.engine.net.Request
 
 /**
  * The bytes of a progressive media file, fetched through the page's own [HttpClient] (cookies, headers and referrer rules of the page) with
- * `Range` requests of [BLOCK] bytes. Blocks stay in memory up to [MAX_BLOCKS] (least recently used go first and are fetched again if needed),
+ * `Range` requests of at most [BLOCK] bytes. Blocks stay in memory up to [MAX_BLOCKS] (least recently used go first and are fetched again if needed),
  * and a background thread reads ahead of the player. A server that ignores `Range` and sends the whole file is kept whole (up to [WHOLE_MAX]).
  */
 class HttpRangeSource private constructor(
@@ -32,16 +32,25 @@ class HttpRangeSource private constructor(
     private fun request(start: Long, endIncl: Long) = Request(url, "GET", mapOf("Range" to "bytes=$start-$endIncl", "Accept" to "*/*", "Accept-Encoding" to "identity;q=1, *;q=0"), null, referrer,
         credentials = true, mode = "no-cors", destination = dest, referrerPolicy = policy)
 
+    // Only the first range blocks open(). Split the first MiB so extraction and tail prefetch
+    // can start early, while keeping subsequent ranges aligned and the metadata preload budget intact.
+    private fun blockAt(pos: Long) = if (pos < HEAD) 0L else 1 + pos / BLOCK
+    private fun startOf(idx: Long) = when (idx) {
+        0L -> 0L
+        1L -> HEAD
+        else -> (idx - 1) * BLOCK
+    }
+
     /** Fetches block [idx] and stores it. Returns false past the end. */
     private fun fetch(idx: Long): Boolean {
         synchronized(blockLocks.computeIfAbsent(idx) { Any() }) {
             if (closed) throw java.io.IOException("closed")
             if (synchronized(blocks) { blocks.containsKey(idx) }) return true
-            val start = idx * BLOCK
+            val start = startOf(idx)
             if (size in 0..start) return false
             val me = Thread.currentThread(); readers.add(me)
             val t0 = System.nanoTime()
-            val r = try { http.fetch(request(start, start + BLOCK - 1)) } finally { readers.remove(me) }
+            val r = try { http.fetch(request(start, startOf(idx + 1) - 1)) } finally { readers.remove(me) }
             fetchMs += (System.nanoTime() - t0) / 1_000_000
             requests++
             when (r.status) {
@@ -58,8 +67,15 @@ class HttpRangeSource private constructor(
                     if (r.body.size > WHOLE_MAX) throw java.io.IOException("the server ignores Range and the file is large")
                     size = r.body.size.toLong(); if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
                     bytesFetched += r.body.size
-                    synchronized(blocks) { var i = 0L; var p = 0; while (p < r.body.size) { val n = minOf(BLOCK.toInt(), r.body.size - p); blocks[i++] = r.body.copyOfRange(p, p + n); p += n }; whole = true }
-                    return idx * BLOCK < size
+                    synchronized(blocks) {
+                        whole = true
+                        var i = 0L
+                        while (startOf(i) < size) {
+                            blocks[i] = r.body.copyOfRange(startOf(i).toInt(), minOf(startOf(i + 1), size).toInt())
+                            i++
+                        }
+                    }
+                    return start < size
                 }
                 416 -> { if (size < 0) size = maxEnd; return false }   // past the end: the file is as long as what was read
                 else -> throw java.io.IOException("HTTP ${r.status}")
@@ -71,10 +87,10 @@ class HttpRangeSource private constructor(
         if (len == 0) return 0
         if (pos < 0 || (size >= 0 && pos >= size)) return -1
         wantFrom = pos
-        val idx = pos / BLOCK
+        val idx = blockAt(pos)
         var b = synchronized(blocks) { blocks[idx] }
         if (b == null) { if (!fetch(idx)) return -1; b = synchronized(blocks) { blocks[idx] } ?: return -1 }
-        val inBlock = (pos - idx * BLOCK).toInt()
+        val inBlock = (pos - startOf(idx)).toInt()
         if (inBlock >= b.size) return -1
         val n = minOf(len, b.size - inBlock)
         System.arraycopy(b, inBlock, buf, off, n)
@@ -87,7 +103,7 @@ class HttpRangeSource private constructor(
     fun prefetchTail() {
         val sz = size
         if (sz <= BLOCK * 2 || closed) return
-        val idx = (sz - 1) / BLOCK
+        val idx = blockAt(sz - 1)
         Thread({ try { fetch(idx) } catch (e: Exception) {} }, "palladium-media-tail").also { it.isDaemon = true; it.start() }
     }
 
@@ -95,7 +111,7 @@ class HttpRangeSource private constructor(
         val keys = synchronized(blocks) { blocks.entries.map { it.key to it.value.size }.sortedBy { it.first } }
         val out = ArrayList<LongArray>()
         for ((i, n) in keys) {
-            val s = i * BLOCK; val e = s + n
+            val s = startOf(i); val e = s + n
             if (out.isNotEmpty() && out.last()[1] == s) out.last()[1] = e else out.add(longArrayOf(s, e))
         }
         return out
@@ -113,10 +129,10 @@ class HttpRangeSource private constructor(
     private fun readAhead() {
         try {
             while (!closed) {
-                val from = wantFrom / BLOCK
+                val from = blockAt(wantFrom)
                 var next = -1L
                 var i = from
-                while (i * BLOCK < wantEnd && (size < 0 || i * BLOCK < size)) { if (!synchronized(blocks) { blocks.containsKey(i) }) { next = i; break }; i++ }
+                while (startOf(i) < wantEnd && (size < 0 || startOf(i) < size)) { if (!synchronized(blocks) { blocks.containsKey(i) }) { next = i; break }; i++ }
                 if (next < 0) { synchronized(this) { worker = null }; return }
                 try { if (!fetch(next)) { synchronized(this) { worker = null }; return } } catch (e: java.io.IOException) { synchronized(this) { worker = null }; return }
             }
@@ -132,6 +148,7 @@ class HttpRangeSource private constructor(
     }
 
     companion object {
+        private const val HEAD = 256L * 1024
         const val BLOCK = 1024L * 1024
         const val MAX_BLOCKS = 24
         const val WHOLE_MAX = 64 * 1024 * 1024

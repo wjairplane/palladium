@@ -467,12 +467,12 @@ class ShippedPlanTest {
         // Both YouTube controls open the same embed URL directly. Only step 15 sends a referrer.
         assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "YouTube: direct with test referrer"), labels.subList(11, 15))
         assertEquals("https://example.org/", p.steps[14].referrer)
-        assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "YouTube: direct without referrer"), labels.drop(15))
+        assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "YouTube: direct without referrer"), labels.subList(15, 18))
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
         assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
         assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
-        val yt = p.steps.last()
+        val yt = p.steps[17]
         assertNull(yt.referrer)
         assertEquals(p.steps[14].url, yt.url)
         assertEquals(p.steps[14].actions.single().selectors(), yt.actions.single().selectors())
@@ -480,7 +480,9 @@ class ShippedPlanTest {
         val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
         assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
         assertEquals("iframe[title*=reCAPTCHA] >>> #recaptcha-anchor", captcha.actions.single().selectors().first())
-        assertTrue(p.steps.last().url.startsWith("https://www.youtube.com/embed/"))
+        assertTrue(yt.url.startsWith("https://www.youtube.com/embed/"))
+        assertEquals(19, p.steps.size)
+        assertEquals(MemoryFixture.URL, p.steps.last().url)
         val typing = p.steps.first { it.label.startsWith("Google: type") }
         assertEquals(listOf("type", "key"), typing.actions.map { it.kind })
         assertEquals("textarea[name=q]", typing.actions.first().selectors().single())
