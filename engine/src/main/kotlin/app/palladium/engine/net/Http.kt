@@ -60,7 +60,7 @@ class CookieJar {
         val eq = nv.indexOf('='); if (eq <= 0) return
         val name = nv.substring(0, eq).trim(); val value = nv.substring(eq + 1).trim()
         if (name.isEmpty() || name.length + value.length > 4096 || (name + value).any { it == '\u0000' || it == '\r' || it == '\n' }) return
-        var domain = host; var hostOnly = true; var path = (u.path ?: "/").let { p -> if (!p.startsWith("/") || p.count { it == '/' } <= 1) "/" else p.substringBeforeLast('/') }
+        var domain = host; var hostOnly = true; var path = (u.rawPath ?: "/").let { p -> if (!p.startsWith("/") || p.count { it == '/' } <= 1) "/" else p.substringBeforeLast('/') }
         var pathAttr = false
         var maxAge: Long? = null; var expiresAttr: Long? = null
         var secure = false; var httpOnly = false; var sameSite = "lax"
@@ -115,16 +115,20 @@ class CookieJar {
     /** The names of the cookies [header] would send (diagnostics: values are never logged). */
     @Synchronized fun names(url: String, site: Site = Site.SAME): List<String> = matching(url, false, site).map { it.name }
 
+    /** RFC 6265 §5.1.4 compares the serialized path. An escaped slash is data, and repeated slashes are significant. */
+    private fun pathMatches(path: String, scope: String) = path == scope ||
+        (path.startsWith(scope) && (scope.endsWith('/') || path.getOrNull(scope.length) == '/'))
+
     private fun matching(url: String, fromScript: Boolean, site: Site): List<Cookie> {
         val u = try { URI(url) } catch (e: Exception) { return emptyList() }
         val host = u.host?.lowercase() ?: return emptyList()
-        val path = u.path?.ifEmpty { "/" } ?: "/"
+        val path = u.rawPath?.ifEmpty { "/" } ?: "/"
         val secure = secureContext(u, host)
         val now = System.currentTimeMillis()
         cookies.removeAll { it.expires != null && it.expires!! <= now }
         return cookies.filter { c ->
             (if (c.hostOnly) host == c.domain else host == c.domain || host.endsWith("." + c.domain)) &&
-                (path == c.path || path.startsWith(c.path.trimEnd('/') + "/") || c.path == "/") && (!c.secure || secure) && (!fromScript || !c.httpOnly) &&
+                pathMatches(path, c.path) && (!c.secure || secure) && (!fromScript || !c.httpOnly) &&
                 when (c.sameSite) { "none" -> true; "strict" -> site == Site.SAME; else -> site != Site.CROSS }
         }.sortedByDescending { it.path.length }
     }

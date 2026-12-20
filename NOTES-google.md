@@ -99,3 +99,18 @@ Cookie jar (`CookieJar`, RFC 6265bis): values keep their quotes (they were strip
 The two `Cannot read properties of undefined (reading 'includes')` errors in the xjs bundle (phone run b388f81, steps 9-10: `xjs=s4:427:54` and `:136:54`, called from `onRender`) are the same statement in two modules,
 `typeof PerformanceObserver != "undefined" && PerformanceObserver.supportedEntryTypes.includes("event") && Math.random() < .01`, found by downloading the bundle files named in the log's `net:` lines and reading the line and column. The
 observer is a no-op stub; it has Chrome's frozen `supportedEntryTypes` now (net-prelude.js). Also: Android's `en-US-u-fw-sun-mu-celsius` locale tag no longer reaches Accept-Language and `navigator.language` (Google had `hl=en-KR`).
+
+## S24 self-test on 2026-12-19 (a75c939, plan 2026-12-16a)
+
+The typed search (step 9) redirected to the unusual-traffic page, which returned 429 at 22:21:38.855.
+The direct search (step 10) showed cat results at +6, +20 and +26 seconds. At +20 the selector matched
+a link with no layout box, so no result opened. Back at +30 returned to the earlier unusual-traffic page,
+which returned 429 at 22:22:26.561. The final title alone misrepresents step 10.
+
+Both searches logged AEC and NID and both reloads also logged SG_SS. The trace records names only.
+This run does not establish why the typed search was blocked or demonstrate a cookie regression.
+
+A separate cookie review found that decoding the URL path before matching and trimming all trailing
+slashes could send a cookie outside its path. CookieJar now uses the serialized path for the default
+and for matching, preserving encoded separators and repeated slashes (RFC 6265 §5.1.4, UrlCookieTest).
+These cases do not occur on the search paths in this run.

@@ -261,6 +261,7 @@ class SelfTestController(
     private fun maxScroll(): Double = maxOf(0.0, pageView.contentHeight() - pageView.viewportHc)
     override fun scrollBy(px: Int): String { pageView.scrollToY(pageView.scrollYc + px); return "scrolled to y=${pageView.scrollYc.toInt()} of ${maxScroll().toInt()}" }
     override fun scrollToFraction(fraction: Double): String { pageView.scrollToY(maxScroll() * fraction); return "scrolled to y=${pageView.scrollYc.toInt()} of ${maxScroll().toInt()}" }
+    override fun currentUrl(): String = tab.url
     override fun pageSummary(): String = "${tab.url} | title: ${tab.title}"
     override fun scriptsLive(): String = "scripts " + (if (tab.scriptsBusy) "still live (timers or frames pending)" else "not busy (no timers or frames pending)") + ", tab visible " + tab.visible
 

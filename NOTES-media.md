@@ -141,3 +141,9 @@ Android code is only compiled against `android.jar` in this environment (no emul
   FakeMediaPlatform: `specFilter`). Chromium 153 ignores `width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`, `decode-to-texture`, `cryptoblockformat`, `experimental`, `tunnelmode` in isTypeSupported/canPlayType (all true
   with `width=99999`), so they are ignored here; sizes and rates are answered by `navigator.mediaCapabilities.decodingInfo` (`MediaSupport.decodingInfo`, `MediaPlatform.canDecodeSize` / `isHardwareDecoder`).
   MSE without `codecs` is false (as in Chromium).
+
+## YouTube playback controls, December 19
+
+Both Android steps open the same embed URL as a top-level document. Step 15 uses the plan's explicit test referrer and played on the S24 (a75c939). Step 18 has no referring page and showed Error 153, the expected negative control. These steps test playback and the player's response to a missing referrer. Neither exercises a nested browsing context.
+
+For real frames, IframeTest serves an embedding page and child documents on two local HTTP origins. The engine previously ignored the iframe's referrerpolicy attribute during src navigation. The request and child document now use the same policy captured when the navigation starts, falling back to the embedding document's policy for an absent or invalid attribute. This change does not alter either direct navigation above.

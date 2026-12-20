@@ -250,3 +250,11 @@ The late frame stops: a frame whose document was still being fetched, parsed and
 * `FrameContext.markClosed()` shuts down the document that is still loading (`inFlight`) at once, so all frames stop when the navigation starts.
 * Tests: `PageLeaveTest` (a page with 8 frames and a nested pair: exactly one explicit collection (`Memory.explicitGcs`) and every frame's `scripts: stopped (navigating away)`; a frame blocked on a script that never answers is stopped within 3 s of the navigation), `MemoryWatchTest` (70% floor), `PageRetireTest` (cooldown off).
 Not verified on ART.
+
+## 2026-12-20 — CSS allocation and peak heap measurement
+
+The S24 run of a75c939 recorded 16 style passes during the NYT load. The memory guard later saw 492 of 512 MB in use. The report showed 398 MB because it sampled step boundaries. Plan 2026-12-20a also samples during each step and includes guard readings in the observed maximum. The end column remains separate. Samples can miss short spikes.
+
+StyleEngine reuses immutable cascade matches for up to 4,096 declarations per engine, compares primitive sort keys, and resolves keywords in the expansion map. Each element still resolves variables and inheritance independently. CascadeReuseTest covers ordering and inheritance.
+
+A synthetic Temurin 17 run measured current-thread allocation with ThreadMXBean across 16 style passes on 1,000 articles (5,004 elements, 53 rules, parsing excluded). With shared styles the last warm round fell from 24.88 to 22.45 MiB. With distinct inline left margins per article it fell from 605.99 to 463.50 MiB. The color checksum was unchanged. These numbers measure cumulative allocation. Compare guard events, GC time and screenshots on NYT and BBC after NYT on the same phone before drawing conclusions about Android memory pressure.

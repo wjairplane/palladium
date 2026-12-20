@@ -146,6 +146,18 @@ object MediaEval {
     }
 }
 
+// Primitive keys avoid boxing specificity and rule order on every sort comparison.
+private class Match(val decl: Declaration, origin: Int, val spec: Int, val order: Int, important: Boolean, val level: Int) : Comparable<Match> {
+    private val priority = (if (origin == 0) 0 else 2) + (if (important) 1 else 0)
+
+    override fun compareTo(other: Match): Int {
+        if (priority != other.priority) return priority.compareTo(other.priority)
+        if (level != other.level) return level.compareTo(other.level)
+        if (spec != other.spec) return spec.compareTo(other.spec)
+        return order.compareTo(other.order)
+    }
+}
+
 /**
  * [scope]: the shadow root whose sheet the rule is from (null: the document's, or the UA's). [level]: for the cascade between contexts: a
  * normal declaration from the outer context (the document's rules on a host, `::part()` rules) beats an inner one (`:host`, `::slotted()`),
@@ -154,6 +166,7 @@ object MediaEval {
 private class Indexed(val sel: Selector, val rule: StyleRule, val origin: Int, val seq: Int, val scope: ShadowRoot? = null, val level: Int = 1) {
     /** Filed under several keys (a subject `:is(.a, #b, p)`): an element with two of them finds it twice, so [StyleEngine.collectFrom] checks before adding. */
     @JvmField var multi = false
+    var matches: Array<Match>? = null
 }
 
 /** A stylesheet that belongs to a shadow tree (a `<style>`, a stylesheet `<link>` or an adopted sheet in it): its rules apply there only. */
@@ -322,8 +335,6 @@ class StyleEngine(var env: Env) {
         universal.add(ix)
     }
 
-    private class Match(val decl: Declaration, val origin: Int, val spec: Int, val order: Int, val important: Boolean, val level: Int = 1)
-
     /** The shadow root [e] is in, or null for the document's tree (and detached trees). */
     private fun scopeOf(e: Element): ShadowRoot? { var x: Node = e; while (true) x = x.parent ?: return x as? ShadowRoot }
 
@@ -372,10 +383,28 @@ class StyleEngine(var env: Env) {
         }
     }
 
-    private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): List<Match> {
-        val out = ArrayList<Match>()
-        // important: the outer context loses (level 0), the inner wins (1); normal: the other way round
-        for (ix in rules) for (d in ix.rule.decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important, if (d.important) 1 - ix.level else ix.level))
+    // A selector's cascade keys are immutable. Keep only the matches, never element-specific
+    // values or resolved variables. Bound the cache even for large comma-separated selectors.
+    private var remainingMatches = 4096
+    private fun matchesOf(rules: List<Indexed>, hints: List<Declaration>, inlineStyle: List<Declaration>?): ArrayList<Match> {
+        var size = hints.size + (inlineStyle?.size ?: 0)
+        for (i in rules.indices) size += rules[i].rule.decls.size
+        val out = ArrayList<Match>(size)
+        for (i in rules.indices) {
+            val ix = rules[i]
+            val decls = ix.rule.decls
+            val cached = ix.matches
+            if (cached != null) {
+                for (m in cached) out.add(m)
+                continue
+            }
+            // Important declarations reverse the order of the shadow contexts.
+            for (d in decls) out.add(Match(d, ix.origin, ix.sel.specificity, ix.seq, d.important, if (d.important) 1 - ix.level else ix.level))
+            if (decls.isNotEmpty() && decls.size <= remainingMatches) {
+                remainingMatches -= decls.size
+                ix.matches = Array(decls.size) { out[out.size - decls.size + it] }
+            }
+        }
         for (d in hints) out.add(Match(d, 1, -1, -1, false, 0))
         inlineStyle?.forEach { out.add(Match(it, 1, Int.MAX_VALUE, Int.MAX_VALUE, it.important, 2)) }
         return out
@@ -432,15 +461,14 @@ class StyleEngine(var env: Env) {
         val ids = IntArray(rules.size) { rules[it].seq }.also { it.sort() }
         val key = if (shareable) ShareKey(parent, pseudo, ids, hints, styleAttr) else null
         if (key != null) shared[key]?.let { sharedHits++; return if (it === NO_STYLE) null else it }
-        val r = buildStyle(e, parent, pseudo, matchesOf(ArrayList(rules), hints, inline))
+        val r = buildStyle(parent, pseudo, matchesOf(rules, hints, inline))
         if (key != null) { if (shared.size > MAX_SHARED) shared.clear(); shared[key] = r ?: NO_STYLE }
         return r
     }
 
-    private fun buildStyle(e: Element, parent: ComputedStyle?, pseudo: String?, matches: List<Match>): ComputedStyle? {
-        if (pseudo != null && matches.isEmpty()) return null
-        // sort: normal before important; within, origin then specificity then order
-        val sorted = matches.sortedWith(compareBy<Match>({ if (it.important) (if (it.origin == 0) 1 else 3) else (if (it.origin == 0) 0 else 2) }, { it.level }, { it.spec }, { it.order }))
+    private fun buildStyle(parent: ComputedStyle?, pseudo: String?, sorted: ArrayList<Match>): ComputedStyle? {
+        if (pseudo != null && sorted.isEmpty()) return null
+        sorted.sort() // stable for declarations in the same rule
         // the parent's custom properties are shared unless this element declares its own (copying them per element was a hot spot)
         var custom: Map<String, String> = parent?.customProps ?: emptyMap()
         if (sorted.any { it.decl.prop.startsWith("--") }) {
@@ -469,14 +497,18 @@ class StyleEngine(var env: Env) {
         }
         // keywords
         val parentRaw = parent?.raw ?: emptyMap()
-        val it = longs.entries.iterator()
-        val resolved = LinkedHashMap<String, String>()
-        for ((k, v0) in longs) {
-            when (v0.trim().lowercase()) {
-                "inherit" -> parentRaw[k]?.let { resolved[k] = it }
-                "initial", "revert", "revert-layer" -> {}
-                "unset" -> if (k in StyleBuilder.INHERITED) {} else {}
-                else -> resolved[k] = v0
+        // The expansion map is private to this element. Resolve keywords in place so
+        // we do not allocate a second table and a second entry for every longhand.
+        val resolved = longs
+        val entries = resolved.entries.iterator()
+        while (entries.hasNext()) {
+            val entry = entries.next()
+            when (entry.value.trim().lowercase()) {
+                "inherit" -> {
+                    val value = parentRaw[entry.key]
+                    if (value != null) entry.setValue(value) else entries.remove()
+                }
+                "initial", "revert", "revert-layer", "unset" -> entries.remove()
             }
         }
         // inherit generic (untyped) inherited properties

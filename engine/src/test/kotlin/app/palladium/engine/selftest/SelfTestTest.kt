@@ -14,6 +14,8 @@ class FakeHost : SelfTestHost {
     val shots = ArrayList<String>()
     var failShots = false
     var heap = 100L
+    var url: String? = null
+    override fun currentUrl(): String? = url
     var failTap = false
     override fun uptimeMs() = now
     override fun wallClockMs() = 1_700_000_000_000L + now
@@ -150,6 +152,50 @@ class SelfTestRunnerTest {
         assertEquals(5, d.finished.single().scriptErrors)
     }
 
+    @Test fun conditionalBackRequiresAChangedUrlAfterATapInThisStep() {
+        val tap = SelfTestAction(0.25, "tap-selector", mapOf("selector" to "a"))
+        val back = SelfTestAction(0.75, "back", mapOf("onlyIfNavigated" to true))
+        val d = Driver(plan(step("Same", 1.0, actions = listOf(tap, back)),
+            step("Changed", 1.0, actions = listOf(tap, back, SelfTestAction(1.0, "tap-selector", tap.params))),
+            step("No tap", 1.0, actions = listOf(back))))
+        d.runner.start()
+        d.host.url = "https://example.org/redirected"
+        d.runner.onLoadFinished()
+        d.advance(1000)
+        assertFalse(d.host.calls.any { it.startsWith("back@") })
+        d.runner.onLoadFinished()
+        d.advance(250)
+        d.host.url = "https://example.org/result"
+        d.advance(750)
+        assertEquals(1, d.host.calls.count { it.startsWith("back@") })
+        d.host.url = "https://example.org/new-step"
+        d.runner.onLoadFinished()
+        d.advance(1000)
+        assertEquals(1, d.host.calls.count { it.startsWith("back@") })
+        assertTrue(d.finished.single().report.contains("skipped: no URL change confirmed after tap"))
+    }
+
+    @Test fun peakIncludesGuardAndTicksWhileEndHeapIsSeparate() {
+        val d = Driver(plan(step("NYT", 1.0), step("BBC", 1.0)))
+        d.runner.start()
+        d.runner.onLoadFinished()
+        repeat(SelfTestRunner.MAX_STEP_LINES) { d.runner.onLogLine("console: busy") }
+        d.runner.onLogLine("22:18:40.083 memory: heap 492/512 MB (heap over 80%), caches dropped, now heap 273/512 MB")
+        d.host.heap = 398
+        d.advance(1000)
+        d.host.heap = 410
+        d.advance(250)
+        d.runner.onLoadFinished()
+        d.runner.onLogLine("console: memory: heap 500/512 MB")
+        d.host.heap = 233
+        d.advance(1000)
+        val result = d.finished.single()
+        assertEquals(492L, result.maxHeapMb)
+        assertTrue(result.report.contains("peak MB"))
+        assertTrue(result.report.contains("used 398 of max 512 MB\nhighest observed java heap: 492 MB"))
+        assertTrue(result.report.contains("used 233 of max 512 MB\nhighest observed java heap: 410 MB"))
+    }
+
     @Test fun reportHasTheNumbersTheLinesAndTheHeader() {
         val d = Driver(plan(step("One", 2.0, check = "The photo must be visible")))
         d.runner.start()
@@ -169,7 +215,7 @@ class SelfTestRunnerTest {
         assertTrue(r.contains("desktop mode: off"))
         val table = r.lines().first { it.startsWith("1  One") }
         assertTrue(Regex("1\\s+One\\s+loaded\\s+900\\s+400\\s+3\\s+12/340ms\\s+100/512\\s+150\\s+5").containsMatchIn(table), table)
-        assertTrue(r.contains("1/1 steps loaded, 3 script errors, max heap used 100 MB, 5 flagged lines"))
+        assertTrue(r.contains("1/1 steps loaded, 3 script errors, max heap used 480 MB, 5 flagged lines"))
         assertTrue(r.contains("check: The photo must be visible"))
         assertTrue(r.contains("java heap at the end of the wait: used 100 of max 512 MB"))
         assertTrue(r.contains("out-of-memory reports from the engine: 1"))
@@ -418,15 +464,18 @@ class ShippedPlanTest {
         val labels = p.steps.map { it.label }
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))
         assertTrue(labels[6].startsWith("MDN") && labels.subList(7, 11).all { it.startsWith("Google") })
-        // the media steps (a plain video, an audio clip, a video in an article) follow the Google steps; the iframe steps close the plan: the reCAPTCHA demo taps the checkbox inside its frame (`iframe >>> element`), the YouTube embed taps its play button
-        assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "media: YouTube embed with a referrer"), labels.subList(11, 15))
+        // Both YouTube controls open the same embed URL directly. Only step 15 sends a referrer.
+        assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "YouTube: direct with test referrer"), labels.subList(11, 15))
         assertEquals("https://example.org/", p.steps[14].referrer)
-        assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "iframes: YouTube embed"), labels.drop(15))
+        assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "YouTube: direct without referrer"), labels.drop(15))
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
         assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
         assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
         val yt = p.steps.last()
+        assertNull(yt.referrer)
+        assertEquals(p.steps[14].url, yt.url)
+        assertEquals(p.steps[14].actions.single().selectors(), yt.actions.single().selectors())
         assertEquals("tap-selector", yt.actions.single().kind); assertTrue(yt.actions.single().selectors().first().contains("ytp-large-play-button")); assertTrue(yt.shotsAtSec.size >= 3)
         val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
         assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
@@ -438,6 +487,7 @@ class ShippedPlanTest {
         assertEquals("cat", typing.actions.first().str("text"))
         val results = p.steps.first { it.url == "https://www.google.com/search?q=cat" }
         assertEquals(listOf("tap-selector", "back"), results.actions.map { it.kind })
+        assertEquals(true, results.actions.last().params["onlyIfNavigated"])
         assertTrue(p.steps.all { it.check?.isNotBlank() == true })
         assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })
     }

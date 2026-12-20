@@ -28,6 +28,7 @@ class IframeTest {
         override fun log(msg: String) { synchronized(logs) { logs.add(msg) } }
     }
     private val pages = ConcurrentHashMap<String, String>()
+    private val referers = ConcurrentHashMap<String, String>()
     private val headers = ConcurrentHashMap<String, Map<String, String>>()
     private lateinit var server: HttpServer
     private lateinit var other: HttpServer
@@ -40,6 +41,7 @@ class IframeTest {
     private fun serve(s: HttpServer) {
         s.executor = java.util.concurrent.Executors.newCachedThreadPool()
         s.createContext("/") { ex ->
+            referers[ex.requestURI.path] = ex.requestHeaders.getFirst("Referer").orEmpty()
             val b = (pages[ex.requestURI.path] ?: "<title>${ex.requestURI.path.removePrefix("/")}</title>").toByteArray()
             ex.responseHeaders.add("Content-Type", if (ex.requestURI.path.endsWith(".js")) "text/javascript" else "text/html")
             headers[ex.requestURI.path]?.forEach { (k, v) -> ex.responseHeaders.add(k, v) }
@@ -92,6 +94,22 @@ class IframeTest {
         val inner = frame(p)
         val r = eval(inner, "try { window.parent.mainSecret } catch (e) { out = e.name }")
         assertEquals("SecurityError", r)
+    }
+
+    @Test fun iframeReferrerPolicyAppliesToRequestAndDocument() {
+        pages["/embed"] = """<!doctype html><body>
+            <iframe src="$cross/default"></iframe>
+            <iframe src="$cross/private" referrerpolicy="no-referrer"></iframe>
+            <iframe src="/local" referrerpolicy="ORIGIN"></iframe>
+            <iframe src="/fallback" referrerpolicy="invalid"></iframe>"""
+        for (path in listOf("/default", "/private", "/local", "/fallback")) pages[path] = "<!doctype html><body><script>1</script>"
+        val p = open("/embed")
+        val expected = listOf("/default" to "$base/", "/private" to "", "/local" to "$base/", "/fallback" to "$base/embed")
+        for ((i, pair) in expected.withIndex()) {
+            val (path, ref) = pair
+            assertEquals(ref, referers[path], "request for $path")
+            assertEquals(ref, eval(frame(p, i), "out = document.referrer"), "document in $path")
+        }
     }
 
     @Test fun postMessageRoundTripWithOriginAndSource() {

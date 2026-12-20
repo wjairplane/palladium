@@ -10,6 +10,25 @@ class UrlCookieTest {
         assertEquals("https://a.test/dir/y.js", UrlUtil.resolve("https://a.test/dir/x", "y.js"))
     }
 
+    @Test fun cookiePathRequiresALiteralBoundary() {
+        val jar = CookieJar()
+        val base = "https://example.test"
+        jar.set("$base/", "a=1; Path=/account")
+        jar.set("$base/", "b=2; Path=/account//")
+        assertNull(jar.header("$base/account%2Fsettings"))
+        assertNull(jar.header("$base/accounts"))
+        assertEquals("a=1", jar.header("$base/account/settings"))
+        assertEquals("b=2; a=1", jar.header("$base/account//settings"))
+    }
+
+    @Test fun defaultCookiePathKeepsEncodedSeparators() {
+        val jar = CookieJar()
+        val base = "https://example.test"
+        jar.set("$base/a%2Fb/start", "item=1")
+        assertNull(jar.header("$base/a/b/next"))
+        assertEquals("item=1", jar.header("$base/a%2Fb/next"))
+    }
+
     @Test fun persistReceivesIndependentSnapshot() {
         val jar = CookieJar()
         var got: List<app.palladium.engine.net.Cookie>? = null
