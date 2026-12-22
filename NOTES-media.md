@@ -158,3 +158,7 @@ servers. Tail prefetch can start then. Read-ahead requests the remaining 768 KiB
 and subsequent blocks stay at 1 MiB. This adds one request for full playback of a longer file. The metadata
 preload budget is unchanged. HttpRangeSourceTest checks request order and byte integrity locally. Actual
 startup times and stalls still need measuring on the phone.
+
+## S24 preview 98fb4b3, December 22
+
+Both sample videos played. From play to first frame, MP4 took 4.60 s and WebM 8.65 s. Both started inside the original wait. Network conditions varied between runs. The YouTube playback step skipped the tap because the visible control failed the new hit check. The December 21 run hit a 72 by 72 div with a button action at the center. Count a skipped tap as untested playback.

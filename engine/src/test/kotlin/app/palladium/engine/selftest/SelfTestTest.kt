@@ -1,5 +1,7 @@
 package app.palladium.engine.selftest
 
+import app.palladium.engine.css.CssParser
+import app.palladium.engine.layout.Pipeline
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -477,6 +479,16 @@ class ShippedPlanTest {
         assertEquals(p.steps[14].url, yt.url)
         assertEquals(p.steps[14].actions.single().selectors(), yt.actions.single().selectors())
         assertEquals("tap-selector", yt.actions.single().kind); assertTrue(yt.actions.single().selectors().first().contains("ytp-large-play-button")); assertTrue(yt.shotsAtSec.size >= 3)
+        // The mobile controls are a sibling of the video player. A tap must target Play itself.
+        val overlay = Pipeline.layoutHtml("""<!doctype html><button aria-label="Play" id="outside"></button>
+            <div id="movie_player"></div><div id="player-controls">
+              <button id="share" aria-label="Share"></button><button id="en" aria-label="Play"><div></div></button>
+              <div role="button" id="ko" aria-label="재생"></div>
+              <div class="ytPlayerControlsPlayPauseButtonHost"><button id="other" aria-label="Lire"></button></div>
+            </div>""", 411.0).doc
+        val play = yt.actions.single().selectors().flatMap { CssParser.parseSelectorList(it) }
+        val matches = overlay.documentElement!!.deepDescendants().filter { el -> play.any { it.matches(el) } }
+        assertEquals(listOf("en", "ko", "other"), matches.map { it.getAttribute("id").orEmpty() }.toList())
         val captcha = p.steps.first { it.label.startsWith("iframes: reCAPTCHA") }
         assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
         assertEquals("iframe[title*=reCAPTCHA] >>> #recaptcha-anchor", captcha.actions.single().selectors().first())

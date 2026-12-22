@@ -266,3 +266,7 @@ Phone self-test step 19 loads an in-memory document at `about:selftest-memory`. 
 The fixture renders 600 article cards with mixed classes and inline margins. Four alternating compact and regular layouts must produce repeatable heights before the title and status strip read `Memory v1: 600 articles, 4 passes`. The initial and final paints may add layout work. Treat a missing marker as incomplete, even if the navigation succeeded.
 
 Compare the same device, viewport, settings and fixture version across runs. Record peak sampled heap, end heap, cache drops, load time, and allocation and GC metrics where the profiler emits them. Heap readings include the whole process and the prior page's retirement. The peak can miss short spikes. This isolates repeatable DOM and CSS work from live ads and network variability. Keep step 4 for actual NYT behavior.
+
+### First S24 offline baseline, 2026-12-22
+
+Build 98fb4b3 completed v1 at 411 CSS px. Both screenshots and the title confirmed 600 articles and four passes. The log showed 250 ms overall with 105 ms in four forced layouts, 97 MB observed peak and 88 MB at the end. No load profile was emitted for this fast step. Use these figures as a single-run baseline only.
