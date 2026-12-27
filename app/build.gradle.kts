@@ -16,6 +16,9 @@ android {
         // debug and preview builds show the Debug group in Settings (self-test, diagnostics log, profiler); release hides it
         buildConfigField("boolean", "DEV_TOOLS", "true")
         buildConfigField("String", "GIT_COMMIT", "\"${(System.getenv("GITHUB_SHA") ?: "local").take(7)}\"")
+        val buildNumber = providers.environmentVariable("GITHUB_RUN_NUMBER").orNull
+            ?.takeIf { number -> number.all { it in '0'..'9' } }.orEmpty()
+        buildConfigField("String", "BUILD_NUMBER", "\"$buildNumber\"")
     }
     buildFeatures { buildConfig = true }
     // Release signing comes from the environment (or gradle properties of the same names), only when all three are present; without them
