@@ -481,8 +481,8 @@ class VM(val realm: Realm) {
                 Op.JUMP_NOT_UNDEF -> { val t = code[pc++]; if (f.stack[f.sp - 1] !== Undefined) pc = t }
                 Op.JUMP_NULLISH -> { val t = code[pc++]; if (JS.isNullish(f.stack[--f.sp])) pc = t }
 
-                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a + b else { f.pc = pc; Ops.add(a, b) } }
-                Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a - b else { f.pc = pc; Ops.arith(op, a, b) } }
+                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) Dbl.arithmetic(a + b) else { f.pc = pc; Ops.add(a, b) } }
+                Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) Dbl.arithmetic(a - b) else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.MUL -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a * b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.DIV -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a / b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.SEQ -> { val b = f.stack[--f.sp]; f.stack[f.sp - 1] = JS.strictEquals(f.stack[f.sp - 1], b) }
@@ -499,8 +499,8 @@ class VM(val realm: Realm) {
                 Op.POS -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumber(a) } }
                 Op.NOT -> f.stack[f.sp - 1] = !JS.toBoolean(f.stack[f.sp - 1])
                 Op.TYPEOF -> f.stack[f.sp - 1] = JS.typeOf(f.stack[f.sp - 1])
-                Op.INC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a + 1 else { f.pc = pc; unarySlow(Op.INC, a) } }
-                Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a - 1 else { f.pc = pc; unarySlow(Op.DEC, a) } }
+                Op.INC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) Dbl.arithmetic(a + 1) else { f.pc = pc; unarySlow(Op.INC, a) } }
+                Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) Dbl.arithmetic(a - 1) else { f.pc = pc; unarySlow(Op.DEC, a) } }
                 Op.TO_NUMERIC -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumeric(a) } }
 
                 Op.OBJECT -> f.push(JSObject(realm.objectProto, realm.emptyShape))
@@ -674,8 +674,8 @@ class VM(val realm: Realm) {
             Op.SHL_I -> Dbl.of(JS.toInt32(a) shl (i and 31))
             Op.SHR_I -> Dbl.of(JS.toInt32(a) shr (i and 31))
             Op.USHR_I -> { val r = (JS.toInt32(a).toLong() and 0xFFFFFFFFL) ushr (i and 31); if (r <= 1023L) Dbl.of(r.toInt()) else r.toDouble() }
-            Op.ADD_I -> a + i
-            Op.SUB_I -> a - i
+            Op.ADD_I -> Dbl.arithmetic(a + i)
+            Op.SUB_I -> Dbl.arithmetic(a - i)
             else -> Ops.arith(Op.MOD, a, Dbl.of(i))
         } else when (op) {
             Op.BAND_I -> Ops.arith(Op.BAND, a, Dbl.of(i)); Op.BOR_I -> Ops.arith(Op.BOR, a, Dbl.of(i)); Op.BXOR_I -> Ops.arith(Op.BXOR, a, Dbl.of(i))

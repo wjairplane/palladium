@@ -34,10 +34,20 @@ class HttpRangeSource private constructor(
 
     // Only the first range blocks open(). Split the first MiB so extraction and tail prefetch
     // can start early, while keeping subsequent ranges aligned and the metadata preload budget intact.
-    private fun blockAt(pos: Long) = if (pos < HEAD) 0L else 1 + pos / BLOCK
+    // Fixed once the opening 206 tells us the length. Split a large last block so reading
+    // an index near EOF does not have to wait for a full MiB of unrelated media bytes.
+    private var tailStart = Long.MAX_VALUE
+    private var tailIndex = Long.MAX_VALUE - 1
+    private fun blockAt(pos: Long) = when {
+        pos < HEAD -> 0L
+        pos >= tailStart -> tailIndex
+        else -> 1 + pos / BLOCK
+    }
     private fun startOf(idx: Long) = when (idx) {
         0L -> 0L
         1L -> HEAD
+        tailIndex -> tailStart
+        tailIndex + 1 -> size
         else -> (idx - 1) * BLOCK
     }
 
@@ -51,14 +61,18 @@ class HttpRangeSource private constructor(
             val me = Thread.currentThread(); readers.add(me)
             val t0 = System.nanoTime()
             val r = try { http.fetch(request(start, startOf(idx + 1) - 1)) } finally { readers.remove(me) }
-            fetchMs += (System.nanoTime() - t0) / 1_000_000
-            requests++
+            val elapsed = (System.nanoTime() - t0) / 1_000_000
+            synchronized(blocks) {
+                fetchMs += elapsed
+                requests++
+                if (r.status == 206 || r.status == 200) bytesFetched += r.body.size
+                if (r.status == 206) maxEnd = maxOf(maxEnd, start + r.body.size)
+            }
             when (r.status) {
                 206 -> {
                     val total = r.header("content-range")?.substringAfter('/', "")?.trim()?.toLongOrNull()
                     if (total != null) size = total
                     if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
-                    bytesFetched += r.body.size; maxEnd = maxOf(maxEnd, start + r.body.size)
                     // the server may send a different length than asked: keep what came, as a block when it is whole
                     synchronized(blocks) { blocks[idx] = r.body }
                     return r.body.isNotEmpty()
@@ -66,7 +80,6 @@ class HttpRangeSource private constructor(
                 200 -> {
                     if (r.body.size > WHOLE_MAX) throw java.io.IOException("the server ignores Range and the file is large")
                     size = r.body.size.toLong(); if (contentType.isEmpty()) contentType = r.header("content-type") ?: ""
-                    bytesFetched += r.body.size
                     synchronized(blocks) {
                         whole = true
                         var i = 0L
@@ -99,12 +112,19 @@ class HttpRangeSource private constructor(
 
     override fun describe(): String = "$requests range requests, ${bytesFetched / 1024} KB, ${fetchMs} ms in the network"
 
-    /** A file whose index sits at the end (MP4 `moov`): its last block is fetched at once, in parallel with the start, so the extractor's first seek there is a cache hit. */
-    fun prefetchTail() {
+    private fun prefetchTail() {
         val sz = size
-        if (sz <= BLOCK * 2 || closed) return
-        val idx = blockAt(sz - 1)
-        Thread({ try { fetch(idx) } catch (e: Exception) {} }, "palladium-media-tail").also { it.isDaemon = true; it.start() }
+        if (whole || sz <= BLOCK * 2 || closed) return
+        val last = blockAt(sz - 1)
+        if (sz - startOf(last) > 2 * TAIL) {
+            tailIndex = last + 1
+            tailStart = sz - TAIL
+        }
+        warmBlock(blockAt(sz - 1), "tail")
+    }
+
+    private fun warmBlock(idx: Long, label: String) {
+        Thread({ try { fetch(idx) } catch (e: Exception) {} }, "palladium-media-$label").also { it.isDaemon = true; it.start() }
     }
 
     override fun cached(): List<LongArray> {
@@ -123,6 +143,10 @@ class HttpRangeSource private constructor(
         synchronized(this) {
             if (worker != null) return
             worker = Thread({ readAhead() }, "palladium-media-fetch").also { it.isDaemon = true; it.start() }
+            // On playback the extractor can need multiple MiB before its first decoded frame.
+            // Overlap the next range with the rest of the first MiB. Metadata-only loads
+            // request just one MiB. Per-block locks let the sequential reader join this fetch.
+            if (!whole && pos == 0L && bytes >= 2 * BLOCK && size > 2 * BLOCK) warmBlock(2L, "startup")
         }
     }
 
@@ -148,6 +172,7 @@ class HttpRangeSource private constructor(
     }
 
     companion object {
+        private const val TAIL = 128L * 1024
         private const val HEAD = 256L * 1024
         const val BLOCK = 1024L * 1024
         const val MAX_BLOCKS = 24

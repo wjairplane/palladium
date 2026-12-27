@@ -13,7 +13,7 @@ class HttpRangeSourceTest {
     private val mib = 1024 * 1024
     private val file = ByteArray(2 * mib + 321) { (it xor (it shr 18)).toByte() }
 
-    private fun verifyBytes(source: HttpRangeSource) {
+    private fun verifyBytes(source: HttpRangeSource, file: ByteArray = this.file) {
         val out = ByteArray(file.size)
         var p = 0
         while (p < out.size) {
@@ -46,6 +46,57 @@ class HttpRangeSourceTest {
             verifyBytes(source)
             assertEquals(listOf("bytes=262144-1048575", "bytes=1048576-2097151"), ranges.drop(2))
         } finally { source.close() }
+    }
+
+    @Test fun endIndexIsAvailableWithoutFetchingTheWholeLastBlock() {
+        val data = ByteArray(3 * mib) { (it xor (it shr 18)).toByte() }
+        val http = HttpClient()
+        val ranges = CopyOnWriteArrayList<String>()
+        val tailStart = data.size - 128 * 1024
+        http.replay = { req ->
+            val range = req.headers.getValue("Range")
+            ranges.add(range)
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            val end = range.substringAfter('-').toInt()
+            Response(req.url, 206, mapOf("Content-Range" to listOf("bytes $start-$end/${data.size}")), data.copyOfRange(start, end + 1))
+        }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            val out = ByteArray(1)
+            assertEquals(1, source.read(data.lastIndex.toLong(), out, 0, 1))
+            assertEquals(data.last(), out[0])
+            assertEquals(listOf("bytes=0-262143", "bytes=$tailStart-${data.lastIndex}"), ranges.toList())
+            verifyBytes(source, data)
+            assertEquals(data.size.toLong(), source.bytesFetched)
+            assertEquals("bytes=${2 * mib}-${tailStart - 1}", ranges.last())
+        } finally { source.close() }
+    }
+
+    @Test fun playbackPipelinesTheSecondMiBWhileTheFirstIsPending() {
+        val http = HttpClient()
+        val pending = CountDownLatch(2)
+        val resume = CountDownLatch(1)
+        val ranges = CopyOnWriteArrayList<String>()
+        http.replay = { req ->
+            val range = req.headers.getValue("Range")
+            ranges.add(range)
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            val end = minOf(range.substringAfter('-').toInt(), file.lastIndex)
+            if (start == mib / 4 || start == mib) {
+                pending.countDown()
+                resume.await(10, TimeUnit.SECONDS)
+            }
+            Response(req.url, 206, mapOf("Content-Range" to listOf("bytes $start-$end/${file.size}")), file.copyOfRange(start, end + 1))
+        }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            source.prefetch(0, file.size.toLong())
+            assertTrue(pending.await(5, TimeUnit.SECONDS))
+            resume.countDown()
+            verifyBytes(source)
+            assertEquals(4, ranges.size)
+            assertEquals(file.size.toLong(), source.bytesFetched)
+        } finally { resume.countDown(); source.close() }
     }
 
     @Test fun wholeFileFallbackRetainsBothSidesOfSplit() {
