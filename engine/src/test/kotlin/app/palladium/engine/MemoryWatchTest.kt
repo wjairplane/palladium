@@ -37,7 +37,10 @@ class MemoryWatchTest {
     @Test fun overEightyPercentDropsCachesWithoutAnyLayout() {
         Memory.maxOverrideMb = 512; Memory.usedOverrideMb = 420   // 82%: over the soft limit, under the stop limit
         assertTrue(Memory.watchOnce())
-        assertTrue(logs.any { it.startsWith("memory: heap 420/512 MB (heap over 80%), caches dropped") }, logs.toString())
+        assertTrue(logs.any {
+            it.startsWith("memory: heap 420/512 MB (heap over 80%), caches dropped, now heap 420/512 MB") &&
+                Regex("\\(cache drop \\d+ ms, GC \\d+ ms\\)$").containsMatchIn(it)
+        }, logs.toString())
         assertTrue(tab!!.scriptsBusy, "the page's scripts must go on below 85%")
     }
 

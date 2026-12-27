@@ -122,13 +122,18 @@ object Memory {
         val now = System.currentTimeMillis()
         synchronized(this) { if (now - lastRelief < MIN_GAP_MS || collecting.get()) return false; lastRelief = now }
         val before = heap()
+        val start = System.nanoTime()
         for (p in pages) p.dropCaches()
-        collect()
+        val gcStart = System.nanoTime()
+        val collected = collect()
+        val cacheMs = (gcStart - start) / 1_000_000
+        val gc = if (collected) "GC ${(System.nanoTime() - gcStart) / 1_000_000} ms" else "GC already running"
+        val timings = " (cache drop $cacheMs ms, $gc)"
         note()
         if (underPressure()) {
-            page.platform.log("memory: $before ($trigger), after dropping caches and collecting ${heap()}: this page's scripts are stopped")
+            page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}: this page's scripts are stopped$timings")
             for (p in pages) { p.stopScripts(); p.dropCaches() }
-        } else page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}")
+        } else page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}$timings")
         lastRelief = System.currentTimeMillis()   // the cooldown counts from the end of the relief, not its start
         lastBlocking = blockingGcs()
         return true

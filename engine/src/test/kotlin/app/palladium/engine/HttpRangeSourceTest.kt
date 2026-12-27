@@ -99,6 +99,70 @@ class HttpRangeSourceTest {
         } finally { resume.countDown(); source.close() }
     }
 
+    @Test fun playbackKeepsTwoRangesInFlightAfterStartupAndTailReads() {
+        val size = 8 * mib
+        val tail = size - 128 * 1024
+        val http = HttpClient()
+        val firstRanges = CountDownLatch(2)
+        val resumeFirst = CountDownLatch(1)
+        val laterRanges = CountDownLatch(2)
+        val resume = CountDownLatch(1)
+        val starts = CopyOnWriteArrayList<Int>()
+        http.replay = { req ->
+            val range = req.headers.getValue("Range")
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            val end = minOf(range.substringAfter('-').toInt(), size - 1)
+            starts.add(start)
+            if (start == mib / 4 || start == mib) {
+                firstRanges.countDown()
+                resumeFirst.await(10, TimeUnit.SECONDS)
+            }
+            if (start == 2 * mib || start == 3 * mib) {
+                laterRanges.countDown()
+                resume.await(10, TimeUnit.SECONDS)
+            }
+            Response(req.url, 206, mapOf("Content-Range" to listOf("bytes $start-$end/$size")), ByteArray(end - start + 1) { (start / mib).toByte() })
+        }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            val out = ByteArray(1)
+            source.prefetch(0, size.toLong())
+            assertTrue(firstRanges.await(5, TimeUnit.SECONDS))
+            assertEquals(1, source.read(tail.toLong(), out, 0, 1))
+            assertEquals(7, out[0].toInt())
+            resumeFirst.countDown()
+            assertTrue(laterRanges.await(5, TimeUnit.SECONDS))
+            assertEquals(setOf(0, mib / 4, mib, 2 * mib, 3 * mib, tail), starts.toSet())
+            resume.countDown()
+            assertEquals(1, source.read((3 * mib).toLong(), out, 0, 1))
+            assertEquals(3, out[0].toInt())
+            assertEquals(1, starts.count { it == 3 * mib })
+        } finally { resumeFirst.countDown(); resume.countDown(); source.close() }
+    }
+
+    @Test fun playbackAdvancesReadAheadWhenConsumptionReachesTheWindowEnd() {
+        val size = 32 * mib
+        val http = HttpClient()
+        val outsideWindow = CountDownLatch(1)
+        val starts = CopyOnWriteArrayList<Int>()
+        http.replay = { req ->
+            val range = req.headers.getValue("Range")
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            val end = minOf(range.substringAfter('-').toInt(), size - 1)
+            starts.add(start)
+            if (start == 6 * mib) outsideWindow.countDown()
+            Response(req.url, 206, mapOf("Content-Range" to listOf("bytes $start-$end/$size")), ByteArray(end - start + 1))
+        }
+        val source = HttpRangeSource.open(http, url, null)
+        try {
+            val out = ByteArray(1)
+            source.prefetch(0, 6L * mib)
+            assertEquals(1, source.read((4 * mib).toLong(), out, 0, 1))
+            assertTrue(outsideWindow.await(5, TimeUnit.SECONDS))
+            assertEquals(1, starts.count { it == 4 * mib })
+        } finally { source.close() }
+    }
+
     @Test fun wholeFileFallbackRetainsBothSidesOfSplit() {
         val http = HttpClient()
         http.replay = { req -> Response(req.url, 200, emptyMap(), file) }

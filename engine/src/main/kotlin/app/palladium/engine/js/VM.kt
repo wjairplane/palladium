@@ -135,6 +135,8 @@ class VM(val realm: Realm) {
     init { JsSampler.register(this) }
     private companion object {
         const val POOL_REGS = 72; const val POOL_DEPTH = 256
+        const val POOL_BUFFER_LIMIT = 256
+        const val POOL_SCRUB_INTERVAL_NS = 100_000_000L
         /** How many script-to-script calls may be open at once without a Java call each (their frames live on the heap, a few hundred bytes apiece): V8 reaches about 10,000 for a plain recursive function on its default stack, so a page tuned to it (a promise polyfill resolving synchronously through hundreds of `then`s) must not run out here first. Past it a call goes through [run] like a call from native code and the [MAX_RUN_DEPTH] limit takes over. */
         const val MAX_INLINE = 10400
     }
@@ -144,7 +146,11 @@ class VM(val realm: Realm) {
     private val MAX_RUN_DEPTH = 4000
     private var ticks = 0
     /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
-    private fun tick() { if ((++ticks and 0x3FF) == 0) realm.checkInterrupt() }
+    private fun tick() {
+        if ((++ticks and 0x3FF) != 0) return
+        if (poolsDirty && System.nanoTime() - lastPoolScrub >= POOL_SCRUB_INTERVAL_NS) scrubPools()
+        realm.checkInterrupt()
+    }
     private val scopeTemplates = java.util.IdentityHashMap<ScopeInfo, Array<Any?>>()
     var stepBudget: Long = Long.MAX_VALUE
     var interruptCheck: (() -> Boolean)? = null
@@ -190,12 +196,14 @@ class VM(val realm: Realm) {
      * returns normally (not after a throw, and never a generator's, an async function's or a constructor's: those live on).
      */
     private val freeFrames = arrayOfNulls<Frame>(POOL_REGS); private val freeCount = IntArray(POOL_REGS)
+    private var poolsDirty = false
+    private var lastPoolScrub = System.nanoTime()
     private fun release(f: Frame) {
         val n = f.regs.size
-        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 256) return
-        // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
+        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > POOL_BUFFER_LIMIT) return
+        // Registers must read undefined again. Inactive operand and argument slots are cleared in batches.
         java.util.Arrays.fill(f.regs, Undefined)
-        // the argument buffer keeps its stale entries too (every call overwrites the first argc of them): [scrubPools] clears them when a task ends
+        if (f.argBuf.size > POOL_BUFFER_LIMIT) f.argBuf = NO_ARGS
         f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.scope = null; f.caller = null; f.fn = null
         // rarely set: test before writing
         if (f.newTarget !== Undefined) f.newTarget = Undefined
@@ -208,14 +216,17 @@ class VM(val realm: Realm) {
         if (f.isConstruct) f.isConstruct = false
         if (f.scopeDepth != 0) f.scopeDepth = 0
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
+        poolsDirty = true
     }
     /**
-     * Clears the stale operand-stack entries of the pooled frames. [release] leaves them (they are never read before the frame is reused), but
-     * a pooled frame can wait a long time, and what it still points to (React's reconciler leaves fibers there) keeps whole detached trees alive.
-     * The page's script runner calls this when a task ends.
+     * Inactive frames can keep large objects alive through stale operands or arguments. Sweep the pool at interrupt checkpoints
+     * during long tasks and when a task ends. Active frames and the buffers they still use are outside the pool.
      */
     fun scrubPools() {
+        if (!poolsDirty) return
         for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); java.util.Arrays.fill(f.argBuf, null); f = f.next } }
+        poolsDirty = false
+        lastPoolScrub = System.nanoTime()
     }
     private fun takeFrame(fn: Closure): Frame {
         val n = fn.code.nRegs
