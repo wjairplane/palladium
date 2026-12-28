@@ -137,9 +137,18 @@ class MainActivity : Activity(), TabListener {
         val t = current ?: return
         if (t.private) { toast("The self-test can't run in a private tab"); return }
         val plan = SelfTestPlan.parse(SelfTestFiles.readPlan(this))
-        val problem = plan.fallbackReason?.let { "\n\nPlan problem: $it. The built-in baseline will run." } ?: ""
+        val note = plan.buildNote.substringBefore("EARLIER NOTES OF THIS PLAN:").trim()
+        val message = buildString {
+            append("Plan: ${plan.name}")
+            if (plan.version.isNotEmpty()) append(" (version ${plan.version})")
+            if (BuildConfig.BUILD_NUMBER.isNotEmpty()) append("\nBuild #${BuildConfig.BUILD_NUMBER}")
+            append("\n${plan.steps.size} steps")
+            if (note.isNotEmpty()) append("\n\n$note")
+            append("\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.")
+            plan.fallbackReason?.let { append("\n\nPlan problem: $it. The built-in baseline will run.") }
+        }
         AlertDialog.Builder(this).setTitle("Run the self-test?")
-            .setMessage("Plan: ${plan.name}\n${plan.buildNote}\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.$problem")
+            .setMessage(message)
             .setPositiveButton("Start") { _, _ -> runSelfTest(t, plan, false) }
             .setNegativeButton("Cancel", null).show()
     }

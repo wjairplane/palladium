@@ -168,7 +168,8 @@ class SelfTestController(
 
     private fun meta(): List<String> {
         val rt = Runtime.getRuntime()
-        return listOf(
+        return listOfNotNull(
+            BuildConfig.BUILD_NUMBER.takeIf { it.isNotEmpty() }?.let { "build number: $it" },
             "desktop mode: " + (if (store.desktopMode) "on" else "off") + " (as the user has it)",
             "JavaScript before the run: " + (if (previousJs) "on" else "off") + " (on for the run, restored at the end)",
             "profile slow loads: " + (if (store.profiler) "on" else "off (no profile: lines)"),

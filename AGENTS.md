@@ -35,9 +35,9 @@ Palladium is an Android web browser with its **own engine written from scratch i
 
 ## Self-test (how device results come back)
 
-The app has a built-in self-test: ⋮ → Settings → Debug → Self-test (preview builds only). It walks the steps in `app/src/main/assets/selftest/plan.json` (18 steps: Wikipedia, BBC, timeanddate, NYT, MDN, four Google steps, samplelib media, YouTube, Cloudflare at www.w3.org, reCAPTCHA, YouTube embed) and writes a zip with `report.txt` and screenshots, which the developer sends back.
+The app has a built-in self-test: ⋮ → Settings → Debug → Self-test (preview builds only). It walks `app/src/main/assets/selftest/plan.json` and writes a zip with `report.txt` and screenshots, which the developer sends back. The current 20 steps cover browsing, navigation, media playback, iframe controls and two runs of the offline memory fixture.
 
-- Each build that needs a device check bumps the plan `version` (date + letter, e.g. `2026-12-16a`) and prepends a new paragraph to `buildNote` ("... build (version): what changed. CHECK: ...", followed by "EARLIER NOTES OF THIS PLAN: " and the old note). Step `check` texts say what to look for.
+- Before building each preview, including UI-only previews, update the embedded self-test plan. Bump its `version` (date + letter, e.g. `2026-12-28b`), prepend the build changes and checks to `buildNote`, then retain the old note after "EARLIER NOTES OF THIS PLAN: ". Keep the baseline steps and their order comparable. Update the relevant step `check` text with expected results and regressions to look for, and add targeted automated actions or screenshots where the runner supports them. Record any checks that need human review in the embedded plan.
 - `report.txt`: a SUMMARY table (load ms, scripts ms, JS errors, GCs, heap), then per step the check text, actions, `action: final page: <url> | title: <title>`, flagged lines, the `load:`/`profile:` lines, then the full log (`net:` lines for Google, YouTube and Cloudflare hosts with cookie **names** only, `media:`, `workers:`, `js error` lines).
 - The emulator in a cloud container (API 30, see `NOTES-emulator.md`) can run the self-test too; any agent may start it any time without asking.
 

@@ -473,6 +473,14 @@ class ShippedPlanTest {
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
         assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
+        val webm = p.steps.first { it.label.startsWith("media: sample WebM") }
+        for (video in listOf(mp4, webm)) {
+            val tap = video.actions.single()
+            assertEquals(3.0, tap.atSec)
+            val shots = SelfTestTimeline.of(video).events.filter { it.kind == SelfTestTimeline.Kind.SHOT }.map { it.atMs }
+            assertEquals(listOf(3_000L, 4_000L, 5_000L, 6_000L, 7_000L, 8_000L, 9_000L), shots.take(7))
+            assertTrue(tap.atSec + checkNotNull(tap.shotAfterSec) !in video.shotsAtSec)
+        }
         assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
         val yt = p.steps[17]
         assertNull(yt.referrer)
@@ -493,8 +501,12 @@ class ShippedPlanTest {
         assertEquals("https://www.google.com/recaptcha/api2/demo", captcha.url)
         assertEquals("iframe[title*=reCAPTCHA] >>> #recaptcha-anchor", captcha.actions.single().selectors().first())
         assertTrue(yt.url.startsWith("https://www.youtube.com/embed/"))
-        assertEquals(19, p.steps.size)
-        assertEquals(MemoryFixture.URL, p.steps.last().url)
+        assertEquals(20, p.steps.size)
+        val fixtures = p.steps.filter { it.url == MemoryFixture.URL }
+        assertEquals(p.steps.takeLast(2), fixtures)
+        assertEquals(listOf("Memory: offline article list", "Memory: offline article list (repeat)"), fixtures.map { it.label })
+        assertEquals(fixtures.first().waitSec, fixtures.last().waitSec)
+        assertEquals(fixtures.first().shotsAtSec, fixtures.last().shotsAtSec)
         val typing = p.steps.first { it.label.startsWith("Google: type") }
         assertEquals(listOf("type", "key"), typing.actions.map { it.kind })
         assertEquals("textarea[name=q]", typing.actions.first().selectors().single())
