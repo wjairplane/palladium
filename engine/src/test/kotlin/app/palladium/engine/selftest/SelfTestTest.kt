@@ -457,7 +457,11 @@ class ShippedPlanTest {
         val nyt = p.steps.first { it.url.contains("nytimes") }
         assertEquals(120.0, nyt.waitSec)
         assertEquals(listOf(0.0, 30.0, 60.0, 120.0), nyt.shotsAtSec)
-        assertEquals(1, p.steps.count { it.url == "https://en.wikipedia.org/wiki/Cat" && it.group == "this build" })
+        val wikipedia = p.steps.filter { it.url == "https://en.wikipedia.org/wiki/Cat" }
+        assertEquals(listOf("baseline", "this build"), wikipedia.map { it.group })
+        for (visit in wikipedia) {
+            assertEquals(listOf(6.0, 10.0), visit.shotsAtSec)
+        }
         val mdn = p.steps.first { it.url.contains("mozilla") }
         assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
         // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
@@ -520,6 +524,7 @@ class ShippedPlanTest {
         assertEquals("cat", typing.actions.first().str("text"))
         val results = p.steps.first { it.url == "https://www.google.com/search?q=cat" }
         assertEquals(listOf("tap-selector", "back"), results.actions.map { it.kind })
+        assertEquals(listOf(6.0, 14.0, 20.0), results.shotsAtSec.filter { it <= results.actions.first().atSec })
         assertEquals(true, results.actions.last().params["onlyIfNavigated"])
         assertTrue(p.steps.all { it.check?.isNotBlank() == true })
         assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })

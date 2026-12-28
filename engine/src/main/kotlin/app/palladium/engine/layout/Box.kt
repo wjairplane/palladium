@@ -133,6 +133,9 @@ abstract class Box(val style: ComputedStyle, val node: Node?) {
 
 /** Block container / formatting context box. */
 open class BlockBox(style: ComputedStyle, node: Node?, var kind: Kind = Kind.BLOCK) : Box(style, node) {
+    internal val isFlowButton get() = (kind == Kind.BLOCK || kind == Kind.FLOW_ROOT) && element?.isHtml("button") == true
+    internal var buttonContentOffset = 0.0
+    override val childOffsetY get() = contentY + buttonContentOffset
     var inlineLevel = false
     override val isInlineLevel get() = inlineLevel
     /** True when children are all inline-level and laid out as lines. */
@@ -225,12 +228,14 @@ class BlockMemo(val cbW: Double, val fixedW: Long, val fixedH: Long, val shrink:
         return g[0] == b.w && g[1] == b.h && g[2] == b.mt && g[3] == b.mr && g[4] == b.mb && g[5] == b.ml && g[6] == b.pt && g[7] == b.pr && g[8] == b.pb && g[9] == b.pl &&
             g[10] == b.bt && g[11] == b.br && g[12] == b.bb && g[13] == b.bl && g[14] == b.relX && g[15] == b.relY && g[16] == b.padExtraTop && g[17] == b.scrollW && g[18] == b.scrollH &&
             g[19] == (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0) &&
-            g[20].toRawBits() == (b.baselineOffset ?: Double.NaN).toRawBits() && g[21].toRawBits() == (b.lastBaselineOffset ?: Double.NaN).toRawBits()
+            g[20].toRawBits() == (b.baselineOffset ?: Double.NaN).toRawBits() && g[21].toRawBits() == (b.lastBaselineOffset ?: Double.NaN).toRawBits() &&
+            g[22] == b.buttonContentOffset
     }
     companion object {
         fun bits(d: Double?) = if (d == null) 0x7ff8dead00000000L else d.toRawBits()
         fun of(b: BlockBox, cbW: Double, fixedW: Double?, fixedH: Double?, shrink: Boolean, naturalH: Double = if (fixedH == null) b.h else Double.NaN) = BlockMemo(cbW, bits(fixedW), bits(fixedH), shrink, doubleArrayOf(
             b.w, b.h, b.mt, b.mr, b.mb, b.ml, b.pt, b.pr, b.pb, b.pl, b.bt, b.br, b.bb, b.bl, b.relX, b.relY, b.padExtraTop, b.scrollW, b.scrollH,
-            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN), naturalH)
+            (if (b.autoML) 1.0 else 0.0) + (if (b.autoMR) 2.0 else 0.0) + (if (b.autoMT) 4.0 else 0.0) + (if (b.autoMB) 8.0 else 0.0), b.baselineOffset ?: Double.NaN, b.lastBaselineOffset ?: Double.NaN,
+            b.buttonContentOffset), naturalH)
     }
 }

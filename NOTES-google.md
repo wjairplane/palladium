@@ -23,7 +23,7 @@ Default UA `Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, l
 
 ## Remaining gaps
 - Results page never seen from here (429 captcha for this IP); `ping` attributes are ignored (privacy; Chrome sends them); `/url?q=` redirects are ordinary navigations and should work.
-- Button content is not vertically centred in a stretched `<button>` (Chromium centres it): the search magnifier sits at the top of its 48 px button.
+- Flow-button content now centres vertically inside a stretched button, including the 48 px search control. A local layout and hit-test regression covers the SVG position. Verify the magnifier on the S24 results page.
 - Autocomplete dropdown was not exercised end to end after the Range fix (no live typing of suggestions in the harness).
 - The Android editor path (`MainActivity.startEditing`) was changed but could not be compiled or run here (no Android SDK, no emulator); review it on a device.
 - Selection is not modelled (`getSelection()` has no range unless a script adds one); Range works within one container for delete/extract/clone.

@@ -33,7 +33,7 @@ internal fun LayoutEngine.flexIntrinsic(box: BlockBox, min: Boolean): Double {
     } else items.maxOf { if (min) outerMin(it) else outerMax(it) }
 }
 
-internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, fixedContentH: Double?): Double {
+internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, explicitH: Double?, minH: Double, maxH: Double?): Double {
     val s = box.style
     val rtl = s.direction == "rtl"
     val dir = s.flexDirection
@@ -42,6 +42,8 @@ internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, fixedConte
     if (horizontal && rtl) reverse = !reverse
     val wrap = s.flexWrap != "nowrap"
     val wrapReverse = s.flexWrap == "wrap-reverse"
+    fun clampHeight(h: Double) = max(0.0, max(minH, min(h, maxH ?: Double.POSITIVE_INFINITY)))
+    val fixedContentH = explicitH?.let { clampHeight(it) }
     val mainGap = if (horizontal) s.columnGap.resolve(contentW) else s.rowGap.resolve(fixedContentH ?: 0.0)
     val crossGap = if (horizontal) s.rowGap.resolve(fixedContentH ?: 0.0) else s.columnGap.resolve(contentW)
     val containerMain: Double? = if (horizontal) contentW else fixedContentH
@@ -193,12 +195,12 @@ internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, fixedConte
         }
         line.cross = line.items.maxOf { it.cross + it.crossMargin0 + it.crossMargin1 }
     }
-    // single-line container with definite cross: line cross = container cross
-    if (!wrap && containerCross != null) lines[0].cross = containerCross
     // multi-line: align-content
     val totalCrossGaps = crossGap * (lines.size - 1)
-    var linesCross = lines.sumOf { it.cross } + totalCrossGaps
-    val crossSize = containerCross ?: linesCross
+    val linesCross = lines.sumOf { it.cross } + totalCrossGaps
+    val crossSize = containerCross ?: clampHeight(linesCross)
+    // Single-line containers align items against the used cross size, including min/max-height.
+    if (!wrap) lines[0].cross = crossSize
     if (wrap && lines.size >= 1) {
         val free = crossSize - linesCross
         val ac = if (s.alignContent == "normal") "stretch" else s.alignContent
@@ -309,7 +311,7 @@ internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, fixedConte
     (firstItem?.box as? BlockBox)?.baselineOffset?.let { box.baselineOffset = it + firstItem.box.y + box.contentY }
     box.lastBaselineOffset = box.baselineOffset
     val resultMain = mainSize
-    return if (horizontal) (fixedContentH ?: linesCross.let { lines.sumOf { l -> l.cross } + totalCrossGaps }) else (fixedContentH ?: resultMain)
+    return if (horizontal) crossSize else (fixedContentH ?: resultMain)
 }
 
 private fun LayoutEngine.outerMinMain(b: Box, horizontal: Boolean): Double = if (horizontal) minContent(b) + b.pl + b.pr + b.bl + b.br else b.h

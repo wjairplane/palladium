@@ -81,7 +81,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     private fun establishesBfc(b: BlockBox): Boolean {
         val s = b.style
         return b.parent == null || b.isFloat || b.isOutOfFlow || b.inlineLevel || s.clipsOverflow || b.kind != Kind.BLOCK && b.kind != Kind.FLOW_ROOT && b.kind != Kind.TABLE_ROW && b.kind != Kind.TABLE_ROW_GROUP ||
-            b.kind == Kind.FLOW_ROOT || s.display == "flow-root" || (b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } || s.contain.contains("layout") || s.contain.contains("paint") || s.contain == "strict" || s.contain == "content" ||
+            b.kind == Kind.FLOW_ROOT || b.isFlowButton || s.display == "flow-root" || (b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } || s.contain.contains("layout") || s.contain.contains("paint") || s.contain == "strict" || s.contain == "content" ||
             (b.element != null && b.element?.parent === b.element?.document) || s.columnCount != null || s.columnWidth !is Len.Auto
     }
 
@@ -154,7 +154,8 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
 
     /** True if [layoutBlockNow] uses a forced height ([fixedH]) only for the box's own height, not for laying out its children (flex and grid boxes pass it on; a table ignores it). */
     private fun heightOnlyOwn(b: BlockBox) = when (b.kind) {
-        Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.RUBY -> true
+        Kind.BLOCK, Kind.FLOW_ROOT -> !b.isFlowButton
+        Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.RUBY -> true
         else -> false
     }
     /** What [layoutBlockNow] ends with when the content is already laid out: the border box takes the forced height (never below its padding and borders), or the height the content gave when none is forced. */
@@ -208,6 +209,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         nBlocks++
         blockHook?.invoke(box)
         val s = box.style
+        box.buttonContentOffset = 0.0
         resolveBox(box, cbW)
         when (box.kind) {
             Kind.TABLE -> {
@@ -279,10 +281,13 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val explicitH: Double? = if (fixedH != null) borderToContentH(box, fixedH) else
             if (hSpec is Len.Auto || hSpec is Len.Keyword || (hSpec.hasPct && !percentHeightResolvable(box))) null
             else (hSpec.resolve(percentBaseHeight(box))).let { if (s.borderBoxSizing) it - (box.pt + box.pb + box.bt + box.bb) else it }
+        val vPad = box.pt + box.pb + box.bt + box.bb
+        val minH = s.minHeight.let { m -> if (m is Len.Auto || m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) 0.0 else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
+        val maxH = s.maxHeight?.let { m -> if (m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) null else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
         // ---- content
         var contentH = 0.0
         when (box.kind) {
-            Kind.FLEX -> contentH = layoutFlex(box, contentW, explicitH)
+            Kind.FLEX -> contentH = layoutFlex(box, contentW, explicitH, if (fixedH == null) minH else 0.0, if (fixedH == null) maxH else null)
             Kind.GRID -> contentH = layoutGrid(box, contentW, explicitH)
             Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.TABLE_COLUMN, Kind.RUBY, Kind.TABLE -> {
                 contentH = if (box.inlineContent) layoutInlineContent(box, contentW, myBfc, myBfcX, myBfcY, ownBfc)
@@ -299,14 +304,18 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (explicitH == null && s.aspectRatio != null && s.width !is Len.Auto) ch = max(ch, contentW / s.aspectRatio!!)
         else if (explicitH == null && s.aspectRatio != null && contentH == 0.0) ch = contentW / s.aspectRatio!!
         // min/max height
-        val vPad = box.pt + box.pb + box.bt + box.bb
-        val minH = s.minHeight.let { m -> if (m is Len.Auto || m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) 0.0 else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
-        val maxH = s.maxHeight?.let { m -> if (m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) null else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
         if (fixedH == null) { if (maxH != null && ch > maxH) ch = maxH; if (ch < minH) ch = minH }
         ch = max(0.0, ch)
         bh = ch + vPad
         box.h = bh
-        box.scrollH = contentH + vPad
+        if (box.isFlowButton) {
+            // Flow buttons center their contents within the content box. Insets on positioned
+            // descendants still resolve against their normal containing block.
+            box.buttonContentOffset = max(0.0, ch - max(contentH, myBfc.bottom())) / 2
+            box.baselineOffset = box.baselineOffset?.plus(box.buttonContentOffset)
+            box.lastBaselineOffset = box.lastBaselineOffset?.plus(box.buttonContentOffset)
+        }
+        box.scrollH = contentH + vPad + box.buttonContentOffset
         box.scrollW = max(contentW, box.scrollW)
 
         // ---- positioned descendants whose containing block is this box
