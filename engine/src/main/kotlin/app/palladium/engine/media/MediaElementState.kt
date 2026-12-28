@@ -69,6 +69,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
     var hasVideo: Boolean? = null; private set
 
     private var player: MediaPlayer? = null
+    private var metadataPreload: ByteSource? = null
     private var generation = 0
     private var pos = 0.0
     private var seekTarget = 0.0
@@ -162,14 +163,14 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
             if (c.type != null && c.type.isNotBlank() && env.support.canPlayType(c.type).isEmpty()) { sourceFailed(c, "type ${c.type} not supported"); candidateIndex++; continue }
             if (url.isEmpty()) { sourceFailed(c, "empty url"); candidateIndex++; continue }
             currentSrc = url
-            val metadataOnly = preload != "auto" && !autoplay && paused
+            val metadataOnly = !force && preload != "auto" && !autoplay && paused
             if (!force && preload == "none" && paused && !autoplay) {
                 // nothing is fetched until play() (or load()): the element idles with its source chosen
                 networkState = NETWORK_IDLE; fire("suspend"); deferred = true; return
             }
             deferred = false
             env.log("media: $label open ${shortUrl(url)} (${if (owner.isVideo) "video" else "audio"})")
-            env.open(url, metadataOnly) { r -> synchronized(this) { if (generation == g && !released) opened(g, r, c) else (r.source as? PlayerSource.Progressive)?.bytes?.close() } }
+            env.open(url, metadataOnly) { r -> synchronized(this) { if (generation == g && !released) opened(g, r, c, metadataOnly) else (r.source as? PlayerSource.Progressive)?.bytes?.close() } }
             return
         }
         // out of candidates
@@ -193,7 +194,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         if (!attemptedSrcAttr) fire("error", c.token)
     }
 
-    private fun opened(g: Int, r: OpenResult, c: SourceRef) {
+    private fun opened(g: Int, r: OpenResult, c: SourceRef, metadataOnly: Boolean) {
         val s = r.source
         if (s == null) {
             env.log("media: $label open failed: ${r.error}")
@@ -203,10 +204,18 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         env.playerChanged(this, true)
         val p = try { env.platform.create(s, ListenerOf(g), label) } catch (e: Throwable) { env.log("media: $label player failed: $e"); sourceFailed(c, "no player: ${e.message}"); candidateIndex++; env.playerChanged(this, false); tryCandidate(g); return }
         player = p
+        if (metadataOnly && s is PlayerSource.Progressive) metadataPreload = s.bytes
         (s as? PlayerSource.Stream)?.let { st -> (st.source as? MseMediaSource)?.let { ms -> mse = ms; ms.playheadSec = { currentTime }; ms.addListener(mseListener) } }
         p.setVolume(if (muted) 0.0 else volume); p.setRate(playbackRate)
-        if (!paused) p.play()
+        if (!paused) startPlayback()
         ensureTicking()
+    }
+
+    private fun startPlayback() {
+        val p = player ?: return
+        metadataPreload?.prefetch(0, PLAYBACK_PREFETCH_BYTES)
+        metadataPreload = null
+        p.play()
     }
 
     /** Forwards one player's callbacks, ignoring those of a player the element has given up. */
@@ -352,7 +361,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
             autoplayPending = false
             playedFrom = currentTime
             fire("play")
-            player?.play()
+            startPlayback()
             if (readyState >= HAVE_FUTURE_DATA && !starved) { fire("playing"); env.post { w.resolve() } } else { fire("waiting"); waiters.add(w) }
             ensureTicking()
         } else {
@@ -427,7 +436,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
         val silent = muted || volume == 0.0 || hasAudio == false
         if (!silent && !env.userActivated()) { env.log("media: $label autoplay blocked (sound without a user gesture)"); return }
         paused = false; playedFrom = currentTimeUnlocked()
-        fire("play"); player?.play(); fire("playing")
+        fire("play"); startPlayback(); fire("playing")
     }
 
     private fun checkProgress() {
@@ -478,6 +487,7 @@ class MediaElementState(val env: MediaEnv, val owner: MediaOwner, val label: Str
     private fun dropPlayer(why: String) {
         val p = player ?: return
         player = null
+        metadataPreload = null
         mse?.removeListener(mseListener); mse = null
         val s = p.stats
         env.log("media: $label release ($why) | ${shortUrl(currentSrc)} | codec ${s.codec.ifEmpty { "?" }} | decoder ${s.decoder.ifEmpty { "?" }} | first frame ${if (s.firstFrameMs >= 0) "${s.firstFrameMs} ms" else "never"} | play to first frame ${if (haveFrame) playToFrame else "never"} | decoded ${s.decoded} | stalls ${s.stalls} | dropped ${s.dropped}" + s.io().let { if (it.isEmpty()) "" else " | $it" })

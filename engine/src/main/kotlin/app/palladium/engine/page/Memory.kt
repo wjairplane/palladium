@@ -25,7 +25,7 @@ object Memory {
     private const val MIN_GAP_MS = 5_000L
     /** No explicit collection starts within this long of the end of the previous one (leaving a page, a relief). */
     @JvmField @Volatile var gcCooldownMs = 3_000L
-    /** Between two reliefs started by the watcher or a layout: if the last one did not help, the next may come sooner than [MIN_GAP_MS] only when nothing was freed. */
+    /** The next relief may start [MIN_GAP_MS] after this one ends. */
     @Volatile private var lastRelief = 0L
 
     /** Tests only: what [usedMb]/[maxMb] answer instead of the runtime's figures. */
@@ -46,8 +46,8 @@ object Memory {
     fun note() { val u = usedMb(); if (u < low) low = u }
     /** "heap 193/512 MB, low 150 MB since the last load" for the `load:` line; starts the next interval. */
     fun loadHeap(): String { note(); val l = low; low = Long.MAX_VALUE; return "${heap()}, low $l MB since the last load" }
-    fun underPressure(): Boolean = usedMb() > maxMb() * PRESSURE
-    private fun overSoft(): Boolean = usedMb() > maxMb() * SOFT
+    fun underPressure(): Boolean = above(PRESSURE)
+    private fun above(fraction: Double): Boolean = usedMb() > maxMb() * fraction
 
     /** Heap in use (MB) above which leaving a page asks for a collection. */
     @JvmField @Volatile var collectAfterRetireMb = 96L
@@ -59,40 +59,53 @@ object Memory {
      */
     fun collectAfterRetire() {
         if (usedMb() < collectAfterRetireMb) return
-        if (collect(gcCooldownMs)) collections++
-        note()
+        if (!cleanupRunning.compareAndSet(false, true)) return
+        try {
+            if (System.currentTimeMillis() - lastGcEnd < gcCooldownMs || usedMb() < collectAfterRetireMb) return
+            collect()
+            lastBlocking = blockingGcs()
+            collections++
+        } finally {
+            note()
+            cleanupRunning.set(false)
+        }
     }
 
     /** Explicit collections asked for by the engine so far (tests and the log: leaving a page asks for one at most). */
     @JvmField @Volatile var explicitGcs = 0
     @Volatile private var lastGcEnd = 0L
-    private val collecting = java.util.concurrent.atomic.AtomicBoolean()
+    private val cleanupRunning = java.util.concurrent.atomic.AtomicBoolean()
     /**
-     * The only place that calls `System.gc()`. One at a time and not within [cooldownMs] of the end of the last one: on ART an explicit
+     * The only place that calls `System.gc()`. The caller owns [cleanupRunning]: on ART an explicit
      * collection is a blocking one (about 350 ms at 300 MB) and a page with ten frames used to ask for one per frame, twice (57 blocking GCs,
-     * 19 s). The runtime's blocking-GC counter is read again afterwards, so [watchOnce] doesn't take the engine's own collection for trouble.
+     * 19 s). Callers update the blocking-GC baseline afterwards so [watchOnce] doesn't react to the engine's own collection.
      */
-    private fun collect(cooldownMs: Long = 0L): Boolean {
-        if (cooldownMs > 0 && System.currentTimeMillis() - lastGcEnd < cooldownMs) return false
-        if (!collecting.compareAndSet(false, true)) return false
-        try { explicitGcs++; System.gc() } finally { lastBlocking = blockingGcs(); lastGcEnd = System.currentTimeMillis(); collecting.set(false) }
-        return true
+    private fun collect(): Long {
+        explicitGcs++
+        val start = System.nanoTime()
+        try {
+            System.gc()
+            return (System.nanoTime() - start) / 1_000_000
+        } finally {
+            lastGcEnd = System.currentTimeMillis()
+        }
     }
 
     /** Caches that belong to no page: the compiled scripts and the text-pieces cache shared by all pages. */
     fun dropShared() { Intern.clear(); CompiledScripts.clear(); app.palladium.engine.paint.SvgCache.clear(); app.palladium.engine.layout.TextUtil.clearCache() }
 
     /**
-     * Called after a layout of [page]. Returns without doing anything below [SOFT] (and at most once per 5 s). Above it: [relieve].
+     * Called after a layout of [page]. Above [SOFT], tries a relief.
      */
     fun check(page: Page) {
         note()
-        if (!overSoft()) return
-        relieveNow(page, "heap over ${(SOFT * 100).toInt()}%")
+        if (above(SOFT)) relieveNow(page, softTrigger, SOFT, "layout", listOf(page))
     }
 
+    private val softTrigger = "heap over ${(SOFT * 100).toInt()}%"
+    private fun runtimeGcs(): LongArray? = try { Profiler.gcStats() } catch (_: Throwable) { null }
     /** Blocking collections the runtime has done so far, or -1 where it doesn't say (the app wires ART's counter through [Profiler.gcStats]). */
-    private fun blockingGcs(): Long = try { Profiler.gcStats()?.takeIf { it.size >= 4 }?.get(2) ?: -1L } catch (_: Throwable) { -1L }
+    private fun blockingGcs(): Long = runtimeGcs()?.getOrNull(2) ?: -1L
     @Volatile private var lastBlocking = -1L
 
     /**
@@ -102,41 +115,65 @@ object Memory {
      */
     internal fun watchOnce(): Boolean {
         note()
+        if (cleanupRunning.get()) return false
         val bg = blockingGcs()
-        val struggling = bg >= 0 && lastBlocking >= 0 && bg > lastBlocking && usedMb() > maxMb() * BLOCKING_GC_FROM
+        val struggling = bg >= 0 && lastBlocking >= 0 && bg > lastBlocking && above(BLOCKING_GC_FROM)
         lastBlocking = bg
-        val trigger = when { overSoft() -> "heap over ${(SOFT * 100).toInt()}%"; struggling -> "a blocking GC at ${usedMb()} MB"; else -> return false }
+        val soft = above(SOFT)
+        if (!soft && !struggling) return false
         val pages = pagesInUse()
         if (pages.isEmpty()) return false
-        return relieveNow(pages.first(), trigger, pages)
+        val trigger = if (soft) softTrigger else "a blocking GC at ${usedMb()} MB"
+        val floor = if (struggling) BLOCKING_GC_FROM else SOFT
+        return relieveNow(pages.first(), trigger, floor, "watcher", pages)
     }
 
     /** The pages of every registered tab that are shown or loading. */
     private fun pagesInUse(): List<Page> = victims.mapNotNull { it.get() }.flatMap { try { it.pagesInUse() } catch (_: Throwable) { emptyList() } }.distinct()
 
     /**
-     * Drops the caches of [pages] and the shared ones and collects; if the heap is still over [PRESSURE] the pages' scripts are the likely
-     * cause (they keep growing while the page itself is bounded), so they stop and the pages stay as they are. At most once per 5 s.
+     * Drops rebuildable caches and collects only if the runtime hasn't freed enough memory in the meantime.
+     * If the heap is still over [PRESSURE] the pages' scripts are the likely
+     * cause (they keep growing while the page itself is bounded), so they stop and the pages stay as they are.
      */
-    private fun relieveNow(page: Page, trigger: String, pages: List<Page> = listOf(page)): Boolean {
-        val now = System.currentTimeMillis()
-        synchronized(this) { if (now - lastRelief < MIN_GAP_MS || collecting.get()) return false; lastRelief = now }
-        val before = heap()
-        val start = System.nanoTime()
-        for (p in pages) p.dropCaches()
-        val gcStart = System.nanoTime()
-        val collected = collect()
-        val cacheMs = (gcStart - start) / 1_000_000
-        val gc = if (collected) "GC ${(System.nanoTime() - gcStart) / 1_000_000} ms" else "GC already running"
-        val timings = " (cache drop $cacheMs ms, $gc)"
-        note()
-        if (underPressure()) {
-            page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}: this page's scripts are stopped$timings")
-            for (p in pages) { p.stopScripts(); p.dropCaches() }
-        } else page.platform.log("memory: $before ($trigger), caches dropped, now ${heap()}$timings")
-        lastRelief = System.currentTimeMillis()   // the cooldown counts from the end of the relief, not its start
-        lastBlocking = blockingGcs()
-        return true
+    private fun relieveNow(page: Page, trigger: String, floor: Double, source: String, pages: List<Page>): Boolean {
+        if (System.currentTimeMillis() - lastRelief < MIN_GAP_MS || !cleanupRunning.compareAndSet(false, true)) return false
+        try {
+            // A natural collection can finish while the pages are enumerated or their caches are being dropped.
+            if (System.currentTimeMillis() - lastRelief < MIN_GAP_MS || !above(floor)) return false
+            val before = heap()
+            val statsBefore = runtimeGcs()
+            val start = System.nanoTime()
+            lastRelief = System.currentTimeMillis()
+            for (p in pages) p.dropCaches()
+            val cacheMs = (System.nanoTime() - start) / 1_000_000
+            val gcMs = if (above(floor)) collect() else null
+            val statsAfter = runtimeGcs()
+            lastBlocking = statsAfter?.getOrNull(2) ?: -1L
+            note()
+            val stillFull = gcMs != null && underPressure()
+            val after = heap()
+            if (stillFull) {
+                for (p in pages) { p.stopScripts(); p.dropCaches() }
+            }
+            val gc = if (gcMs != null) "GC $gcMs ms" else "GC skipped, heap recovered"
+            val timings = " (cache drop $cacheMs ms, $gc, $source${gcDelta(statsBefore, statsAfter)})"
+            val stopped = if (stillFull) ": this page's scripts are stopped" else ""
+            page.platform.log("memory: $before ($trigger), caches dropped, now $after$stopped$timings")
+            // A cache-only relief must be allowed to escalate promptly if fresh allocations fill the heap again.
+            lastRelief = if (gcMs != null) System.currentTimeMillis() else 0L
+            return true
+        } finally {
+            cleanupRunning.set(false)
+        }
+    }
+
+    /** Process-wide runtime counters span cache dropping and the collection call. They don't measure UI pauses. */
+    private fun gcDelta(before: LongArray?, after: LongArray?): String {
+        if (before == null || after == null || before.size < 2 || after.size < 2) return ""
+        val total = ", runtime GC ${after[0] - before[0]}/${after[1] - before[1]} ms"
+        if (before.size < 4 || after.size < 4) return total
+        return "$total, blocking GC ${after[2] - before[2]}/${after[3] - before[3]} ms"
     }
 
     /** Tests only: the watcher thread looks at nothing (a test calls [watchOnce] itself). */

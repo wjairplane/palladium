@@ -22,7 +22,9 @@ class MediaStateTest {
         val logs = ArrayList<String>()
         var activated = false
         var opens = ArrayList<String>()
+        val metadataOnlyOpens = ArrayList<Boolean>()
         var openResult: (String) -> OpenResult = { OpenResult(PlayerSource.Progressive(NullBytes, "video/mp4")) }
+        var dispatchOpen: (() -> Unit) -> Unit = { it() }
         var repaints = 0
         override fun now() = clock
         override fun post(task: () -> Unit) { tasks.add(task) }
@@ -32,7 +34,11 @@ class MediaStateTest {
         override fun repaint() { repaints++ }
         override fun userActivated() = activated
         override fun resolve(url: String) = if (url.startsWith("http")) url else "https://example.test/$url"
-        override fun open(url: String, preloadMetadataOnly: Boolean, done: (OpenResult) -> Unit) { opens.add(url); done(openResult(url)) }
+        override fun open(url: String, preloadMetadataOnly: Boolean, done: (OpenResult) -> Unit) {
+            opens.add(url)
+            metadataOnlyOpens.add(preloadMetadataOnly)
+            dispatchOpen { done(openResult(url)) }
+        }
         override fun mediaSourceFor(url: String): MseMediaSource? = null
         override fun playerChanged(s: MediaElementState, active: Boolean) {}
         fun run() { var guard = 0; while (tasks.isNotEmpty() && guard++ < 1000) tasks.removeAt(0)() }
@@ -250,7 +256,35 @@ class MediaStateTest {
         val s = state(Owner(hashMapOf("src" to "a.mp4", "preload" to "none"))); s.load(); env.run()
         assertTrue(env.opens.isEmpty()); assertEquals(MediaElementState.NETWORK_IDLE, s.networkState); assertEquals(listOf("loadstart", "suspend"), env.take())
         s.play(PlayWaiter({}, { _, _ -> })); env.run()
-        assertEquals(1, env.opens.size)
+        assertEquals(listOf(false), env.metadataOnlyOpens)
+    }
+
+    @Test fun playingPromotesMetadataPreloadWhetherOrNotTheOpenHasFinished() {
+        for (stillOpening in listOf(false, true)) {
+            val env = Env(FakeMediaPlatform())
+            env.activated = true
+            var completeOpen: (() -> Unit)? = null
+            if (stillOpening) env.dispatchOpen = { completeOpen = it }
+            val prefetches = ArrayList<Pair<Long, Long>>()
+            val bytes = object : ByteSource by NullBytes {
+                override fun prefetch(pos: Long, bytes: Long) { prefetches.add(pos to bytes) }
+            }
+            env.openResult = { OpenResult(PlayerSource.Progressive(bytes, "video/mp4")) }
+            val s = MediaElementState(env, Owner(hashMapOf("src" to "a.mp4", "preload" to "metadata")), "#1")
+            val waiter = PlayWaiter({}, { _, _ -> })
+            s.load(); env.run()
+            assertEquals(listOf(true), env.metadataOnlyOpens)
+            assertTrue(prefetches.isEmpty())
+
+            s.play(waiter); env.run()
+            completeOpen?.invoke()
+            assertEquals(listOf(0L to PLAYBACK_PREFETCH_BYTES), prefetches)
+            assertTrue(env.fake.players.single().playing)
+
+            s.pause(); s.play(waiter); env.run()
+            assertEquals(1, prefetches.size)
+            assertEquals(1, env.opens.size)
+        }
     }
 
     @Test fun loadAgainAbortsAndEmptiesAndRestarts() {

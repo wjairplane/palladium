@@ -91,14 +91,15 @@ internal class StoreSource(private val track: TrackBuffer, override val format: 
 }
 
 /** MediaExtractor's view of the engine's [ByteSource]; a read that has to wait for the network says so, so the player can stop its clock. */
-internal class BytesDataSource(private val src: ByteSource, private val onBlock: (Boolean) -> Unit) : MediaDataSource() {
+internal class BytesDataSource(private val src: ByteSource, private val beforeWait: () -> Unit, private val afterWait: (Long, Long) -> Unit) : MediaDataSource() {
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         if (size == 0) return 0
         val cached = src.cached().any { position >= it[0] && position < it[1] }
-        if (!cached) onBlock(true)
+        val startedAt = if (cached) 0L else SystemClock.elapsedRealtime()
+        if (!cached) beforeWait()
         try { val n = src.read(position, buffer, offset, size); return if (n <= 0) -1 else n }
         catch (e: IOException) { return -1 }
-        finally { if (!cached) onBlock(false) }
+        finally { if (!cached) afterWait(position, SystemClock.elapsedRealtime() - startedAt) }
     }
     override fun getSize(): Long = src.size
     override fun close() {}
@@ -210,9 +211,9 @@ internal class CodecPlayer(
         var width = 0; var height = 0
         val s = source
         if (s is PlayerSource.Progressive) {
-            val blocked = { b: Boolean -> onBlocked(b) }
             val probe = MediaExtractor()
-            probe.setDataSource(BytesDataSource(s.bytes, blocked))
+            fun bytes() = BytesDataSource(s.bytes, ::beforeRangeWait, ::afterRangeWait)
+            probe.setDataSource(bytes())
             var vIdx = -1; var aIdx = -1
             for (i in 0 until probe.trackCount) {
                 val f = probe.getTrackFormat(i); val m = f.getString(MediaFormat.KEY_MIME) ?: continue
@@ -223,7 +224,7 @@ internal class CodecPlayer(
             if (vIdx < 0 && aIdx < 0) { probe.release(); fail(MediaErr.SRC_NOT_SUPPORTED, "no decoder on this device for the tracks of this file"); return false }
             var first = true
             fun make(idx: Int): SampleSource {
-                val ex = if (first) probe else MediaExtractor().also { it.setDataSource(BytesDataSource(s.bytes, blocked)) }
+                val ex = if (first) probe else MediaExtractor().also { it.setDataSource(bytes()) }
                 val ds = null
                 first = false
                 return ExtractorSource(ex, idx, ex.getTrackFormat(idx), ds)
@@ -259,13 +260,18 @@ internal class CodecPlayer(
     private fun fail(code: Int, msg: String) { log("media: $label cannot open: $msg"); listener.error(code, msg) }
 
     /** A read waits for the network (called on the player thread from inside the extractor). */
-    private var blockedAt = 0L
-    private fun onBlocked(b: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (b) blockedAt = now
-        if (ap == null && started) { if (b) { pausedPosUs = wall.stop() } else if (playing) { wall.start(pausedPosUs) } }
-        // a wait of more than a moment is a stall the page hears about: waiting, then playing again
-        if (!b && playing && started && blockedAt != 0L && now - blockedAt > 200) { listener.waiting(true); listener.waiting(false) }
+    private fun beforeRangeWait() {
+        if (ap == null && started) pausedPosUs = wall.stop()
+    }
+
+    private fun afterRangeWait(offset: Long, elapsedMs: Long) {
+        if (ap == null && started && playing) wall.start(pausedPosUs)
+        if (!playing || !started || elapsedMs <= 200) return
+        val queuedMs = ap?.let { audio -> runCatching { audio.unplayedFrames().coerceAtLeast(0) * 1000 / audio.rate }.getOrNull() }
+        val audio = queuedMs?.let { " | audio queued $it ms" } ?: ""
+        log("media: $label range read waited $elapsedMs ms | offset $offset | playback ${posUs / 1000} ms$audio")
+        // Keep the long range-read stall count comparable with earlier self-tests.
+        listener.waiting(true); listener.waiting(false)
     }
 
     // ------------------------------------------------------------------ the loop
@@ -336,22 +342,25 @@ internal class CodecPlayer(
             if (ready) { firstFrameSent = true; stats.firstFrameMs = SystemClock.elapsedRealtime() - stats.startedAtMs; listener.firstFrame(); did = true }
         }
         if (playing && !started && !seeking && !ended) {
-            val low = lowData()
-            if (starved && !low) { starved = false; listener.waiting(false); did = true }
+            if (starved && starvationReason() == null) { starved = false; listener.waiting(false); did = true }
             val primed = (v == null || v.shownFirst) && (a == null || a.unplayedFrames() >= a.rate / 10 || a.eosOut)
             if (!starved && primed) { startClock(); did = true }
         } else if (playing && started && !seeking && !ended) {
-            if (lowData()) { pauseClock(); starved = true; listener.waiting(true); did = true }
+            val starvation = starvationReason()
+            if (starvation != null) {
+                log("media: $label decoder data starvation | $starvation | playback ${posUs / 1000} ms")
+                pauseClock(); starved = true; listener.waiting(true); did = true
+            }
             else if (isFinished()) { ended = true; pausedPosUs = if (durationUs > 0) durationUs else clockUs(); pauseClock(); listener.ended(); did = true }
         }
         return did
     }
 
-    private fun lowData(): Boolean {
+    private fun starvationReason(): String? {
         val v = vp; val a = ap
-        if (v != null && v.noData && v.pendIdx < 0 && SystemClock.elapsedRealtime() - v.lastOutputMs > 300) return true
-        if (a != null && a.noData && a.unplayedFrames() < a.rate / 20 && !a.eosOut) return true
-        return false
+        if (v != null && v.noData && v.pendIdx < 0 && SystemClock.elapsedRealtime() - v.lastOutputMs > 300) return "video samples unavailable"
+        if (a != null && a.noData && !a.eosOut && a.unplayedFrames() < a.rate / 20) return "audio samples unavailable"
+        return null
     }
 
     private fun isFinished(): Boolean {
