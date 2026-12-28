@@ -456,7 +456,7 @@ class ShippedPlanTest {
         assertTrue(p.steps.any { it.group == "baseline" } && p.steps.any { it.group == "this build" })
         val nyt = p.steps.first { it.url.contains("nytimes") }
         assertEquals(120.0, nyt.waitSec)
-        assertEquals(listOf(0.0, 60.0, 120.0), nyt.shotsAtSec)
+        assertEquals(listOf(0.0, 30.0, 60.0, 120.0), nyt.shotsAtSec)
         assertEquals(1, p.steps.count { it.url == "https://en.wikipedia.org/wiki/Cat" && it.group == "this build" })
         val mdn = p.steps.first { it.url.contains("mozilla") }
         assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
@@ -470,6 +470,9 @@ class ShippedPlanTest {
         assertEquals(listOf("media: sample MP4 video", "media: sample WebM video", "media: sample MP3 audio", "YouTube: direct with test referrer"), labels.subList(11, 15))
         assertEquals("https://example.org/", p.steps[14].referrer)
         assertEquals(listOf("Cloudflare challenge: www.w3.org", "iframes: reCAPTCHA demo", "YouTube: direct without referrer"), labels.subList(15, 18))
+        val cloudflare = p.steps[15]
+        assertEquals(45.0, cloudflare.waitSec)
+        assertEquals(listOf(4.0, 6.0, 10.0, 20.0, 30.0, 45.0), cloudflare.shotsAtSec)
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
         assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
@@ -477,8 +480,12 @@ class ShippedPlanTest {
         for (video in listOf(mp4, webm)) {
             val tap = video.actions.single()
             assertEquals(3.0, tap.atSec)
+            assertEquals(35.0, video.waitSec)
             val shots = SelfTestTimeline.of(video).events.filter { it.kind == SelfTestTimeline.Kind.SHOT }.map { it.atMs }
-            assertEquals(listOf(3_000L, 4_000L, 5_000L, 6_000L, 7_000L, 8_000L, 9_000L), shots.take(7))
+            assertEquals(
+                listOf(3_000L, 4_000L, 5_000L, 6_000L, 7_000L, 8_000L, 9_000L, 10_000L, 11_000L, 14_000L, 22_000L, 28_000L, 35_000L),
+                shots
+            )
             assertTrue(tap.atSec + checkNotNull(tap.shotAfterSec) !in video.shotsAtSec)
         }
         assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
