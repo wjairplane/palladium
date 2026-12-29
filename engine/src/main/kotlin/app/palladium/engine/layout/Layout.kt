@@ -229,29 +229,30 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val availForAuto = cbW - box.ml - box.mr
         val isReplacedLike = false
         val widthSpec = s.width
-        fun contentToBorder(c: Double) = if (s.borderBoxSizing) c else c + extraH
-        fun borderToContent(b: Double) = if (s.borderBoxSizing) b - 0.0 else b - extraH
-        if (fixedW != null) bw = fixedW
-        else if (widthSpec is Len.Auto || widthSpec is Len.Keyword) {
-            val kw = (widthSpec as? Len.Keyword)?.name
-            bw = when {
-                kw == "min-content" -> minContent(box) + extraH
-                kw == "max-content" -> maxContent(box) + extraH
-                kw == "fit-content" -> min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
-                shrink || (box.isFloat || box.inlineLevel || (box.isOutOfFlow)) && kw != "stretch" -> min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
-                else -> availForAuto
+        fun resolveWidth(size: Len): Double? = when (size) {
+            Len.Auto -> null
+            is Len.Keyword -> when (size.name) {
+                "min-content" -> minContent(box) + extraH
+                "max-content" -> maxContent(box) + extraH
+                "fit-content" -> max(minContent(box) + extraH, min(availForAuto, maxContent(box) + extraH))
+                else -> null
             }
-            if (!(box.autoML || box.autoMR) && !shrink && kw == null && !box.isFloat && !box.inlineLevel && !box.isOutOfFlow) bw = availForAuto
-        } else {
-            val cw = widthSpec.resolve(cbW)
-            bw = if (s.borderBoxSizing) cw else cw + extraH
+            else -> size.resolve(cbW) + if (s.borderBoxSizing) 0.0 else extraH
         }
-        // min/max
-        val maxW = s.maxWidth?.let { mw -> if (mw is Len.Keyword) null else mw.resolve(cbW).let { if (s.borderBoxSizing) it else it + extraH } }
-        val minW = s.minWidth.let { mw -> if (mw is Len.Auto || mw is Len.Keyword) 0.0 else mw.resolve(cbW).let { if (s.borderBoxSizing) it else it + extraH } }
-        if (fixedW == null) {
+        if (fixedW != null) bw = fixedW
+        else {
+            val shrinkToFit = shrink || (box.isFloat || box.inlineLevel || box.isOutOfFlow) &&
+                (widthSpec as? Len.Keyword)?.name != "stretch"
+            bw = resolveWidth(widthSpec) ?: if (shrinkToFit) {
+                min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
+            } else availForAuto
+            val maxW = s.maxWidth?.let { resolveWidth(it) }
+            val minW = resolveWidth(s.minWidth) ?: 0.0
             if (maxW != null && bw > maxW) bw = maxW
             if (bw < minW) bw = minW
+            if (shrinkToFit || widthSpec is Len.Keyword || s.minWidth is Len.Keyword || s.maxWidth is Len.Keyword) {
+                resolveBox(box, cbW)
+            }
         }
         bw = max(bw, extraH)
         // auto margins / over-constrained

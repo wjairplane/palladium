@@ -46,4 +46,56 @@ class GridTest {
         val t = lay("<div style='display:grid;grid-template-columns:200px;grid-template-rows:100px;align-items:center;justify-items:center'><div id=a style='width:50px;height:20px'></div></div>")
         assertEquals(75.0, t.box("a").absX(), 0.01); assertEquals(40.0, t.box("a").absY(), 0.01)
     }
+
+    @Test fun nestedGridsWithSpanningItemsStayInsideTheViewport() {
+        val html = """
+            <style>
+              section { display:grid; justify-items:center }
+              #outer { display:grid; width:100%; max-width:calc(100% - 32px); margin:0 16px;
+                       grid-template-columns:repeat(12, 1fr); column-gap:8px }
+              #lead { display:grid; width:100%; max-width:calc(100% - 32px); min-width:fit-content;
+                      grid-template-columns:repeat(12, 1fr); column-gap:16px }
+              .full { grid-column:1 / -1 }
+              #image { display:block; width:100%; height:20px }
+              #media { margin:0 -16px }
+              #headline, #secondary { margin:0; font:20px/24px monospace }
+              @media (min-width:600px) {
+                #outer, #lead { grid-template-columns:repeat(24, 1fr); column-gap:16px }
+                #headline { grid-column:1 / span 8 }
+                #media { grid-column:9 / -1; margin:0 }
+              }
+            </style>
+            <section><div id=outer>
+              <article class=full><div id=lead>
+                <div id=media class=full><img id=image alt=""></div>
+                <h2 id=headline class=full>Morning headlines are available from the newsroom every morning</h2>
+              </div></article>
+              <h2 id=secondary class=full>Developments follow the evening announcement</h2>
+            </div></section>
+        """.trimIndent()
+        for (width in listOf(360.0, 410.0, 768.0)) {
+            val tree = lay(html, width)
+            for (id in listOf("outer", "lead")) {
+                assertEquals(16.0, tree.box(id).absX(), 0.01, "$id at viewport $width")
+                assertEquals(width - 32.0, tree.box(id).w, 0.01, "$id at viewport $width")
+            }
+            val media = tree.box("image")
+            assertEquals(if (width < 600.0) width else 16 * (width - 32.0 + 16) / 24 - 16, media.w, 0.01)
+            assertTrue(media.absX() + media.w <= width + 0.01, "image at viewport $width")
+            val headline = tree.box("headline") as BlockBox
+            assertTrue(headline.lines.size > 1, "headline at viewport $width")
+            assertTrue(headline.absX() + headline.w <= width - 16.0 + 0.01)
+        }
+    }
+
+    @Test fun intrinsicGridUsesTrackPlacementAndCountsEachGapOnce() {
+        val tree = lay("""
+            <div id=grid style="display:grid; width:min-content; grid-template-columns:40px 50px;
+                                grid-auto-columns:30px; column-gap:calc(10% + 5px)">
+              <div style="grid-column:1 / 3; width:80px"></div>
+              <div style="grid-column:3; width:20px"></div>
+            </div>
+        """.trimIndent())
+        assertEquals(130.0, tree.box("grid").w, 0.01)
+    }
 }

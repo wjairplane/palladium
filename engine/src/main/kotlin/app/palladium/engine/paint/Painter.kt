@@ -240,7 +240,8 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                 val url = UrlUtil.resolve(tree.doc.url, img.url)
                 val svg = host.svgImage(url)
                 val raster = if (svg == null) host.image(url) else null
-                val isz: Pair<Double, Double>? = when { svg != null -> svgSize(svg); raster != null -> g.imageSize(raster); else -> null }
+                val svgViewport = svg?.let(::svgFixedSize)
+                val isz: Pair<Double, Double>? = when { svg != null -> svgViewport ?: svgSize(svg); raster != null -> g.imageSize(raster); else -> null }
                 if (isz == null) { (tree.layout.res as? Resources)?.image(url); g.fillRect(-1e5, -1e5, 2e5, 2e5, 0); g.setMaskMode(false); return }
                 val (tw, th) = tileSize(layer, ow, oh, isz)
                 val tx = ox + layer.posX.resolve(ow - tw); val ty = oy + layer.posY.resolve(oh - th)
@@ -250,7 +251,7 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                     g.fillPath(outside, Paint.Solid(0))
                 }
                 tile(0.0, 0.0, b.w, b.h, tx, ty, tw, th, layer) { x, y ->
-                    if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th)
+                    if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th, imageViewport = svgViewport)
                     else g.drawImage(raster!!, 0.0, 0.0, isz.first, isz.second, x, y, tw, th)
                 }
             }
@@ -660,13 +661,14 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
                     val url = UrlUtil.resolve(tree.doc.url, img.url)
                     val svg = host.svgImage(url)
                     val handle = if (svg == null) host.image(url) else null
-                    val isz = if (svg != null) svgSize(svg) else handle?.let { g.imageSize(it) }
+                    val svgViewport = svg?.let(::svgFixedSize)
+                    val isz = if (svg != null) svgViewport ?: svgSize(svg) else handle?.let { g.imageSize(it) }
                     if (isz == null || (svg == null && handle == null)) { g.restore(); continue }
                     val (tw, th) = tileSize(layer, ow, oh, isz)
                     if (tw <= 0 || th <= 0) { g.restore(); continue }
                     val tx = ox + layer.posX.resolve(ow - tw); val ty = oy + layer.posY.resolve(oh - th)
                     tile(cx, cy, cw, ch, tx, ty, tw, th, layer) { x, y ->
-                        if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th)
+                        if (svg != null) SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, x, y, tw, th, imageViewport = svgViewport)
                         else g.drawImage(handle!!, 0.0, 0.0, isz.first, isz.second, x, y, tw, th)
                     }
                 }
@@ -861,7 +863,18 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         when (r.kind) {
             ReplacedKind.IMAGE -> {
                 val url = r.imageUrl ?: e?.getAttribute("src")?.let { UrlUtil.resolve(tree.doc.url, it.trim()) }
-                if (url != null) host.svgImage(url)?.let { svg -> drawObjectFit(g, r, null, cx, cy, cw, ch) { dx, dy, dw, dh -> g.save(); g.clipRect(cx, cy, cw, ch); SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, dx, dy, dw, dh); g.restore() }; return }
+                val svg = url?.let { host.svgImage(it) }
+                if (svg != null) {
+                    val svgViewport = svgFixedSize(svg)
+                    drawObjectFit(g, r, svgViewport, cx, cy, cw, ch) { dx, dy, dw, dh ->
+                        g.save()
+                        g.clipRect(cx, cy, cw, ch)
+                        g.clipRect(dx, dy, dw, dh)
+                        SvgPainter(measurer, host, tree.doc.url, tree.styles).paint(g, svg, dx, dy, dw, dh, imageViewport = svgViewport)
+                        g.restore()
+                    }
+                    return
+                }
                 val img = url?.let { host.image(it) } ?: r.image?.handle?.takeIf { it !is Element }
                 if (img != null) {
                     val sz = g.imageSize(img) ?: return

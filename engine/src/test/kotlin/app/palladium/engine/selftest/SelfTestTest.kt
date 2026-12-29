@@ -462,6 +462,11 @@ class ShippedPlanTest {
         for (visit in wikipedia) {
             assertEquals(listOf(6.0, 10.0), visit.shotsAtSec)
         }
+        val bbc = p.steps.filter { it.url == "https://www.bbc.com/news" }
+        assertEquals(listOf("baseline", "this build"), bbc.map { it.group })
+        for (visit in bbc) {
+            assertEquals(listOf(6.0, 15.0), visit.shotsAtSec)
+        }
         val mdn = p.steps.first { it.url.contains("mozilla") }
         assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
         // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
