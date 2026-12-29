@@ -42,6 +42,18 @@ class FlexTest {
         val t = lay("<div style='display:flex;flex-wrap:wrap;width:250px'><div id=a style='width:100px;height:10px'></div><div id=b style='width:100px;height:10px'></div><div id=c style='width:100px;height:10px'></div></div>")
         assertEquals(0.0, t.box("c").absX(), 0.01); assertEquals(10.0, t.box("c").absY(), 0.01)
     }
+    @Test fun explicitMinimumOverridesMaximumForWrappingAndAlignment() {
+        val t = lay("""
+            <div style="display:flex;flex-wrap:wrap;justify-content:center;width:360px">
+                <div id="a" style="flex:0 0 33.333%;min-width:300px;max-width:33.333%;height:50px"></div>
+                <div id="b" style="flex:0 0 100px;height:20px"></div>
+            </div>
+        """.trimIndent())
+        assertEquals(300.0, t.box("a").w, 0.01)
+        assertEquals(30.0, t.box("a").absX(), 0.01)
+        assertEquals(50.0, t.box("b").absY(), 0.01)
+        assertEquals(130.0, t.box("b").absX(), 0.01)
+    }
     @Test fun gapAndAutoMargin() {
         val t = lay("<div style='display:flex;width:400px;gap:20px'><div id=a style='width:100px;height:10px'></div><div id=b style='width:100px;height:10px;margin-left:auto'></div></div>")
         assertEquals(300.0, t.box("b").absX(), 0.01)

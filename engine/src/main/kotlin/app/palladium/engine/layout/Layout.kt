@@ -659,8 +659,10 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
             ReplacedKind.INPUT -> { val sz = controlSize(r); iw = sz.first; ih = sz.second }
             ReplacedKind.TEXTAREA -> {
                 val e = r.element!!
-                val cols = e.getAttribute("cols")?.toIntOrNull() ?: 20; val rows = e.getAttribute("rows")?.toIntOrNull() ?: 2
-                val f = fontOf(s); iw = cols * measurer.width("0", f) + 8; ih = rows * s.lineHeightPx + 6
+                val cols = e.getAttribute("cols")?.toIntOrNull()?.takeIf { it > 0 } ?: 20
+                val rows = e.getAttribute("rows")?.toIntOrNull()?.takeIf { it > 0 } ?: 2
+                iw = cols * measurer.width("0", fontOf(s)) + 8
+                ih = rows * s.lineHeightPx
             }
             ReplacedKind.SELECT -> {
                 val e = r.element!!; val f = fontOf(s)
@@ -678,7 +680,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val wSpec = s.width; val hSpec = s.height
         var w: Double? = if (wSpec is Len.Auto || wSpec is Len.Keyword) null else wSpec.resolve(cbW).let { if (s.borderBoxSizing) it - extraH else it }
         var h: Double? = if (hSpec is Len.Auto || hSpec is Len.Keyword || hSpec.hasPct && !percentHeightResolvable(r)) null else hSpec.resolve(percentBaseHeight(r)).let { if (s.borderBoxSizing) it - extraV else it }
-        val ratio = s.aspectRatio ?: (if (iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
+        val ratio = s.aspectRatio ?: (if (r.kind != ReplacedKind.TEXTAREA && iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
         if (w == null && h == null && r.ratioOnly && cbW > 0.0 && s.aspectRatio == null && !inShrinkToFit(r)) {
             // viewBox only: the ratio is known, the size is not: as wide as the containing block, as in browsers
             w = max(0.0, cbW - r.ml - r.mr - extraH)
@@ -698,11 +700,11 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val minW = s.minWidth.let { if (it is Len.Auto || it is Len.Keyword || (it.hasPct && cbW <= 0.0)) 0.0 else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
         val maxH = s.maxHeight?.let { if (it is Len.Keyword || it.hasPct) null else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
         val minH = s.minHeight.let { if (it is Len.Auto || it is Len.Keyword || it.hasPct) 0.0 else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
-        val autoBoth = (wSpec is Len.Auto) && (hSpec is Len.Auto)
-        if (maxW != null && ww > maxW) { val k = maxW / ww; ww = maxW; if (hSpec is Len.Auto || autoBoth) hh *= k }
-        if (maxH != null && hh > maxH) { val k = maxH / hh; hh = maxH; if (wSpec is Len.Auto) ww *= k }
-        if (ww < minW) { val k = minW / max(ww, 0.0001); ww = minW; if (hSpec is Len.Auto) hh *= k }
-        if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (wSpec is Len.Auto) ww *= k }
+        val scaleOtherDimension = r.kind != ReplacedKind.TEXTAREA || ratio != null
+        if (maxW != null && ww > maxW) { val k = maxW / ww; ww = maxW; if (scaleOtherDimension && hSpec is Len.Auto) hh *= k }
+        if (maxH != null && hh > maxH) { val k = maxH / hh; hh = maxH; if (scaleOtherDimension && wSpec is Len.Auto) ww *= k }
+        if (ww < minW) { val k = minW / max(ww, 0.0001); ww = minW; if (scaleOtherDimension && hSpec is Len.Auto) hh *= k }
+        if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (scaleOtherDimension && wSpec is Len.Auto) ww *= k }
         // auto-width replaced in a narrower container (block-level images with max-width:100% done by CSS)
         r.w = ww + extraH; r.h = hh + extraV
         // `position: relative` on an image (reCAPTCHA's challenge tiles are one big image shifted by percentages inside a clipping box)

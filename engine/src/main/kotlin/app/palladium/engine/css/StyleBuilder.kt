@@ -259,7 +259,43 @@ object StyleBuilder {
         Gradients.parse(t, u, color)?.let { return BgImage.Grad(it) }
         return null
     }
-    fun unurl(t: String): String = t.substring(t.indexOf('(') + 1, t.lastIndexOf(')')).trim().trim('"', '\'')
+    fun unurl(t: String): String {
+        val raw = t.substring(t.indexOf('(') + 1, t.lastIndexOf(')')).trim()
+        val quoted = raw.length >= 2 && raw.first() in "\"'" && raw.first() == raw.last()
+        val value = if (quoted) raw.substring(1, raw.lastIndex) else raw
+        if ('\\' !in value) return value
+
+        return buildString(value.length) {
+            var i = 0
+            while (i < value.length) {
+                val c = value[i++]
+                if (c != '\\') {
+                    append(c)
+                    continue
+                }
+                val next = value.getOrNull(i) ?: break
+                if (next in CSS_NEWLINES) {
+                    i += if (next == '\r' && value.getOrNull(i + 1) == '\n') 2 else 1
+                    continue
+                }
+                val start = i
+                while (i < minOf(value.length, start + 6) && value[i] in CSS_HEX_DIGITS) i++
+                if (i == start) {
+                    append(value[i++])
+                } else {
+                    val code = value.substring(start, i).toInt(16)
+                    appendCodePoint(if (code == 0 || code in 0xD800..0xDFFF || code > 0x10FFFF) 0xFFFD else code)
+                    val space = value.getOrNull(i)
+                    if (space == ' ' || space == '\t' || space != null && space in CSS_NEWLINES) {
+                        i += if (space == '\r' && value.getOrNull(i + 1) == '\n') 2 else 1
+                    }
+                }
+            }
+        }
+    }
+
+    private const val CSS_NEWLINES = "\r\n\u000C"
+    private const val CSS_HEX_DIGITS = "0123456789abcdefABCDEF"
 
     private fun shadows(v: String?, u: UnitCtx, color: Int): List<Shadow> {
         if (v == null || v == "none") return emptyList()

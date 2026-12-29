@@ -28,7 +28,11 @@ class SvgImagePaintTest {
 
     private fun drawnRect(body: String, image: String = svg()): List<Double> {
         val http = HttpClient().also {
-            it.replay = { req -> Response(req.url, 200, mapOf("content-type" to listOf("image/svg+xml")), image.toByteArray()) }
+            it.replay = { req ->
+                if (req.url == "https://example.test/icon.svg") {
+                    Response(req.url, 200, mapOf("content-type" to listOf("image/svg+xml")), image.toByteArray())
+                } else null
+            }
         }
         val page = Page(platform, http)
         try {
@@ -69,6 +73,25 @@ class SvgImagePaintTest {
             listOf(16.0, 20.0, 32.0, 40.0),
             drawnRect("<div class=background style='background:url(icon.svg) no-repeat;background-size:100% 100%'></div>"),
         )
+    }
+
+    @Test fun maskFeatureQueryPaintsAnInlineSvgWithCssEscapes() {
+        val body = """
+            <style>
+            .background { background-color: black }
+            @supports (-webkit-mask-image:none) or (mask-image:none) {
+                .background {
+                    mask-position: center;
+                    mask-repeat: no-repeat;
+                    mask-size: calc(max(calc(32px + 32px), 10px));
+                    mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"128\" height=\22 128\22><rect x=\"32\" y=\"25%\" width=\"64\" height=\"50%\" fill=\"%23ff0000\"/></svg>");
+                }
+            }
+            </style>
+            <div class="background"></div>
+        """.trimIndent()
+
+        assertEquals(listOf(16.0, 24.0, 32.0, 32.0), drawnRect(body))
     }
 
     @Test fun inlineSvgUsesTheCssViewport() {

@@ -1108,7 +1108,9 @@ class Painter(private val tree: RenderTree, private val measurer: TextMeasurer, 
         val lh = s.lineHeightPx
         var y = cy + measurer.ascent(font) + (lh - measurer.ascent(font) - measurer.descent(font)) / 2
         val lines = wrapText(text, font, cw)
-        val startLine = max(0, lines.size - (ch / lh).toInt()).let { if (opts.focus === e) it else 0 }
+        // A short textarea can still display part of its last line.
+        val visibleLines = (ch / lh).toInt().coerceAtLeast(1)
+        val startLine = if (opts.focus === e) max(0, lines.size - visibleLines) else 0
         var lastX = cx; var lastY = y
         for (ln in lines.drop(startLine)) { g.drawText(ln, cx, y, font, if (showPh) 0xFF757575.toInt() else s.color); lastX = cx + measurer.width(ln, font); lastY = y; y += lh }
         if (opts.focus === e && opts.caretOn) g.fillRect(if (showPh) cx else lastX, lastY - measurer.ascent(font), 1.0, measurer.ascent(font) + measurer.descent(font), s.color)

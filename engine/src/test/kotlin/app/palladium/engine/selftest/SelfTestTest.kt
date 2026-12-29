@@ -458,9 +458,16 @@ class ShippedPlanTest {
         assertEquals(120.0, nyt.waitSec)
         assertEquals(listOf(0.0, 30.0, 60.0, 120.0), nyt.shotsAtSec)
         val mdn = p.steps.first { it.url.contains("mozilla") }
-        assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
-        // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
-        assertTrue(mdn.actions.first().selectors().first().contains("navigation__button"))
+        assertEquals(List(4) { "tap-selector" }, mdn.actions.map { it.kind })
+        // The mobile navigation panel must close again to uncover the theme toggle in the article toolbar.
+        val (openNav, openLearn, closeNav, openTheme) = mdn.actions
+        assertEquals("button.navigation__button", openNav.selectors().first())
+        assertTrue(openLearn.selectors().first().contains("data-section='learn'"))
+        assertTrue(closeNav.selectors().all { it.contains("[aria-expanded='true']") })
+        assertEquals("button.color-theme__button", openTheme.selectors().first())
+        val mdnScreenshots = SelfTestTimeline.of(mdn).events.filter { it.kind == SelfTestTimeline.Kind.SHOT }.map { it.atMs }
+        assertEquals(listOf(7_000L, 14_000L, 19_000L, 22_000L, 30_000L), mdnScreenshots)
+        assertTrue(closeNav.atSec < 19.0 && openTheme.atSec > 19.0)
         // the earlier steps stay in this order, the Google steps follow (typing, Enter, the first result, back, sign-in)
         val labels = p.steps.map { it.label }
         assertEquals(listOf("Wikipedia: Cat", "BBC News", "timeanddate: World Clock", "New York Times", "BBC News (after NYT)", "Wikipedia: Cat (after BBC)"), labels.take(6))

@@ -114,7 +114,9 @@ internal fun LayoutEngine.layoutFlex(box: BlockBox, contentW: Double, explicitH:
                 if (mx < mn) mn = mx
             }
         } else mn = if (minSpec.hasPct && !definiteBase) 0.0 else toBorder(minSpec.resolve(pctBase))
-        it.minMain = max(mn, padBorderMain); it.maxMain = mx
+        it.minMain = max(mn, padBorderMain)
+        mx = max(mx, it.minMain)
+        it.maxMain = mx
         it.hyp = min(max(it.base, it.minMain), it.maxMain)
     }
 
