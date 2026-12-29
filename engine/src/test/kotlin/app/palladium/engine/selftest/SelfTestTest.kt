@@ -457,16 +457,6 @@ class ShippedPlanTest {
         val nyt = p.steps.first { it.url.contains("nytimes") }
         assertEquals(120.0, nyt.waitSec)
         assertEquals(listOf(0.0, 30.0, 60.0, 120.0), nyt.shotsAtSec)
-        val wikipedia = p.steps.filter { it.url == "https://en.wikipedia.org/wiki/Cat" }
-        assertEquals(listOf("baseline", "this build"), wikipedia.map { it.group })
-        for (visit in wikipedia) {
-            assertEquals(listOf(6.0, 10.0), visit.shotsAtSec)
-        }
-        val bbc = p.steps.filter { it.url == "https://www.bbc.com/news" }
-        assertEquals(listOf("baseline", "this build"), bbc.map { it.group })
-        for (visit in bbc) {
-            assertEquals(listOf(6.0, 15.0), visit.shotsAtSec)
-        }
         val mdn = p.steps.first { it.url.contains("mozilla") }
         assertEquals(3, mdn.actions.count { it.kind == "tap-selector" && it.shotAfterSec != null })
         // the hamburger comes before "Learn": at phone width the menu tabs are collapsed behind it
@@ -533,6 +523,25 @@ class ShippedPlanTest {
         assertEquals(true, results.actions.last().params["onlyIfNavigated"])
         assertTrue(p.steps.all { it.check?.isNotBlank() == true })
         assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })
+    }
+
+    @Test fun baselineAndRepeatNewsVisitsCaptureTheSameEarlyAndSettledViews() {
+        val f = java.io.File("../app/src/main/assets/selftest/plan.json")
+        val plan = SelfTestPlan.parse(f.readText())
+        val shotSchedules = mapOf(
+            "https://www.bbc.com/news" to listOf(0L, 6_000L, 15_000L),
+            "https://en.wikipedia.org/wiki/Cat" to listOf(0L, 6_000L, 10_000L)
+        )
+        for ((url, expectedShots) in shotSchedules) {
+            val visits = plan.steps.filter { it.url == url }
+            assertEquals(listOf("baseline", "this build"), visits.map { it.group })
+            for (visit in visits) {
+                val timeline = SelfTestTimeline.of(visit)
+                val shots = timeline.events.filter { it.kind == SelfTestTimeline.Kind.SHOT }.map { it.atMs }
+                assertEquals(expectedShots, shots, visit.label)
+                assertEquals(expectedShots.last(), timeline.endMs, visit.label)
+            }
+        }
     }
 }
 

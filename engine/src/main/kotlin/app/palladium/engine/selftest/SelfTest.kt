@@ -39,6 +39,8 @@ interface SelfTestHost {
     fun scriptsLive(): String
     /** The tab's top-level URL and document title now (for the report's "final page" line); empty if the host can't say. */
     fun pageSummary(): String = ""
+    /** Optional memory observations made at the end of the step, with a one-based [stepIndex]. */
+    fun stepMemoryDiagnostics(stepIndex: Int): String = ""
 }
 
 enum class SelfTestStop(val text: String) {
@@ -73,6 +75,7 @@ class SelfTestStepResult(val index: Int, val step: SelfTestStep, val startedWall
     var heapUsedMb = -1L
     var heapMaxMb = -1L
     var peakHeapMb = -1L
+    internal var memoryDiagnostics = ""
     internal val oomNotes = ArrayList<String>()
 
     private fun message(l: String) = l.replace(TIME_PREFIX, "")
@@ -337,6 +340,7 @@ class SelfTestRunner(
         sampleHeap(c)
         showAgain(c)
         safe { host.pageSummary() }.takeIf { it.isNotEmpty() }?.let { c.actions.add("final page: $it") }
+        c.memoryDiagnostics = try { host.stepMemoryDiagnostics(c.index) } catch (e: Throwable) { "unavailable" }
         c.completed = true
         if (c.index < steps.size) { startStep(c.index); return null }
         phase = Phase.DONE
@@ -444,6 +448,7 @@ object SelfTestReport {
             for (a in r.actions) sb.append("action: ").append(a).append('\n')
             if (r.heapUsedMb >= 0) sb.append("java heap at the end of the wait: used ${r.heapUsedMb} of max ${r.heapMaxMb} MB\n")
             if (r.peakHeapMb >= 0) sb.append("highest observed java heap: ${r.peakHeapMb} MB\n")
+            if (r.memoryDiagnostics.isNotEmpty()) sb.append("memory diagnostics: ").append(r.memoryDiagnostics).append('\n')
             sb.append("script errors: ${r.scriptErrors} (including ${r.frameErrors} in frames)\n")
             if (r.oomCount > 0) sb.append("out-of-memory reports from the engine: ${r.oomCount}\n")
             if (r.shots.isNotEmpty()) sb.append("screenshots: ${r.shots.joinToString(", ")}\n")

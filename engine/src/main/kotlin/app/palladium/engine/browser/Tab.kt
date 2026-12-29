@@ -5,9 +5,11 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.*
 import app.palladium.engine.page.*
 import app.palladium.engine.paint.PaintOptions
+import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ScheduledThreadPoolExecutor
 
 class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0, val method: String = "GET", val body: ByteArray? = null, val contentType: String? = null) {
     /** [Page.id] of the document this entry belongs to (0 = not known): moving between entries of the open document doesn't reload. */
@@ -299,19 +301,27 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
     }
 
-    private val refreshTimer by lazy { java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } } }
+    private val refreshTimer = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } }
 
     /**
      * `<meta http-equiv=refresh content="N; url=...">`: after N seconds the tab loads that URL (as a replacement of the entry when N is 1 or less), unless the
      * user went elsewhere meanwhile. Google answers a script-less client this way (the `<noscript>` of its results page). A refresh without a URL is ignored.
      */
     private fun scheduleMetaRefresh(p: Page, gen: Int) {
+        if (gen != generation) return
         val m = p.doc.documentElement?.descendants()?.firstOrNull { it.isHtml("meta") && it.getAttribute("http-equiv")?.trim()?.lowercase() == "refresh" && it.hasAttribute("content") } ?: return
         val r = parseMetaRefresh(m.getAttribute("content") ?: return) ?: return
         val abs = UrlUtil.resolve(p.doc.url, r.second)
         if (abs.startsWith("javascript:", ignoreCase = true)) return
         platform.log("meta refresh: to $abs in ${r.first} s")
-        try { refreshTimer.schedule({ fromScript(p) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = p.url) } }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: java.util.concurrent.RejectedExecutionException) {}
+        val source = WeakReference(p)
+        try {
+            refreshTimer.schedule({
+                if (gen == generation) source.get()?.let { from ->
+                    fromScript(from) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = from.url) }
+                }
+            }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
     /**
@@ -641,7 +651,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun invalidate() { listener?.onInvalidate(this) }
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
-    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); refreshTimer.shutdownNow(); page.shutdown() }
     private companion object {
         /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L
         private val REFRESH = Regex("""^\s*(\d+(?:\.\d*)?|\.\d+)\s*[;,]\s*(?:url\s*=\s*)?(['"]?)(.*?)\2\s*$""", RegexOption.IGNORE_CASE)

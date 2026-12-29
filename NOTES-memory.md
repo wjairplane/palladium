@@ -270,3 +270,19 @@ Compare the same device, viewport, settings and fixture version across runs. Rec
 ### First S24 offline baseline, 2026-12-22
 
 Build 98fb4b3 completed v1 at 411 CSS px. Both screenshots and the title confirmed 600 articles and four passes. The log showed 250 ms overall with 105 ms in four forced layouts, 97 MB observed peak and 88 MB at the end. No load profile was emitted for this fast step. Use these figures as a single-run baseline only.
+
+## 2026-12-29 — BBC layout allocation and page release
+
+On the S24, the first BBC visit ended at 208 MB on 34262c0 and 205 MB on 66af113. BBC after NYT ended at 227 and 380 MB respectively. The NYT visits differed substantially. Script time was 130 versus 2,336 ms and observed peak heap was 233 versus 394 MB. Later heap readings cover the whole process, including other tabs if present, and depend on when ART collects. The readings warrant follow-up after navigation. They cannot identify a retaining path.
+
+A desktop trial compared those same engine builds on an offline BBC capture at 411 × 785 CSS px and a device pixel ratio of 3.5. Each build ran in a separate HotSpot JVM with a 256 MiB heap and Serial GC. The harness used the same HTTP client across eight visits, forced six layouts and paints per visit, retired each Page, waited for script detachment, released the Page, and measured after forced GC. The offline article fixture ran in the same harness as a control. Numbers below are medians from rounds 4–8.
+
+| Fixture and measurement | 34262c0 | 66af113 |
+|---|---:|---:|
+| BBC active heap after GC | 13.82 MiB | 13.82 MiB |
+| BBC heap after release and GC | 11.16 MiB | 10.35 MiB |
+| BBC allocation per layout and paint | 6.92 MiB | 7.81 MiB |
+| Offline fixture heap after release and GC | 14.54 MiB | 14.22 MiB |
+| Offline fixture allocation per layout and paint | 11.43 MiB | 11.47 MiB |
+
+Every weak reference to a released top-level Page or RenderTree cleared by the first measurement after its release. Both BBC runs repeatedly returned to about 8 MiB. The additional 0.89 MiB of main-thread allocation per warm BBC layout and paint did not show up as a larger live heap in this trial. The static BBC capture had no scripts or live ads. The harness exercised the engine's Page lifecycle directly. Android tab ownership, live-site workload and ART collection behavior remain unverified by this trial.

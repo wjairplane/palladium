@@ -8,6 +8,7 @@ import app.palladium.engine.net.HttpClient
 import app.palladium.engine.net.Response
 import app.palladium.engine.page.*
 import app.palladium.engine.paint.*
+import java.lang.ref.WeakReference
 import org.junit.jupiter.api.Timeout
 import kotlin.test.*
 
@@ -107,6 +108,31 @@ class MediaPaintTest {
         assertEquals(MediaControls.Kind.SURFACE, hit(160.0, 60.0).second?.kind)
         // outside the video nothing is a control
         assertNull(hit(380.0, 300.0).second)
+    }
+
+    @Test fun aControlHitDoesNotRetainTheReleasedPage() {
+        val old = hitControlAndReleasePage()
+        for (attempt in 1..40) {
+            System.gc()
+            if (old.get() == null) break
+            Thread.sleep(25)
+        }
+        assertNull(old.get(), "the last media hit retained its document")
+    }
+
+    private fun hitControlAndReleasePage(): WeakReference<Page> {
+        val page = open("<video id=v controls preload=none width=320 height=180></video>")
+        try {
+            val play = MediaControls.layout(320.0, 180.0, false).play
+            val opts = PaintOptions(0.0, 0.0, 400.0, 600.0)
+            val node = page.hitTestTree(page.ensureLayout(), play.x + play.w / 2, play.y + play.h / 2, opts)
+            assertSame(page.doc.getElementById("v"), node)
+            assertEquals(MediaControls.Kind.PLAY, page.lastControlHit?.kind)
+            return WeakReference(page)
+        } finally {
+            pages.remove(page)
+            page.release()
+        }
     }
 
     @Test fun aVideoWithoutControlsAddsNoControlHits() {

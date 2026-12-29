@@ -66,6 +66,11 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
     @JvmField var frameName = ""
     internal fun scriptRunner(): ScriptRunner? = scripts
+
+    /** Observes the existing window realm without creating it or keeping it alive. */
+    fun scriptRealmReferenceForDiagnostics(): java.lang.ref.WeakReference<app.palladium.engine.js.Realm>? =
+        scripts?.realmIfMade()?.let { java.lang.ref.WeakReference(it) }
+
     /** The runner of this page, or (a frame whose scripts are off) an inert one made now: another window asked for its `document`. */
     internal fun scriptRunnerOrInert(): ScriptRunner? = scripts ?: inertRunner()
     /** True if the document has an `<iframe>` (its runner is kept even without scripts: windows are made on demand). */
@@ -815,12 +820,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, measurer, paintHost, opts).paint(fontGfx(g)) }
     /** The node under (x, y) in [t]; a point inside an iframe gives a node of the frame's document ([intoFrames]; false stops at the `<iframe>` element). */
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? {
-        val n = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames)
-        // a tap on a media control: the tab reads which one (see Tab.activate)
-        HitTest.lastMedia?.let { m -> if (m.element === n) lastControlHit = m }
-        return n
-    }
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? =
+        HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames) { lastControlHit = it }
     /** The media control the last hit test found under the point: the click that follows acts on it once. */
     @Volatile var lastControlHit: app.palladium.engine.media.MediaHit? = null
 

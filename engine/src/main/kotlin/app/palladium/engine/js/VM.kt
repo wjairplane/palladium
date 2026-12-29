@@ -1003,9 +1003,9 @@ class VM(val realm: Realm) {
         var h = start
         val d = e.depth
         if (d > 0) {
-            h = h.proto ?: return MISS; if (h.shape !== e.h1) return MISS
-            if (d > 1) { h = h.proto ?: return MISS; if (h.shape !== e.h2) return MISS
-                if (d > 2) { h = h.proto ?: return MISS; if (h.shape !== e.h3) return MISS } }
+            h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h1) return MISS
+            if (d > 1) { h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h2) return MISS
+                if (d > 2) { h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h3) return MISS } }
         }
         val i = e.idx
         if (i < 0) return if (h.proto == null) Undefined else MISS
@@ -1017,9 +1017,9 @@ class VM(val realm: Realm) {
 
     fun getPropIC(o: Any?, key: Any, code: FunctionCode, ici: Int): Any? {
         val start: JSObject = when (o) { is JSObject -> o; is String -> realm.stringProto; is Double -> realm.numberProto; else -> return getProp(o, key) }
-        val s = start.shape
+        val id = start.shape.cacheIdentity
         var e = code.ics[ici]
-        while (e != null) { if (e.shape === s) { val v = icGetHit(start, e, o); if (v !== MISS) { if (OP_PROFILE) OpProfile.props[0]++; return v } }; e = e.next }
+        while (e != null) { if (e.shape === id) { val v = icGetHit(start, e, o); if (v !== MISS) { if (OP_PROFILE) OpProfile.props[0]++; return v } }; e = e.next }
         if (OP_PROFILE) { OpProfile.props[3]++; if (start.shape === Shape.DICT) { OpProfile.props[1]++; OpProfile.natives.merge("DICT " + start.javaClass.simpleName + " n=" + (if (start.propCount > 64) ">64" else if (start.propCount > 20) ">20" else "<=20") + " key=" + key, 1L, Long::plus) } else if (o !is JSObject) OpProfile.props[2]++ else if (code.ics[ici] != null) OpProfile.props[7]++ }
         val v = if (o is JSObject) o.get(key, o) else getProp(o, key)
         if (Shape.ENABLED) icFillGet(start, key, code, ici)
@@ -1049,12 +1049,13 @@ class VM(val realm: Realm) {
     fun setPropIC(o: Any?, key: Any, v: Any?, strict: Boolean, code: FunctionCode, ici: Int) {
         if (o is JSObject) {
             val s = o.shape
+            val id = s.cacheIdentity
             var e = code.ics[ici]
             while (e != null) {
-                if (e.shape === s) {
-                    val ns = e.newShape
-                    if (ns == null) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
-                    else if (o.extensible && icChainAbsent(o, e)) {
+                if (e.shape === id) {
+                    if (e.idx >= 0) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
+                    val ns = e.newShape?.get()
+                    if (ns != null && o.extensible && icChainAbsent(o, e)) {
                         val n = s.count
                         if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
                         if (OP_PROFILE) OpProfile.props[5]++; o.slots[n] = v; o.shape = ns; return
@@ -1075,9 +1076,9 @@ class VM(val realm: Realm) {
         var h: JSObject = o
         val d = e.depth
         if (d > 0) {
-            h = h.proto ?: return false; if (h.shape !== e.h1) return false
-            if (d > 1) { h = h.proto ?: return false; if (h.shape !== e.h2) return false
-                if (d > 2) { h = h.proto ?: return false; if (h.shape !== e.h3) return false } }
+            h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h1) return false
+            if (d > 1) { h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h2) return false
+                if (d > 2) { h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h3) return false } }
         }
         return h.proto == null
     }
@@ -1109,12 +1110,14 @@ class VM(val realm: Realm) {
     /** DEFINE_PROP of an object literal: the same literal makes objects of one shape, so adding the name is a cached transition. */
     private fun defineIC(o: JSObject, key: Any, v: Any?, code: FunctionCode, ici: Int) {
         val s = o.shape
+        val id = s.cacheIdentity
         var e = code.ics[ici]
         while (e != null) {
-            if (e.shape === s) {
+            val ns = if (e.shape === id) e.newShape?.get() else null
+            if (ns != null) {
                 val n = s.count
                 if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
-                o.slots[n] = v; o.shape = e.newShape!!; return
+                o.slots[n] = v; o.shape = ns; return
             }
             e = e.next
         }

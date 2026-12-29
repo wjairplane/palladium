@@ -23,7 +23,9 @@ import android.widget.TextView
 import android.widget.Toast
 import app.palladium.engine.browser.Tab
 import app.palladium.engine.css.CssParser
+import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.Element
+import app.palladium.engine.page.Page
 import app.palladium.engine.selftest.MemoryFixture
 import app.palladium.engine.selftest.SelfTestHost
 import app.palladium.engine.selftest.SelfTestOutcome
@@ -32,9 +34,44 @@ import app.palladium.engine.selftest.SelfTestReport
 import app.palladium.engine.selftest.SelfTestRunner
 import app.palladium.engine.selftest.SelfTestStop
 import java.io.File
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** Tracks the page shown at each step's end while letting the collector reclaim it normally. */
+internal class SelfTestPageHistory {
+    private class Observation(shownPage: Page) {
+        val page = WeakReference(shownPage)
+        val document: WeakReference<Document> = WeakReference(shownPage.doc)
+        val realm = shownPage.scriptRealmReferenceForDiagnostics()
+    }
+
+    private val observations = LinkedHashMap<Int, Observation>()
+
+    fun record(stepIndex: Int, page: Page): String {
+        val previousPages = ArrayList<Int>()
+        val previousDocuments = ArrayList<Int>()
+        val previousRealms = ArrayList<Int>()
+        val samePage = ArrayList<Int>()
+        val entries = observations.iterator()
+        while (entries.hasNext()) {
+            val (index, observation) = entries.next()
+            val previousPage = observation.page.get()
+            if (previousPage === page) { samePage.add(index); continue }
+            val documentPresent = observation.document.get() != null
+            val realmPresent = observation.realm?.get() != null
+            if (previousPage != null) previousPages.add(index)
+            if (documentPresent) previousDocuments.add(index)
+            if (realmPresent) previousRealms.add(index)
+            if (previousPage == null && !documentPresent && !realmPresent) entries.remove()
+        }
+        observations[stepIndex] = Observation(page)
+        fun indexes(steps: List<Int>) = steps.joinToString(", ").ifEmpty { "none" }
+        return "earlier steps with uncleared weak refs (page ${indexes(previousPages)} | document ${indexes(previousDocuments)} | realm ${indexes(previousRealms)}); " +
+            "earlier steps with the same page ${indexes(samePage)}"
+    }
+}
 
 /** Where the self-test keeps its files (private app storage): the current run's report and screenshots, and the zip made from them. */
 object SelfTestFiles {
@@ -150,6 +187,7 @@ class SelfTestController(
     private val main = Handler(Looper.getMainLooper())
     private val dp = activity.resources.displayMetrics.density
     private val previousJs = store.javascript
+    private val pageHistory = SelfTestPageHistory()
     private var startedWall = 0L
     private val bannerText = TextView(activity).apply { setTextColor(Color.WHITE); setTextSize(13f) }
     private val banner = LinearLayout(activity).apply {
@@ -177,6 +215,7 @@ class SelfTestController(
             "dark pages: " + (if (store.darkMode) "on" else "off"),
             "device: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + ", Android " + android.os.Build.VERSION.RELEASE + " (API " + android.os.Build.VERSION.SDK_INT + ")",
             "viewport: " + pageView.deviceCssWidth().toInt() + " x " + pageView.deviceCssHeight().toInt() + " CSS px, density " + dp + ", " + rt.availableProcessors() + " cores, heap limit " + (rt.maxMemory() shr 20) + " MB",
+            "tabs before the run: ${tabCounts()}",
         )
     }
 
@@ -230,6 +269,14 @@ class SelfTestController(
     override fun startLoadFrom(url: String, referrer: String) { tab.javascriptEnabled = true; tab.load(url, referrer = referrer) }
     override fun heapUsedMb(): Long { val rt = Runtime.getRuntime(); return (rt.totalMemory() - rt.freeMemory()) shr 20 }
     override fun heapMaxMb(): Long = Runtime.getRuntime().maxMemory() shr 20
+
+    private fun tabCounts(): String {
+        val tabs = allTabs()
+        return "${tabs.size} open, ${tabs.count { !it.visible }} hidden"
+    }
+
+    override fun stepMemoryDiagnostics(stepIndex: Int): String =
+        "tabs ${tabCounts()}; ${pageHistory.record(stepIndex, tab.page)}"
 
     override fun saveReport(text: String) {
         try {

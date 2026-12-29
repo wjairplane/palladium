@@ -13,6 +13,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.OverScroller
 import app.palladium.engine.browser.Tab
+import app.palladium.engine.dom.Document
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.layout.BlockBox
@@ -22,6 +23,7 @@ import app.palladium.engine.paint.Highlight
 import app.palladium.engine.paint.PaintOptions
 import app.palladium.engine.selftest.TapTarget
 import app.palladium.engine.selftest.findTapTarget
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
@@ -29,7 +31,12 @@ import kotlin.math.min
 /** Renders a Tab's page and handles scrolling, zooming and taps. Coordinates: CSS px of the layout viewport. */
 class PageView(context: Context, private val measurer: AndroidMeasurer) : View(context) {
     var tab: Tab? = null
-        set(v) { field = v; scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; scriptScroll = null; nextLayoutAt = 0L; requestLayoutAsync(); invalidate() }
+        set(v) {
+            field = v
+            scrollXc = 0.0; scrollYc = 0.0; userZoom = 1.0; tree = null; scriptScroll = null; nextLayoutAt = 0L
+            clearScrollTargets()
+            requestLayoutAsync(); invalidate()
+        }
     var scrollXc = 0.0; var scrollYc = 0.0
     /** true while a native text editor is shown over the focused control */
     var hideFocusedControl = false
@@ -45,11 +52,11 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private val scroller = OverScroller(context)
     private val main = Handler(Looper.getMainLooper())
     private val layoutExec = Executors.newSingleThreadExecutor { r -> app.palladium.engine.page.Memory.guard(Thread(r, "palladium-layout")).also { it.isDaemon = true; it.priority = Thread.NORM_PRIORITY - 1; app.palladium.engine.page.Profiler.watch(it) } }
-    @Volatile private var tree: RenderTree? = null
+    private var tree: RenderTree? = null
     /** A layout is queued or running on [layoutExec]: never more than one. */
-    @Volatile private var layoutPending = false
+    private var layoutPending = false
     /** Uptime before which no new layout starts: a page whose scripts change it every frame is laid out at most half the time. */
-    @Volatile private var nextLayoutAt = 0L
+    private var nextLayoutAt = 0L
     private var layoutDelayed = false
     /** Where a page script last scrolled to, while our layout is too short to get there (the script measured a newer one). */
     private var scriptScroll: DoubleArray? = null
@@ -75,6 +82,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     fun requestLayoutAsync() {
         val t = tab ?: return
         val page = t.page
+        resetZoomForNewDoc(page.doc)
+        if (tree?.doc !== page.doc) tree = null
         if (layoutPending) return
         if (!page.dirty && page.tree != null) { tree = page.tree; return }
         val wait = nextLayoutAt - SystemClock.uptimeMillis()
@@ -85,11 +94,13 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         layoutPending = true
         layoutExec.submit {
             val start = SystemClock.uptimeMillis()
-            try { tree = page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e); logFailure("layout failed", e) }
+            val laidOut = try { page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e); logFailure("layout failed", e); null }
             val end = SystemClock.uptimeMillis()
-            nextLayoutAt = end + minOf(end - start, 1000L)
-            layoutPending = false
             main.post {
+                layoutPending = false
+                if (tab?.page !== page) { requestLayoutAsync(); invalidate(); return@post }
+                if (laidOut != null && laidOut.doc === page.doc) tree = laidOut
+                nextLayoutAt = end + minOf(end - start, 1000L)
                 scriptScroll?.let { s -> scrollXc = s[0]; scrollYc = s[1]; if (!page.dirty) scriptScroll = null; clampScroll(); onScrollChanged?.invoke(scrollYc) }
                 clampScroll(); invalidate(); if (page.dirty) requestLayoutAsync()
             }
@@ -116,20 +127,21 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     }
 
     /** A new document starts at its own scale: the zoom of the page before it does not carry over (it did, across link taps). */
-    private fun resetZoomForNewDoc() {
-        val d = tab?.page?.doc ?: return
-        if (zoomDoc === d) return
-        zoomDoc = d
+    private fun resetZoomForNewDoc(doc: Document? = tab?.page?.doc) {
+        val d = doc ?: return
+        if (zoomDoc?.get() === d) return
+        zoomDoc = WeakReference(d)
+        clearScrollTargets()
         if (userZoom != 1.0) { userZoom = 1.0; scrollXc = 0.0 }
     }
-    private var zoomDoc: Any? = null
+    private var zoomDoc: WeakReference<Document>? = null
 
     private fun opts() = PaintOptions(scrollXc, scrollYc, viewportWc, viewportHc, tab?.focused, caretOn, highlights, false, hideFocusedControl)
 
     override fun onDraw(canvas: Canvas) {
         val t = tab ?: return
         val page = t.page
-        resetZoomForNewDoc()
+        resetZoomForNewDoc(page.doc)
         if (page.dirty || tree == null || tree?.doc !== page.doc) requestLayoutAsync()
         val tr = tree?.takeIf { it.doc === page.doc } ?: page.tree ?: return
         canvas.save()
@@ -140,13 +152,17 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         try { page.paintTree(tr, g, opts()) } catch (e: Throwable) { android.util.Log.e("Palladium", "paint", e); logFailure("paint failed", e) }
         val paintMs = SystemClock.uptimeMillis() - p0
         // first contentful paint: the first frame of this page that drew text or an image, timed from the start of its load
-        if (g.content > 0 && contentDoc !== tr.doc && tr.doc === page.doc) {
-            contentDoc = tr.doc
+        if (g.content > 0 && contentDoc?.get() !== tr.doc && tr.doc === page.doc) {
+            contentDoc = WeakReference(tr.doc)
             val st = page.timing.startNanos
             if (st != 0L) { val ms = (System.nanoTime() - st) / 1_000_000; page.timing.firstContentMs = ms; log?.invoke("paint: first content at $ms ms after the load started (frame $paintMs ms, page ${contentHeight().toInt()} px tall)") }
         }
         // diagnostics: the first frame of each laid-out page and the slow ones (a few per page)
-        if (tr !== lastPaintedTree) { if (lastPaintedDoc !== tr.doc) { lastPaintedDoc = tr.doc; slowFrames = 0; if (tr.doc === page.doc && page.timing.startNanos != 0L) log?.invoke("paint: first frame $paintMs ms (page ${contentHeight().toInt()} px tall)") }; lastPaintedTree = tr }
+        if (lastPaintedDoc?.get() !== tr.doc) {
+            lastPaintedDoc = WeakReference(tr.doc)
+            slowFrames = 0
+            if (tr.doc === page.doc && page.timing.startNanos != 0L) log?.invoke("paint: first frame $paintMs ms (page ${contentHeight().toInt()} px tall)")
+        }
         if (paintMs >= SLOW_FRAME_MS && slowFrames++ < 5) log?.invoke("paint: slow frame $paintMs ms at y=${scrollYc.toInt()}")
         canvas.restore()
         onPainted?.invoke()
@@ -163,9 +179,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     private val indicator = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
     /** Diagnostics log (the app's), for paint times. */
     var log: ((String) -> Unit)? = null
-    private var lastPaintedTree: RenderTree? = null
-    private var lastPaintedDoc: Any? = null
-    private var contentDoc: Any? = null
+    private var lastPaintedDoc: WeakReference<Document>? = null
+    private var contentDoc: WeakReference<Document>? = null
     private var slowFrames = 0
     private companion object {
         const val SLOW_FRAME_MS = 100L
@@ -190,8 +205,9 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
 
     // ------------------------------------------------------------------ gestures
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; scrollTargets = null; frameTargets = null; return true }
+        override fun onDown(e: MotionEvent): Boolean { scroller.forceFinished(true); scriptScroll = null; downX = e.x; downY = e.y; downTime = e.eventTime; scrolled = false; clearScrollTargets(); return true }
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            resetZoomForNewDoc()
             scrolled = true
             if (scrollFrames(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale) || scrollInnerContainer(e1?.x ?: downX, e1?.y ?: downY, dx / scale, dy / scale)) { invalidate(); return true }
             scrollXc += dx / scale; scrollYc += dy / scale
@@ -263,6 +279,8 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     /** The iframes under the finger when the gesture's first scroll event came, innermost first (a frame scrolls its own document before the page around it does). */
     private var frameTargets: List<app.palladium.engine.page.FrameContext>? = null
 
+    private fun clearScrollTargets() { scrollTargets = null; frameTargets = null }
+
     /** A drag that starts inside an iframe scrolls that frame's document while it can; true if it moved. */
     private fun scrollFrames(x: Float, y: Float, dx: Double, dy: Double): Boolean {
         val t = tab ?: return false
@@ -304,6 +322,7 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
     override fun onTouchEvent(event: MotionEvent): Boolean {
         scaleDetector.onTouchEvent(event)
         if (!scaleDetector.isInProgress) gestures.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) clearScrollTargets()
         // a quick touch that moved a little but became a scroll: the one way a tap is lost to the gesture detector
         if (event.actionMasked == MotionEvent.ACTION_UP && scrolled && event.eventTime - downTime < 400 && Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) < 48 * density) {
             log?.invoke("tap: ${tapAt(event)} → read as a scroll (moved ${Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()).toInt()} px in ${event.eventTime - downTime} ms)")

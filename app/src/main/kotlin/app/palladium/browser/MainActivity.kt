@@ -520,6 +520,7 @@ class MainActivity : Activity(), TabListener {
 
     internal fun selectTab(t: Tab) {
         captureThumb(current)
+        if (current !== t) closeFindQuiet()
         current = t
         applyVisibility()
         pageView.tab = t
@@ -550,7 +551,7 @@ class MainActivity : Activity(), TabListener {
     /** Page pictures for the tab switcher: taken when a tab is left and when the switcher opens. */
     internal val thumbs = HashMap<Tab, Bitmap>()
     internal fun captureThumb(t: Tab?) {
-        if (t == null || t !== current) return
+        if (t == null || t !== current || t !in tabs) return
         val v: View = if (t.url == "about:home") (if (t.private) privateHomeView else newTabView) else pageView
         // a start page that was just rebuilt has not been laid out yet: keep the picture taken before
         if (v.width <= 0 || v.height <= 0 || (v !== pageView && (v.visibility != View.VISIBLE || v.isLayoutRequested || (v as? android.view.ViewGroup)?.getChildAt(0)?.isLayoutRequested == true))) return
@@ -647,9 +648,19 @@ class MainActivity : Activity(), TabListener {
     // ------------------------------------------------------------------ find in page
     private var findMatches: List<Highlight> = emptyList()
     private var findIndex = 0
-    internal fun openFind() { findBar.visibility = View.VISIBLE; findText.requestFocus(); (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findText, 0) }
-    private fun closeFind() { findBar.visibility = View.GONE; hideKeyboard(findText); pageView.highlights = emptyList(); pageView.invalidate() }
+    internal fun openFind() {
+        findBar.visibility = View.VISIBLE
+        find(findText.text.toString())
+        findText.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findText, 0)
+    }
+    private fun closeFind() {
+        findBar.visibility = View.GONE; hideKeyboard(findText)
+        findMatches = emptyList(); findIndex = 0
+        pageView.highlights = emptyList(); pageView.invalidate()
+    }
     private fun find(q: String) {
+        if (findBar.visibility != View.VISIBLE) return
         val t = current ?: return
         val out = ArrayList<Highlight>()
         if (q.length >= 1) {

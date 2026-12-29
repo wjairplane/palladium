@@ -35,6 +35,27 @@ class PageLeakTest {
         return refs.filter { it.second.get() != null }.map { it.first }
     }
 
+    @Test fun aPendingMetaRefreshDoesNotRetainThePreviousPage() {
+        val tab = Tab(platform, HttpClient())
+        try {
+            tab.load("about:refresh", localHtml = {
+                """<!doctype html><meta http-equiv="refresh" content="3600;url=about:target"><title>refresh</title><p>old"""
+            })
+            awaitPage(tab, "refresh")
+            val old = WeakReference(tab.page)
+            tab.load("about:replacement", localHtml = { "<!doctype html><title>replacement</title><p>new" })
+            awaitPage(tab, "replacement")
+            assertEquals(emptyList(), gcUntil(listOf("pending refresh page" to old)))
+        } finally { tab.close() }
+    }
+
+    private fun awaitPage(tab: Tab, title: String) {
+        val end = System.nanoTime() + 10_000_000_000L
+        while ((tab.loading || tab.title != title) && System.nanoTime() < end) Thread.sleep(10)
+        assertFalse(tab.loading)
+        assertEquals(title, tab.title)
+    }
+
     private fun site(i: Int) {
         val pad = "x".repeat(20000)
         files["https://h$i.test/"] = """<!doctype html><title>heavy $i</title><style>p{color:red}</style><body><p id=a>page $i $pad</p>
