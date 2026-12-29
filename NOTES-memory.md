@@ -286,3 +286,7 @@ A desktop trial compared those same engine builds on an offline BBC capture at 4
 | Offline fixture allocation per layout and paint | 11.43 MiB | 11.47 MiB |
 
 Every weak reference to a released top-level Page or RenderTree cleared by the first measurement after its release. Both BBC runs repeatedly returned to about 8 MiB. The additional 0.89 MiB of main-thread allocation per warm BBC layout and paint did not show up as a larger live heap in this trial. The static BBC capture had no scripts or live ads. The harness exercised the engine's Page lifecycle directly. Android tab ownership, live-site workload and ART collection behavior remain unverified by this trial.
+
+Shared compiled JavaScript held earlier realms' shape trees through property caches even after the Page and Realm became collectable. The site now compares independent shape identities and gets the existing transition from the receiver's live shape when adding a property. The engine's pressure relief already clears the compiled script cache. A regression keeps the compiled script cached and checks that the old shape tree can still be collected.
+
+A delayed meta refresh is cancelled when a new document load begins or the tab closes. The timer checks the page ID and navigation generation before dispatching. Media hit testing returns the control hit directly to its caller so the last hit cannot hold a document through a process-wide field. The Android self-test keeps weak references to prior Pages, Documents, and existing window realms at step boundaries.

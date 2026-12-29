@@ -67,9 +67,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     @JvmField var frameName = ""
     internal fun scriptRunner(): ScriptRunner? = scripts
 
-    /** Observes the existing window realm without creating it or keeping it alive. */
-    fun scriptRealmReferenceForDiagnostics(): java.lang.ref.WeakReference<app.palladium.engine.js.Realm>? =
-        scripts?.realmIfMade()?.let { java.lang.ref.WeakReference(it) }
+    /** Gets the existing window realm for an immediate diagnostics sample, without creating one. */
+    fun scriptRealmForDiagnostics(): app.palladium.engine.js.Realm? = scripts?.realmIfMade()
 
     /** The runner of this page, or (a frame whose scripts are off) an inert one made now: another window asked for its `document`. */
     internal fun scriptRunnerOrInert(): ScriptRunner? = scripts ?: inertRunner()

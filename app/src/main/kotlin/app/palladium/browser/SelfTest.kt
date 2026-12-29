@@ -44,7 +44,7 @@ internal class SelfTestPageHistory {
     private class Observation(shownPage: Page) {
         val page = WeakReference(shownPage)
         val document: WeakReference<Document> = WeakReference(shownPage.doc)
-        val realm = shownPage.scriptRealmReferenceForDiagnostics()
+        val realm = shownPage.scriptRealmForDiagnostics()?.let { WeakReference(it) }
     }
 
     private val observations = LinkedHashMap<Int, Observation>()

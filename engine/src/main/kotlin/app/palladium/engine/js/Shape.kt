@@ -52,6 +52,13 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val f
     /** Attribute bits of the name at slot [i]. */
     fun flagsAt(i: Int): Int = flags[i].toInt()
 
+    /** The existing transition for adding an ordinary writable, enumerable and configurable data property. */
+    internal fun defaultTransition(key: Any): Shape? {
+        val last = lastKey
+        if (lastFlags == PWEC && (last === key || last == key)) return lastChild
+        return transitions?.get(key)
+    }
+
     /** The shape with [key] added at slot [count] with attributes [f], or null when this shape may not grow (the object then goes to dictionary mode). */
     fun add(key: Any, f: Int): Shape? {
         if (count >= MAX_PROPS) return null

@@ -5,7 +5,6 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.*
 import app.palladium.engine.page.*
 import app.palladium.engine.paint.PaintOptions
-import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -191,7 +190,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         if (scheme !in setOf("http", "https", "about", "data", "file")) { listener?.onExternalUrl(this, url); return }
         history.getOrNull(index)?.scrollY = lastScrollY
         if (addHistory) { truncateForward(); history.add(HistoryEntry(url, url, 0.0, method, body, contentType)); index = history.size - 1 }
-        val gen = ++generation
+        val gen = synchronized(refreshTimer) {
+            refreshTask?.cancel(false)
+            refreshTask = null
+            ++generation
+        }
         http.prefersDark = darkMode
         val entry = history.getOrNull(index)   // the entry this load fills in
         val policy = referrerPolicy ?: if (referrer != null) page.referrerPolicy else entry?.referrerPolicy ?: ""
@@ -302,6 +305,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     private val refreshTimer = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } }
+        .also { it.removeOnCancelPolicy = true }
+    /** Accessed under the timer monitor so replacement and scheduling cannot race. */
+    private var refreshTask: Future<*>? = null
 
     /**
      * `<meta http-equiv=refresh content="N; url=...">`: after N seconds the tab loads that URL (as a replacement of the entry when N is 1 or less), unless the
@@ -314,14 +320,16 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val abs = UrlUtil.resolve(p.doc.url, r.second)
         if (abs.startsWith("javascript:", ignoreCase = true)) return
         platform.log("meta refresh: to $abs in ${r.first} s")
-        val source = WeakReference(p)
-        try {
-            refreshTimer.schedule({
-                if (gen == generation) source.get()?.let { from ->
-                    fromScript(from) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = from.url) }
+        val pageId = p.id
+        synchronized(refreshTimer) {
+            if (gen != generation || refreshTimer.isShutdown) return
+            refreshTask = refreshTimer.schedule({
+                val shown = page
+                if (shown.id == pageId && gen == generation) {
+                    fromScript(shown) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = shown.url) }
                 }
             }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (_: java.util.concurrent.RejectedExecutionException) {}
+        }
     }
 
     /**
@@ -651,7 +659,18 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun invalidate() { listener?.onInvalidate(this) }
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
-    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); refreshTimer.shutdownNow(); page.shutdown() }
+    fun close() {
+        Memory.unregister(this)
+        synchronized(refreshTimer) {
+            generation++
+            refreshTask?.cancel(false)
+            refreshTask = null
+            refreshTimer.shutdownNow()
+        }
+        current?.cancel(true)
+        loader.shutdownNow()
+        page.shutdown()
+    }
     private companion object {
         /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L
         private val REFRESH = Regex("""^\s*(\d+(?:\.\d*)?|\.\d+)\s*[;,]\s*(?:url\s*=\s*)?(['"]?)(.*?)\2\s*$""", RegexOption.IGNORE_CASE)

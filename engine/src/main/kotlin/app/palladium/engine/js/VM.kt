@@ -1036,10 +1036,10 @@ class VM(val realm: Realm) {
             if (sh === Shape.DICT) return
             val idx = sh.indexOf(key)
             if (idx >= 0) {
-                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, null, sh.flags[idx].toInt() and 8 != 0); return
+                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, sh.flags[idx].toInt() and 8 != 0); return
             }
             val nx = h.proto
-            if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3, null); return }
+            if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3); return }
             if (++depth > 3) return
             h = nx
             when (depth) { 1 -> h1 = h.shape; 2 -> h2 = h.shape; else -> h3 = h.shape }
@@ -1054,7 +1054,7 @@ class VM(val realm: Realm) {
             while (e != null) {
                 if (e.shape === id) {
                     if (e.idx >= 0) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
-                    val ns = e.newShape?.get()
+                    val ns = s.defaultTransition(key)
                     if (ns != null && o.extensible && icChainAbsent(o, e)) {
                         val n = s.count
                         if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
@@ -1089,11 +1089,11 @@ class VM(val realm: Realm) {
         val sh = o.shape
         if (sh === before) {   // an overwrite: the name was an own writable data property
             val idx = sh.indexOf(key)
-            if (idx >= 0 && sh.flags[idx].toInt() and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null, null)
+            if (idx >= 0 && sh.flags[idx].toInt() and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null)
             return
         }
         // an addition: one new slot, and nothing on the chain has the name (so no setter, no read-only property)
-        if (sh === Shape.DICT || sh.count != before.count + 1 || sh.keys[before.count] != key || sh.flags[before.count].toInt() != PWEC) return
+        if (sh.parent !== before || sh.keys[before.count] != key || sh.flags[before.count].toInt() != PWEC) return
         var h: JSObject = o; var depth = 0
         var h1: Shape? = null; var h2: Shape? = null; var h3: Shape? = null
         while (true) {
@@ -1104,7 +1104,7 @@ class VM(val realm: Realm) {
             if (hs === Shape.DICT || hs.indexOf(key) >= 0) return
             when (depth) { 1 -> h1 = hs; 2 -> h2 = hs; else -> h3 = hs }
         }
-        code.ics[ici] = PropIC.chain(code.ics[ici], before, -1, depth, h1, h2, h3, sh)
+        code.ics[ici] = PropIC.chain(code.ics[ici], before, -1, depth, h1, h2, h3)
     }
 
     /** DEFINE_PROP of an object literal: the same literal makes objects of one shape, so adding the name is a cached transition. */
@@ -1113,7 +1113,7 @@ class VM(val realm: Realm) {
         val id = s.cacheIdentity
         var e = code.ics[ici]
         while (e != null) {
-            val ns = if (e.shape === id) e.newShape?.get() else null
+            val ns = if (e.shape === id) s.defaultTransition(key) else null
             if (ns != null) {
                 val n = s.count
                 if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
@@ -1123,8 +1123,8 @@ class VM(val realm: Realm) {
         }
         o.defineOwnProperty(key, Desc(v, writable = true, enumerable = true, configurable = true))
         val sh = o.shape
-        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && s !== Shape.DICT && sh !== Shape.DICT && sh.count == s.count + 1 && sh.keys[s.count] == key && o.extensible && sh.flags[s.count].toInt() == PWEC)
-            code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null, sh)
+        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && sh.parent === s && sh.keys[s.count] == key && o.extensible && sh.flags[s.count].toInt() == PWEC)
+            code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null)
     }
 
     // ---- property access
