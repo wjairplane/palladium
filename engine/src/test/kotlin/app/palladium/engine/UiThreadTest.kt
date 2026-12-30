@@ -71,7 +71,7 @@ class UiThreadTest {
             "hit test (tap, long press)" to { p.tree?.let { p.hitTestTree(it, 20.0, 20.0, opts) }; Unit },
             "scroll (Tab.lastScrollY/X -> page scroll events)" to { t.lastScrollY = 120.0; t.lastScrollX = 0.0; t.lastScrollY = 0.0 },
             "scroll an inner box (Page.boxScrolled)" to { val b = el("box"); b.scrollTop = 20.0; p.boxScrolled(b) },
-            "viewport change (MainActivity.onViewportChanged)" to { t.deviceWidth = 400.0; p.deviceWidth = 400.0; p.deviceHeight = 700.0; p.dirty = true; p.deviceWidth = 412.0; p.deviceHeight = 800.0 },
+            "viewport change (MainActivity.onViewportChanged)" to { t.updateViewport(400.0, 700.0); t.updateViewport(412.0, 800.0) },
             "dark mode" to { t.darkMode = true; p.darkMode = true; p.darkMode = false; t.darkMode = false },
             "visibility (onPause/onResume, tab switch)" to { t.visible = false; t.visible = true },
             "tap on a link with a click listener" to { t.click(el("link")) },

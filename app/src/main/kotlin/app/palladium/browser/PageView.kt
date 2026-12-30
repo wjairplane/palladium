@@ -18,10 +18,12 @@ import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.layout.BlockBox
 import app.palladium.engine.layout.RenderTree
+import app.palladium.engine.layout.ReplacedBox
 import app.palladium.engine.paint.ContentCountingGfx
 import app.palladium.engine.paint.Highlight
 import app.palladium.engine.paint.PaintOptions
 import app.palladium.engine.selftest.TapTarget
+import app.palladium.engine.selftest.findMediaPlayTarget
 import app.palladium.engine.selftest.findTapTarget
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
@@ -94,12 +96,13 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         layoutPending = true
         layoutExec.submit {
             val start = SystemClock.uptimeMillis()
-            val laidOut = try { page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e); logFailure("layout failed", e); null }
+            try { page.ensureLayout() } catch (e: Throwable) { android.util.Log.e("Palladium", "layout", e); logFailure("layout failed", e) }
             val end = SystemClock.uptimeMillis()
             main.post {
                 layoutPending = false
                 if (tab?.page !== page) { requestLayoutAsync(); invalidate(); return@post }
-                if (laidOut != null && laidOut.doc === page.doc) tree = laidOut
+                // The loader may have published a newer tree since the layout thread finished.
+                page.tree?.takeIf { it.doc === page.doc }?.let { tree = it }
                 nextLayoutAt = end + minOf(end - start, 1000L)
                 scriptScroll?.let { s -> scrollXc = s[0]; scrollYc = s[1]; if (!page.dirty) scriptScroll = null; clampScroll(); onScrollChanged?.invoke(scrollYc) }
                 clampScroll(); invalidate(); if (page.dirty) requestLayoutAsync()
@@ -337,6 +340,22 @@ class PageView(context: Context, private val measurer: AndroidMeasurer) : View(c
         val initial = screenRectOf(e)?.let { r -> (r[0] + r[2] * fx) / scale to (r[1] + r[3] * fy) / scale }
         val options = opts()
         return findTapTarget(e, tr, options, fx, fy, initial) { x, y -> page.hitTestTree(tr, x, y, options) }
+    }
+
+    fun selfTestMediaPlayTarget(e: Element): TapTarget? {
+        resetZoomForNewDoc()
+        val page = tab?.page ?: return null
+        val tr = tree?.takeIf { it.doc === page.doc } ?: page.tree ?: return null
+        val owner = page.ownerOf(e) ?: return null
+        val ownerTree = if (owner === page) tr else owner.tree ?: return null
+        val box = ownerTree.boxes[e] as? ReplacedBox ?: return null
+        val (boxX, boxY) = if (owner === page) tr.layout.docPos(box)
+        else page.absoluteRect(e)?.let { it[0] to it[1] } ?: return null
+        val options = opts()
+        return findMediaPlayTarget(box, boxX - scrollXc, boxY - scrollYc, options) { x, y ->
+            owner.lastControlHit = null
+            if (page.hitTestTree(tr, x, y, options) === e) owner.lastControlHit else null
+        }.also { if (it == null) owner.lastControlHit = null }
     }
 
     /** Screen rect (px) of an element's border box, or null. */

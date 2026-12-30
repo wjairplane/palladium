@@ -315,26 +315,45 @@ class SelfTestController(
     override fun scrollToFraction(fraction: Double): String { pageView.scrollToY(maxScroll() * fraction); return "scrolled to y=${pageView.scrollYc.toInt()} of ${maxScroll().toInt()}" }
     override fun currentUrl(): String = tab.url
     override fun pageSummary(): String = "${tab.url} | title: ${tab.title}"
+    override fun viewportDiagnostics(): String {
+        fun size(w: Double, h: Double) = "${w.toInt()} x ${h.toInt()}"
+        val page = tab.page
+        val view = size(pageView.deviceCssWidth(), pageView.deviceCssHeight())
+        val device = size(page.deviceWidth, page.deviceHeight)
+        val layout = page.tree?.engine?.env?.let { "${size(it.vw, it.vh)} (built for ${size(it.deviceW, it.deviceH)})" } ?: "pending"
+        return "view $view, page device $device, page layout $layout CSS px"
+    }
     override fun scriptsLive(): String = "scripts " + (if (tab.scriptsBusy) "still live (timers or frames pending)" else "not busy (no timers or frames pending)") + ", tab visible " + tab.visible
 
     override fun tapSelector(selectors: List<String>): String = tapSelectorAt(selectors, 0.5, 0.5)
 
-    override fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String {
+    override fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String =
+        tapMatching(selectors, fx, fy, mediaPlay = false)
+
+    override fun tapMediaPlay(selectors: List<String>): String = tapMatching(selectors, 0.5, 0.5, mediaPlay = true)
+
+    private fun tapMatching(selectors: List<String>, fx: Double, fy: Double, mediaPlay: Boolean): String {
         if (tab.page.doc.documentElement == null) return "no document"
+        val action = if (mediaPlay) "tap-media-play" else "tap-selector"
         var missed: String? = null
         for (sel in selectors) {
             for (el in matchesAcrossFrames(sel).take(4)) {
                 pageView.ensureVisible(el)
-                val target = pageView.selfTestTarget(el, fx, fy)
+                val target = if (mediaPlay) pageView.selfTestMediaPlayTarget(el) else pageView.selfTestTarget(el, fx, fy)
                 if (target == null) {
-                    if (missed == null) missed = "skipped '$sel': no visible point hit the selected element or a descendant"
+                    if (missed == null) missed = if (mediaPlay) "skipped '$sel': no visible Play control hit"
+                    else "skipped '$sel': no visible point hit the selected element or a descendant"
                     // Media pages contain multiple samples. Only the first is part of the test.
                     if (el.localName == "video" || el.localName == "audio") break
                     continue
                 }
                 val at = "(${(target.x * pageView.scale).toInt()},${(target.y * pageView.scale).toInt()})"
-                tab.click(target.node, "$at y=${pageView.scrollYc.toInt()} [self-test tap-selector $sel]")
-                val hitNote = if (target.node === el) "hit the element" else "hit a descendant"
+                tab.click(target.node, "$at y=${pageView.scrollYc.toInt()} [self-test $action $sel]")
+                val hitNote = when {
+                    mediaPlay -> "hit Play"
+                    target.node === el -> "hit the element"
+                    else -> "hit a descendant"
+                }
                 return "tapped <${el.localName}${el.getAttribute("class")?.let { " class=" + it.take(40) } ?: ""}> matching '$sel' at $at, $hitNote (the tap: line follows in the log)"
             }
         }

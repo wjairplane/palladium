@@ -32,6 +32,7 @@ class FakeHost : SelfTestHost {
     override fun scrollBy(px: Int): String { calls.add("scrollBy $px@$now"); return "scrolled $px" }
     override fun scrollToFraction(fraction: Double): String { calls.add("scrollTo %.2f@$now".format(java.util.Locale.US, fraction)); return "scrolled to $fraction" }
     override fun tapSelector(selectors: List<String>): String { calls.add("tap $selectors@$now"); if (failTap) error("boom"); return "tapped ${selectors.first()}" }
+    override fun tapMediaPlay(selectors: List<String>): String { calls.add("play $selectors@$now"); return "hit Play" }
     override fun typeText(selectors: List<String>, text: String): String { calls.add("type $selectors=$text@$now"); return "typed $text" }
     override fun pressKey(key: String): String { calls.add("key $key@$now"); return "pressed $key" }
     override fun scriptsLive(): String { calls.add("live@$now"); return "scripts live: yes" }
@@ -354,6 +355,13 @@ class SelfTestActionsTest {
         assertTrue(r.contains("action: +2 s tap-selector: tapped button.theme"))
     }
 
+    @Test fun tapMediaPlayUsesTheNativeControlAction() {
+        val d = run(act(3.0, "tap-media-play", "selectors" to listOf("video[controls]"), shot = 1.0))
+        assertTrue(d.host.calls.contains("play [video[controls]]@4000"))
+        assertEquals(listOf("01-act-t4.jpg@5000"), d.host.shots)
+        assertTrue(d.finished.single().report.contains("action: +3 s tap-media-play: hit Play"))
+    }
+
     @Test fun tapSelectorWithoutSelectorIsSkippedAndAFailingTapIsNotFatal() {
         val d = Driver(plan(step("Act", 4.0, emptyList(), listOf(act(1.0, "tap-selector"), act(2.0, "tap-selector", "selector" to "x"))), step("Next", 1.0)))
         d.host.failTap = true
@@ -481,10 +489,11 @@ class ShippedPlanTest {
         assertEquals(listOf(4.0, 6.0, 10.0, 20.0, 30.0, 45.0), cloudflare.shotsAtSec)
         val mp4 = p.steps.first { it.label.startsWith("media: sample MP4") }
         assertEquals("https://samplelib.com/sample-mp4.html", mp4.url)
-        assertEquals(listOf("tap-selector"), mp4.actions.map { it.kind })
         val webm = p.steps.first { it.label.startsWith("media: sample WebM") }
         for (video in listOf(mp4, webm)) {
             val tap = video.actions.single()
+            assertEquals("tap-media-play", tap.kind, video.label)
+            assertEquals(listOf("video[controls]"), tap.selectors(), video.label)
             assertEquals(3.0, tap.atSec)
             assertEquals(35.0, video.waitSec)
             val shots = SelfTestTimeline.of(video).events.filter { it.kind == SelfTestTimeline.Kind.SHOT }.map { it.atMs }
@@ -494,7 +503,11 @@ class ShippedPlanTest {
             )
             assertTrue(tap.atSec + checkNotNull(tap.shotAfterSec) !in video.shotsAtSec)
         }
-        assertEquals(0.06, p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single().num("fx"))
+        val audioTap = p.steps.first { it.label.startsWith("media: sample MP3") }.actions.single()
+        assertEquals("tap-media-play", audioTap.kind)
+        assertEquals(listOf("audio[controls]"), audioTap.selectors())
+        assertEquals(3.0, audioTap.atSec)
+        assertEquals(6.0, audioTap.shotAfterSec)
         val yt = p.steps[17]
         assertNull(yt.referrer)
         assertEquals(p.steps[14].url, yt.url)
@@ -529,7 +542,7 @@ class ShippedPlanTest {
         assertEquals(listOf(6.0, 14.0, 20.0), results.shotsAtSec.filter { it <= results.actions.first().atSec })
         assertEquals(true, results.actions.last().params["onlyIfNavigated"])
         assertTrue(p.steps.all { it.check?.isNotBlank() == true })
-        assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "back", "wait", "stop-scripts-check", "type", "key") } })
+        assertTrue(p.steps.none { s -> s.actions.any { it.kind !in setOf("reload", "hide-and-show", "scroll", "tap-selector", "tap-media-play", "back", "wait", "stop-scripts-check", "type", "key") } })
     }
 
     @Test fun baselineAndRepeatNewsVisitsCaptureTheSameEarlyAndSettledViews() {

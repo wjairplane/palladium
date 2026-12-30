@@ -29,8 +29,10 @@ interface SelfTestHost {
     fun scrollToFraction(fraction: Double): String
     /** Tap the first element matching one of [selectors] (tried in order) the way a finger would. */
     fun tapSelector(selectors: List<String>): String
-    /** Like [tapSelector], at [fx], [fy] (0..1) of the element's box instead of its centre (the play button of a media control is at the left end). */
+    /** Like [tapSelector], at [fx], [fy] (0..1) of the element's box instead of its centre. */
     fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String = tapSelector(selectors)
+    /** Tap a visible native Play control on the first matching media element, using the normal hit test. */
+    fun tapMediaPlay(selectors: List<String>): String = "skipped: this host cannot tap media controls"
     /** Type [text] into the first field matching one of [selectors] (focus and input events as a keyboard would cause, no editor shown). */
     fun typeText(selectors: List<String>, text: String): String = "skipped: this host cannot type"
     /** Press [key] ("Enter") in the focused field: the page's key handlers, then the default action (submit). */
@@ -39,6 +41,8 @@ interface SelfTestHost {
     fun scriptsLive(): String
     /** The tab's top-level URL and document title now (for the report's "final page" line); empty if the host can't say. */
     fun pageSummary(): String = ""
+    /** Optional view and page dimensions at the end of the step. */
+    fun viewportDiagnostics(): String = ""
     /** Optional memory observations made at the end of the step, with a one-based [stepIndex]. */
     fun stepMemoryDiagnostics(stepIndex: Int): String = ""
 }
@@ -75,6 +79,7 @@ class SelfTestStepResult(val index: Int, val step: SelfTestStep, val startedWall
     var heapUsedMb = -1L
     var heapMaxMb = -1L
     var peakHeapMb = -1L
+    internal var viewportDiagnostics = ""
     internal var memoryDiagnostics = ""
     internal val oomNotes = ArrayList<String>()
 
@@ -296,13 +301,16 @@ class SelfTestRunner(
             val f = a.num("fraction"); val px = a.num("px")
             if (f != null) host.scrollToFraction(f) else if (px != null) host.scrollBy(px.toInt()) else "skipped: scroll needs \"px\" or \"to\": \"bottom\""
         }
-        "tap-selector" -> {
+        "tap-selector", "tap-media-play" -> {
             val sel = a.selectors()
             urlBeforeTap = null
-            if (sel.isEmpty()) "skipped: tap-selector needs a \"selector\""
+            if (sel.isEmpty()) "skipped: ${a.kind} needs a \"selector\""
             else {
                 val before = host.currentUrl()
-                host.tapSelectorAt(sel, a.num("fx") ?: 0.5, a.num("fy") ?: 0.5).also { urlBeforeTap = before }
+                val note = if (a.kind == "tap-media-play") host.tapMediaPlay(sel)
+                else host.tapSelectorAt(sel, a.num("fx") ?: 0.5, a.num("fy") ?: 0.5)
+                urlBeforeTap = before
+                note
             }
         }
         "type" -> { val sel = a.selectors(); val text = a.str("text"); if (sel.isEmpty() || text == null) "skipped: type needs a \"selector\" and a \"text\"" else host.typeText(sel, text) }
@@ -340,6 +348,7 @@ class SelfTestRunner(
         sampleHeap(c)
         showAgain(c)
         safe { host.pageSummary() }.takeIf { it.isNotEmpty() }?.let { c.actions.add("final page: $it") }
+        c.viewportDiagnostics = safe { host.viewportDiagnostics() }
         c.memoryDiagnostics = try { host.stepMemoryDiagnostics(c.index) } catch (e: Throwable) { "unavailable" }
         c.completed = true
         if (c.index < steps.size) { startStep(c.index); return null }
@@ -446,6 +455,7 @@ object SelfTestReport {
             if (r.completed) sb.append("waited: ${SelfTestTimeline.fmt(r.waitedMs)} s after the load\n")
             else if (r.load != LoadOutcome.NOT_FINISHED) sb.append("waited: ${SelfTestTimeline.fmt(r.waitedMs)} s, then the step was cut short\n")
             for (a in r.actions) sb.append("action: ").append(a).append('\n')
+            if (r.viewportDiagnostics.isNotEmpty()) sb.append("viewport: ").append(r.viewportDiagnostics).append('\n')
             if (r.heapUsedMb >= 0) sb.append("java heap at the end of the wait: used ${r.heapUsedMb} of max ${r.heapMaxMb} MB\n")
             if (r.peakHeapMb >= 0) sb.append("highest observed java heap: ${r.peakHeapMb} MB\n")
             if (r.memoryDiagnostics.isNotEmpty()) sb.append("memory diagnostics: ").append(r.memoryDiagnostics).append('\n')

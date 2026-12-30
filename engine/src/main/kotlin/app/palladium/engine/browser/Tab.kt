@@ -68,6 +68,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     @Volatile private var generation = 0
     /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
     @Volatile private var loadingPage: Page? = null
+    private val viewportLock = Any()
     private val loader = Executors.newSingleThreadExecutor { r -> Memory.guard(Thread(r, "palladium-loader")).also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
     init { Memory.register(this) }
@@ -83,6 +84,29 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     override fun pagesInUse(): List<Page> = listOfNotNull(page, loadingPage).distinct()
+
+    /** A measured viewport applies both to the displayed document and to one still loading behind it. */
+    fun updateViewport(width: Double, height: Double) {
+        synchronized(viewportLock) {
+            deviceWidth = width
+            deviceHeight = height
+            val shown = page
+            shown.updateViewport(width, height)
+            loadingPage?.takeIf { it !== shown }?.updateViewport(width, height)
+        }
+    }
+
+    private fun publishPage(p: Page, finished: Boolean) {
+        val old = synchronized(viewportLock) {
+            p.updateViewport(deviceWidth, deviceHeight)
+            val previous = page
+            page = p
+            if (finished) loadingPage = null
+            previous
+        }
+        p.setScriptsVisible(visible)
+        if (old !== p) old.release()
+    }
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
     val title: String get() = page.title.ifEmpty { url }
@@ -210,13 +234,19 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             try {
                 val t0 = System.nanoTime()
                 fun since() = (System.nanoTime() - t0) / 1_000_000
-                val p = newPage().also { loaded = it; loadingPage = it }
+                val p = newPage().also {
+                    loaded = it
+                    synchronized(viewportLock) {
+                        it.updateViewport(deviceWidth, deviceHeight)
+                        loadingPage = it
+                    }
+                }
                 p.timing.startNanos = t0
                 // private tabs: their timing line only, no samples
                 p.profiling = !private
                 val measure0 = platform.measurer.stats?.snapshot()
                 prof = if (private) null else app.palladium.engine.page.Profiler.begin("load of").also { p.loadProfile = it }
-                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
+                p.devicePixelRatio = devicePixelRatio; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
                 p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
@@ -254,12 +284,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 entry?.let { if (p.url == resp.url) it.url = resp.url; it.title = p.title.ifEmpty { resp.url }; it.docId = p.id }
                 progress = 85
                 val l0 = System.nanoTime()
-                if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
-                else p.layout()
+                p.ensureLayout()   // shown early and nothing changed since: no second full layout
                 p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
-                val old = page
-                page = p; loadingPage = null; p.setScriptsVisible(visible)
-                if (old !== p) old.release()
+                publishPage(p, finished = true)
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 val c0 = System.nanoTime()
@@ -288,11 +315,12 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 val msg = if (oom) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
                 // the error page is tiny, but with the heap full even it can fail: then the old page stays and the listener still hears of it
                 try {
-                    val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
+                    val p = newPage()
+                    synchronized(viewportLock) { p.updateViewport(deviceWidth, deviceHeight) }
+                    p.devicePixelRatio = devicePixelRatio
                     p.loadHtml(errorPage(url, msg), url)
                     p.layout()
-                    val old = page; page = p
-                    if (old !== p) old.release()
+                    publishPage(p, finished = true)
                 } catch (e2: Throwable) { platform.log("load: the error page failed too: ${e2.javaClass.simpleName}") }
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
@@ -342,9 +370,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val t0 = System.nanoTime()
         try { p.layout() } catch (e: Exception) { return false }
         p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
-        val old = page
-        page = p; p.setScriptsVisible(visible)
-        if (old !== p) old.release()
+        publishPage(p, finished = false)
         listener?.onInvalidate(this)
         return true
     }

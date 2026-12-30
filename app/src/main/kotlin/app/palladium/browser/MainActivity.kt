@@ -472,13 +472,9 @@ class MainActivity : Activity(), TabListener {
 
     private fun onViewportChanged() {
         val w = pageView.deviceCssWidth(); val h = pageView.deviceCssHeight()
-        for (t in tabs) {
-            val dw = if (store.desktopMode) 1024.0 else w
-            // the same size again (the view measured after coming back to the screen) changes nothing: no resize event, no layout
-            val changed = Math.abs(t.page.deviceWidth - dw) > 0.01 || Math.abs(t.page.deviceHeight - h) > 0.01
-            t.deviceWidth = dw; t.deviceHeight = h; t.page.deviceWidth = dw; t.page.deviceHeight = h
-            if (changed) t.page.dirty = true
-        }
+        if (w <= 0 || h <= 0) return
+        val dw = if (store.desktopMode) 1024.0 else w
+        for (t in tabs) t.updateViewport(dw, h)
         pageView.requestLayoutAsync(); pageView.invalidate()
     }
 
@@ -505,8 +501,9 @@ class MainActivity : Activity(), TabListener {
         t.searchTemplate = store.searchEngine
         t.darkMode = store.darkMode
         t.javascriptEnabled = store.javascript
-        t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
-        t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
+        val w = pageView.deviceCssWidth().takeIf { it > 0 } ?: resources.displayMetrics.widthPixels / dp.toDouble()
+        val h = pageView.deviceCssHeight().takeIf { it > 0 } ?: resources.displayMetrics.heightPixels / dp.toDouble()
+        t.updateViewport(if (store.desktopMode) 1024.0 else w, h)
         t.devicePixelRatio = resources.displayMetrics.density.toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
         t.visible = false
@@ -899,7 +896,6 @@ class MainActivity : Activity(), TabListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        onViewportChanged()
         val night = Colors.isNight(this)
         if (night != lastNight) {   // the system switched between light and dark: open screens are closed and the chrome is coloured again
             lastNight = night

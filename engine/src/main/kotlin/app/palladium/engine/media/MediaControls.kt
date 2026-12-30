@@ -28,6 +28,14 @@ object MediaControls {
         return Layout(Rect(0.0, by, w, barH), play, time, seek, mute)
     }
 
+    /** Keep the center button clear of the seek thumb even when the control row reaches the picture center. */
+    fun videoPlayOverlay(w: Double, h: Double): Rect {
+        val aboveThumb = (h - minOf(BAR_H, h) / 2 - 6.0).coerceAtLeast(0.0)
+        val radius = minOf(28.0, w / 2, aboveThumb / 2)
+        val centerY = minOf(h / 2, aboveThumb - radius)
+        return Rect(w / 2 - radius, centerY - radius, radius * 2, radius * 2)
+    }
+
     fun format(sec: Double): String {
         if (sec.isNaN() || sec < 0) return "0:00"
         if (sec.isInfinite()) return "live"

@@ -1,5 +1,6 @@
 package app.palladium.engine
 
+import app.palladium.engine.browser.Tab
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.layout.*
@@ -8,6 +9,8 @@ import app.palladium.engine.net.HttpClient
 import app.palladium.engine.net.Response
 import app.palladium.engine.page.*
 import app.palladium.engine.paint.*
+import app.palladium.engine.selftest.TapTarget
+import app.palladium.engine.selftest.findMediaPlayTarget
 import java.lang.ref.WeakReference
 import org.junit.jupiter.api.Timeout
 import kotlin.test.*
@@ -96,11 +99,11 @@ class MediaPaintTest {
     @Test fun tapsOnControlsAreHitTestedAsControlsOfTheVideoElement() {
         val p = open("<video id=v controls src='/a.mp4' width=320 height=180></video>")
         paint(p); until("a player") { fake.players.size == 1 }
-        fake.players[0].metadata(MediaInfo(100.0, 320, 180, hasVideo = true)); fake.players[0].firstFrame()
+        fake.players[0].metadata(MediaInfo(4000.0, 320, 180, hasVideo = true)); fake.players[0].firstFrame()
         val tree = p.ensureLayout(); val v = p.doc.getElementById("v")!!
         val opts = PaintOptions(0.0, 0.0, 400.0, 600.0)
         fun hit(x: Double, y: Double): Pair<Node?, MediaHit?> { p.lastControlHit = null; val n = p.hitTestTree(tree, x, y, opts); return n to p.lastControlHit }
-        val l = MediaControls.layout(320.0, 180.0, false)
+        val l = MediaControls.layout(320.0, 180.0, false, hoursLong = true)
         fun kindAt(rc: MediaControls.Rect, fx: Double = 0.5): Pair<MediaControls.Kind?, Double?> { val (n, m) = hit(rc.x + rc.w * fx, rc.y + rc.h / 2); assertSame(v, n); return m?.kind to m?.fraction }
         assertEquals(MediaControls.Kind.PLAY, kindAt(l.play).first)
         assertEquals(MediaControls.Kind.MUTE, kindAt(l.mute!!).first)
@@ -108,6 +111,82 @@ class MediaPaintTest {
         assertEquals(MediaControls.Kind.SURFACE, hit(160.0, 60.0).second?.kind)
         // outside the video nothing is a control
         assertNull(hit(380.0, 300.0).second)
+    }
+
+    @Test fun aCompactPausedVideoPlaysAtThePictureCenterAndSeeksOnTheTrack() {
+        val http = HttpClient().apply {
+            replay = { req -> Response(req.url, 200, mapOf("content-type" to listOf("video/mp4")), ByteArray(2000)) }
+        }
+        val tab = Tab(platform, http)
+        try {
+            val p = tab.page
+            p.loadHtml("<!doctype html><style>body{margin:0}video{display:block}</style><video id=v controls src='/a.mp4' width=120 height=60></video>", "https://example.test/")
+            paint(p)
+            until("a player") { fake.players.size == 1 }
+            val player = fake.players.single()
+            player.metadata(MediaInfo(100.0, 320, 180, hasVideo = true))
+            player.firstFrame()
+            val v = p.doc.getElementById("v")!!
+            val st = p.media()!!.stateFor(v)!!
+            until("a paused first frame") { st.duration == 100.0 && st.frame() != null }
+            val tree = p.ensureLayout()
+            val opts = PaintOptions(0.0, 0.0, 400.0, 600.0)
+            fun hit(x: Double, y: Double): Node? {
+                p.lastControlHit = null
+                return p.hitTestTree(tree, x, y, opts)
+            }
+
+            val center = hit(60.0, 30.0)
+            assertSame(v, center)
+            assertEquals(MediaControls.Kind.PLAY, p.lastControlHit?.kind)
+            tab.click(center)
+            until("playback started") { player.playing }
+            assertTrue(player.lastSeek.isNaN())
+            hit(60.0, 30.0)
+            assertEquals(MediaControls.Kind.SEEK, p.lastControlHit?.kind, "the overlay disappears during playback")
+
+            val play = MediaControls.layout(120.0, 60.0, false).play
+            val pause = hit(play.x + play.w / 2, play.y + play.h / 2)
+            assertEquals(MediaControls.Kind.PLAY, p.lastControlHit?.kind)
+            tab.click(pause)
+            until("playback paused") { !player.playing }
+
+            val track = MediaControls.layout(120.0, 60.0, false).seek
+            val seek = hit(track.x + track.w / 2, track.y + track.h / 2)
+            assertEquals(MediaControls.Kind.SEEK, p.lastControlHit?.kind)
+            tab.click(seek)
+            until("paused seek reached 50 s") { player.lastSeek == 50.0 }
+            assertFalse(player.playing)
+        } finally {
+            tab.close()
+        }
+    }
+
+    @Test fun selfTestTargetsVisiblePlayControlsAcrossMediaSizes() {
+        val p = open("""
+            <video id=compact controls preload=none src='/a.mp4' style='display:block;width:120px;height:60px;border:2px solid;padding:8px'></video>
+            <video id=wide controls preload=none src='/a.mp4' style='display:block;width:320px;height:180px'></video>
+            <audio id=audio controls preload=none src='/a.mp3'></audio>
+        """.trimIndent())
+        paint(p)
+        val tree = p.ensureLayout()
+        val options = PaintOptions(0.0, 0.0, 400.0, 600.0)
+        fun target(id: String, hitOptions: PaintOptions = options): TapTarget? {
+            val el = p.doc.getElementById(id)!!
+            val box = tree.boxes[el] as ReplacedBox
+            val (x, y) = tree.layout.docPos(box)
+            return findMediaPlayTarget(box, x - hitOptions.scrollX, y - hitOptions.scrollY, hitOptions) { px, py ->
+                p.lastControlHit = null
+                if (p.hitTestTree(tree, px, py, hitOptions) === el) p.lastControlHit else null
+            }
+        }
+        assertEquals(70.0, assertNotNull(target("compact")).x)
+        assertEquals(160.0, assertNotNull(target("wide")).x)
+        assertEquals(20.0, assertNotNull(target("audio")).x)
+        val belowOverlay = PaintOptions(scrollY = 46.0, viewportW = 400.0, viewportH = 600.0)
+        assertEquals(30.0, assertNotNull(target("compact", belowOverlay)).x, "fall back to bar Play")
+        val onlySeekVisible = PaintOptions(scrollX = 45.0, scrollY = 46.0, viewportW = 400.0, viewportH = 600.0)
+        assertNull(target("compact", onlySeekVisible), "don't mistake a seek hit for Play")
     }
 
     @Test fun aControlHitDoesNotRetainTheReleasedPage() {

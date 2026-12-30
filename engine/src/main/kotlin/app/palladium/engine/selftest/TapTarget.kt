@@ -3,6 +3,10 @@ package app.palladium.engine.selftest
 import app.palladium.engine.dom.Element
 import app.palladium.engine.dom.Node
 import app.palladium.engine.layout.RenderTree
+import app.palladium.engine.layout.ReplacedBox
+import app.palladium.engine.layout.ReplacedKind
+import app.palladium.engine.media.MediaControls
+import app.palladium.engine.media.MediaHit
 import app.palladium.engine.paint.HitGfx
 import app.palladium.engine.paint.PaintHost
 import app.palladium.engine.paint.PaintOptions
@@ -43,4 +47,32 @@ fun findTapTarget(
     Painter(tree, tree.layout.measurer, object : PaintHost {}, options).also { it.cullMargin = 0.0 }.paint(trace)
     for ((x, y) in points) probe(x, y)?.let { return it }
     return null
+}
+
+/** Find a visible native Play control. A hit on the media element alone could be the seek bar. */
+fun findMediaPlayTarget(
+    box: ReplacedBox, boxX: Double, boxY: Double, options: PaintOptions,
+    hit: (Double, Double) -> MediaHit?
+): TapTarget? {
+    val element = box.element ?: return null
+    if (!element.hasAttribute("controls")) return null
+    val audio = box.kind == ReplacedKind.AUDIO
+    if (!audio && box.kind != ReplacedKind.VIDEO) return null
+    val w = box.contentW
+    val h = box.contentH
+    val cx = boxX + box.bl + box.pl
+    val cy = boxY + box.bt + box.pt
+    fun probe(control: MediaControls.Rect): TapTarget? {
+        val left = maxOf(0.0, cx, cx + control.x)
+        val top = maxOf(0.0, cy, cy + control.y)
+        val right = minOf(options.viewportW, cx + w, cx + control.x + control.w)
+        val bottom = minOf(options.viewportH, cy + h, cy + control.y + control.h)
+        if (left >= right || top >= bottom) return null
+        val x = (left + right) / 2
+        val y = (top + bottom) / 2
+        val target = hit(x, y) ?: return null
+        return if (target.element === element && target.kind == MediaControls.Kind.PLAY) TapTarget(element, x, y) else null
+    }
+    if (!audio) probe(MediaControls.videoPlayOverlay(w, h))?.let { return it }
+    return probe(MediaControls.layout(w, h, audio).play)
 }
