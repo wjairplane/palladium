@@ -8,6 +8,7 @@ import app.palladium.engine.paint.PaintOptions
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.ScheduledThreadPoolExecutor
 
 class HistoryEntry(var url: String, var title: String, var scrollY: Double = 0.0, val method: String = "GET", val body: ByteArray? = null, val contentType: String? = null) {
     /** [Page.id] of the document this entry belongs to (0 = not known): moving between entries of the open document doesn't reload. */
@@ -67,6 +68,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     @Volatile private var generation = 0
     /** The page being loaded (its scripts already run and may navigate), until it replaces [page]. */
     @Volatile private var loadingPage: Page? = null
+    private val viewportLock = Any()
     private val loader = Executors.newSingleThreadExecutor { r -> Memory.guard(Thread(r, "palladium-loader")).also { it.isDaemon = true; app.palladium.engine.page.Profiler.watch(it) } }
     private var current: Future<*>? = null
     init { Memory.register(this) }
@@ -82,6 +84,29 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     }
 
     override fun pagesInUse(): List<Page> = listOfNotNull(page, loadingPage).distinct()
+
+    /** A measured viewport applies both to the displayed document and to one still loading behind it. */
+    fun updateViewport(width: Double, height: Double) {
+        synchronized(viewportLock) {
+            deviceWidth = width
+            deviceHeight = height
+            val shown = page
+            shown.updateViewport(width, height)
+            loadingPage?.takeIf { it !== shown }?.updateViewport(width, height)
+        }
+    }
+
+    private fun publishPage(p: Page, finished: Boolean) {
+        val old = synchronized(viewportLock) {
+            p.updateViewport(deviceWidth, deviceHeight)
+            val previous = page
+            page = p
+            if (finished) loadingPage = null
+            previous
+        }
+        p.setScriptsVisible(visible)
+        if (old !== p) old.release()
+    }
 
     val url: String get() = history.getOrNull(index)?.url ?: page.url
     val title: String get() = page.title.ifEmpty { url }
@@ -168,8 +193,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     /**
      * Load [url]. [referrer] is the page that started it (null: the user, from the address bar), [userActivated] a navigation the user made
      * (a tap, typing; `Sec-Fetch-User`), [referrerPolicy] overrides the page's policy (`rel=noreferrer`, a link's `referrerpolicy`).
+     * [localHtml] supplies one in-memory about: document on the loader thread. The supplier is never saved in history
+     * or registered on the shared HTTP client, so ordinary navigations cannot trigger it.
      */
-    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null) {
+    fun load(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, addHistory: Boolean = true, referrer: String? = null, userActivated: Boolean = false, referrerPolicy: String? = null, localHtml: (() -> String)? = null) {
+        require(localHtml == null || url.startsWith("about:"))
         // same-document fragment navigation
         val cur = history.getOrNull(index)?.url
         if (method == "GET" && cur != null && url.contains('#') && url.substringBefore('#') == cur.substringBefore('#') && addHistory && !loading) {
@@ -186,7 +214,11 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         if (scheme !in setOf("http", "https", "about", "data", "file")) { listener?.onExternalUrl(this, url); return }
         history.getOrNull(index)?.scrollY = lastScrollY
         if (addHistory) { truncateForward(); history.add(HistoryEntry(url, url, 0.0, method, body, contentType)); index = history.size - 1 }
-        val gen = ++generation
+        val gen = synchronized(refreshTimer) {
+            refreshTask?.cancel(false)
+            refreshTask = null
+            ++generation
+        }
         http.prefersDark = darkMode
         val entry = history.getOrNull(index)   // the entry this load fills in
         val policy = referrerPolicy ?: if (referrer != null) page.referrerPolicy else entry?.referrerPolicy ?: ""
@@ -202,18 +234,26 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
             try {
                 val t0 = System.nanoTime()
                 fun since() = (System.nanoTime() - t0) / 1_000_000
-                val p = newPage().also { loaded = it; loadingPage = it }
+                val p = newPage().also {
+                    loaded = it
+                    synchronized(viewportLock) {
+                        it.updateViewport(deviceWidth, deviceHeight)
+                        loadingPage = it
+                    }
+                }
                 p.timing.startNanos = t0
                 // private tabs: their timing line only, no samples
                 p.profiling = !private
                 val measure0 = platform.measurer.stats?.snapshot()
                 prof = if (private) null else app.palladium.engine.page.Profiler.begin("load of").also { p.loadProfile = it }
-                p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
+                p.devicePixelRatio = devicePixelRatio; p.darkMode = darkMode; p.javascriptEnabled = javascriptEnabled
                 // scripts run 40 -> 80 of the progress bar; the page is shown as soon as it is styled, while they run
                 p.onScriptProgress = { done, total -> if (gen == generation && total > 0) progress = 40 + 40 * minOf(done, total) / total }
                 p.onBeforeScripts = { if (gen == generation && showEarly(p)) p.timing.firstShownMs = since() }
                 val resp: Response
-                if (scheme == "file") {
+                if (localHtml != null) {
+                    resp = Response(url, 200, mapOf("content-type" to listOf("text/html; charset=utf-8")), localHtml().toByteArray())
+                } else if (scheme == "file") {
                     val f = java.io.File(java.net.URI(url))
                     resp = Response(url, 200, mapOf("content-type" to listOf(if (f.name.endsWith(".htm") || f.name.endsWith(".html")) "text/html" else "text/plain")), f.readBytes())
                 } else {
@@ -244,12 +284,9 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 entry?.let { if (p.url == resp.url) it.url = resp.url; it.title = p.title.ifEmpty { resp.url }; it.docId = p.id }
                 progress = 85
                 val l0 = System.nanoTime()
-                if (p.treeStillCurrent()) p.dirty = false   // shown early and nothing changed since: no second full layout
-                else p.layout()
+                p.ensureLayout()   // shown early and nothing changed since: no second full layout
                 p.timing.layoutMs = (System.nanoTime() - l0) / 1_000_000
-                val old = page
-                page = p; loadingPage = null; p.setScriptsVisible(visible)
-                if (old !== p) old.release()
+                publishPage(p, finished = true)
                 p.startTimers()   // from here on its timers run in real time
                 listener?.onInvalidate(this)
                 val c0 = System.nanoTime()
@@ -278,11 +315,12 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
                 val msg = if (oom) "Not enough memory to load this page" else e.message ?: e.javaClass.simpleName
                 // the error page is tiny, but with the heap full even it can fail: then the old page stays and the listener still hears of it
                 try {
-                    val p = newPage(); p.deviceWidth = deviceWidth; p.deviceHeight = deviceHeight; p.devicePixelRatio = devicePixelRatio
+                    val p = newPage()
+                    synchronized(viewportLock) { p.updateViewport(deviceWidth, deviceHeight) }
+                    p.devicePixelRatio = devicePixelRatio
                     p.loadHtml(errorPage(url, msg), url)
                     p.layout()
-                    val old = page; page = p
-                    if (old !== p) old.release()
+                    publishPage(p, finished = true)
                 } catch (e2: Throwable) { platform.log("load: the error page failed too: ${e2.javaClass.simpleName}") }
                 listener?.onLoadFailed(this, url, msg)
                 listener?.onInvalidate(this)
@@ -294,19 +332,32 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         }
     }
 
-    private val refreshTimer by lazy { java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } } }
+    private val refreshTimer = ScheduledThreadPoolExecutor(1) { r -> Thread(r, "palladium-refresh").also { it.isDaemon = true } }
+        .also { it.removeOnCancelPolicy = true }
+    /** Accessed under the timer monitor so replacement and scheduling cannot race. */
+    private var refreshTask: Future<*>? = null
 
     /**
      * `<meta http-equiv=refresh content="N; url=...">`: after N seconds the tab loads that URL (as a replacement of the entry when N is 1 or less), unless the
      * user went elsewhere meanwhile. Google answers a script-less client this way (the `<noscript>` of its results page). A refresh without a URL is ignored.
      */
     private fun scheduleMetaRefresh(p: Page, gen: Int) {
+        if (gen != generation) return
         val m = p.doc.documentElement?.descendants()?.firstOrNull { it.isHtml("meta") && it.getAttribute("http-equiv")?.trim()?.lowercase() == "refresh" && it.hasAttribute("content") } ?: return
         val r = parseMetaRefresh(m.getAttribute("content") ?: return) ?: return
         val abs = UrlUtil.resolve(p.doc.url, r.second)
         if (abs.startsWith("javascript:", ignoreCase = true)) return
         platform.log("meta refresh: to $abs in ${r.first} s")
-        try { refreshTimer.schedule({ fromScript(p) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = p.url) } }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS) } catch (e: java.util.concurrent.RejectedExecutionException) {}
+        val pageId = p.id
+        synchronized(refreshTimer) {
+            if (gen != generation || refreshTimer.isShutdown) return
+            refreshTask = refreshTimer.schedule({
+                val shown = page
+                if (shown.id == pageId && gen == generation) {
+                    fromScript(shown) { if (gen == generation) load(abs, addHistory = r.first > 1.0, referrer = shown.url) }
+                }
+            }, (r.first * 1000).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
     }
 
     /**
@@ -319,9 +370,7 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
         val t0 = System.nanoTime()
         try { p.layout() } catch (e: Exception) { return false }
         p.timing.earlyLayoutMs = (System.nanoTime() - t0) / 1_000_000
-        val old = page
-        page = p; p.setScriptsVisible(visible)
-        if (old !== p) old.release()
+        publishPage(p, finished = false)
         listener?.onInvalidate(this)
         return true
     }
@@ -636,7 +685,18 @@ class Tab(val platform: Platform, val http: HttpClient, var listener: TabListene
     fun invalidate() { listener?.onInvalidate(this) }
     fun relayout() { page.dirty = true; listener?.onInvalidate(this) }
 
-    fun close() { Memory.unregister(this); generation++; current?.cancel(true); loader.shutdownNow(); page.shutdown() }
+    fun close() {
+        Memory.unregister(this)
+        synchronized(refreshTimer) {
+            generation++
+            refreshTask?.cancel(false)
+            refreshTask = null
+            refreshTimer.shutdownNow()
+        }
+        current?.cancel(true)
+        loader.shutdownNow()
+        page.shutdown()
+    }
     private companion object {
         /** Loads at least this slow get a profile in the log. */ const val PROFILE_LOAD_MS = 2000L
         private val REFRESH = Regex("""^\s*(\d+(?:\.\d*)?|\.\d+)\s*[;,]\s*(?:url\s*=\s*)?(['"]?)(.*?)\2\s*$""", RegexOption.IGNORE_CASE)

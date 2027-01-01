@@ -17,6 +17,8 @@ package app.palladium.engine.js
  * and fast path off: the reference behaviour the tests compare against.
  */
 class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val flags: ByteArray, @JvmField val count: Int, @JvmField val parent: Shape? = null) {
+    /** A property site can remember a shape's identity without keeping its realm's transition tree alive. */
+    @JvmField val cacheIdentity = Any()
     private val root: Shape = parent?.root ?: this
     private val maxTransitions = if (count == 0) ROOT_TRANSITIONS else MAX_TRANSITIONS
     private var lastKey: Any? = null
@@ -49,6 +51,13 @@ class Shape private constructor(@JvmField val keys: Array<Any?>, @JvmField val f
 
     /** Attribute bits of the name at slot [i]. */
     fun flagsAt(i: Int): Int = flags[i].toInt()
+
+    /** The existing transition for adding an ordinary writable, enumerable and configurable data property. */
+    internal fun defaultTransition(key: Any): Shape? {
+        val last = lastKey
+        if (lastFlags == PWEC && (last === key || last == key)) return lastChild
+        return transitions?.get(key)
+    }
 
     /** The shape with [key] added at slot [count] with attributes [f], or null when this shape may not grow (the object then goes to dictionary mode). */
     fun add(key: Any, f: Int): Shape? {

@@ -66,6 +66,10 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** The name of the browsing context this page is shown in (the iframe's `name`), for link and form targets. */
     @JvmField var frameName = ""
     internal fun scriptRunner(): ScriptRunner? = scripts
+
+    /** Gets the existing window realm for an immediate diagnostics sample, without creating one. */
+    fun scriptRealmForDiagnostics(): app.palladium.engine.js.Realm? = scripts?.realmIfMade()
+
     /** The runner of this page, or (a frame whose scripts are off) an inert one made now: another window asked for its `document`. */
     internal fun scriptRunnerOrInert(): ScriptRunner? = scripts ?: inertRunner()
     /** True if the document has an `<iframe>` (its runner is kept even without scripts: windows are made on demand). */
@@ -136,13 +140,31 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     val sheets = ArrayList<Pair<Stylesheet, String>>()      // author sheets in document order (sheet, media)
     val images = ConcurrentHashMap<String, Any>()          // url -> ImageInfo or MISSING
     val svgDocs = ConcurrentHashMap<String, Any>()
-    var tree: RenderTree? = null
+    @Volatile var tree: RenderTree? = null
     var layoutWidth = 980.0; var layoutHeight = 1600.0
+    private data class Viewport(val width: Double, val height: Double)
+    @Volatile private var viewport = Viewport(400.0, 800.0)
+    private val viewportLock = Any()
     /** The screen in CSS px; a change (rotation, desktop mode) reaches scripts as `resize` and media query `change` events. */
-    var deviceWidth = 400.0
-        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
-    var deviceHeight = 800.0
-        set(v) { if (changedPx(field, v)) { field = v; scripts?.layoutBridge?.environmentChanged() } }
+    var deviceWidth: Double
+        get() = viewport.width
+        set(v) { updateViewport(width = v) }
+    var deviceHeight: Double
+        get() = viewport.height
+        set(v) { updateViewport(height = v) }
+
+    /** Set both dimensions at once. This never waits for layout or a script holding the page monitor. */
+    internal fun updateViewport(width: Double? = null, height: Double? = null) {
+        synchronized(viewportLock) {
+            val old = viewport
+            val w = width?.takeIf { changedPx(old.width, it) } ?: old.width
+            val h = height?.takeIf { changedPx(old.height, it) } ?: old.height
+            if (w == old.width && h == old.height) return
+            viewport = Viewport(w, h)
+            dirty = true
+        }
+        scripts?.layoutBridge?.environmentChanged()
+    }
     var initialScale = 1.0
     var darkMode = false
         set(v) { if (field != v) { field = v; scripts?.layoutBridge?.environmentChanged() } }
@@ -606,27 +628,31 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     var canvasProvider: ((Element) -> Any?)? = null
 
     // ------------------------------------------------------------------ viewport
-    fun computeViewport() {
+    fun computeViewport() = synchronized(monitor) { computeViewport(viewport) }
+
+    private fun computeViewport(viewport: Viewport) {
         // a frame is laid out at the size of its box: no viewport meta, no zoom
-        if (parentPage != null) { layoutWidth = deviceWidth.coerceAtLeast(1.0); layoutHeight = deviceHeight.coerceAtLeast(1.0); initialScale = 1.0; return }
+        if (parentPage != null) { layoutWidth = viewport.width.coerceAtLeast(1.0); layoutHeight = viewport.height.coerceAtLeast(1.0); initialScale = 1.0; return }
         val meta = doc.head?.childElements?.lastOrNull { it.isHtml("meta") && it.getAttribute("name")?.lowercase() == "viewport" }?.getAttribute("content")?.lowercase()
         var w: Double? = null; var scale: Double? = null
         if (meta != null) {
             for (part in meta.split(',', ';')) {
                 val k = part.substringBefore('=').trim(); val v = part.substringAfter('=', "").trim()
-                when (k) { "width" -> w = if (v == "device-width") deviceWidth else v.toDoubleFast(); "initial-scale" -> scale = v.toDoubleFast() }
+                when (k) { "width" -> w = if (v == "device-width") viewport.width else v.toDoubleFast(); "initial-scale" -> scale = v.toDoubleFast() }
             }
-            if (w == null && scale != null) w = deviceWidth / scale!!
+            if (w == null && scale != null) w = viewport.width / scale!!
         }
         layoutWidth = (w ?: 980.0).coerceIn(200.0, 4000.0)
-        initialScale = deviceWidth / layoutWidth
-        layoutHeight = deviceHeight / initialScale
+        initialScale = viewport.width / layoutWidth
+        layoutHeight = viewport.height / initialScale
     }
 
     /** The environment the page is styled with; the one source for `@media` rules and scripts (`matchMedia`, `innerWidth`...). */
-    fun env(): Env = synchronized(monitor) {
-        computeViewport()
-        Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, deviceWidth, deviceHeight, javascriptEnabled)
+    fun env(): Env = synchronized(monitor) { env(viewport) }
+
+    private fun env(viewport: Viewport): Env {
+        computeViewport(viewport)
+        return Env(layoutWidth, layoutHeight, darkMode, devicePixelRatio, 16.0, viewport.width, viewport.height, javascriptEnabled)
     }
 
     // ------------------------------------------------------------------ layout & paint
@@ -652,11 +678,12 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     @Volatile private var layoutReports = 0
 
     fun layout(): RenderTree = synchronized(monitor) {
-        try { profiledLayout("layout") { layoutNow() }.also { Memory.check(this) } }
+        val viewportAtStart = viewport
+        try { profiledLayout("layout") { layoutNow(viewportAtStart) }.also { Memory.check(this) } }
         catch (e: OutOfMemoryError) {
             // keep showing the last tree: the page is not laid out again until something changes it
             Memory.outOfMemory(this, "layout")
-            tree?.also { dirty = false } ?: throw e
+            tree?.also { clearDirty(viewportAtStart) } ?: throw e
         }
     }
 
@@ -731,19 +758,19 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
         sheets.clear(); sheets.addAll(out); sheetsVersion++
     }
 
-    private fun layoutNow(): RenderTree {
+    private fun layoutNow(viewportAtStart: Viewport): RenderTree {
         refreshSheets()
         val v = doc.renderVersion
-        val env = env()
+        val env = env(viewportAtStart)
         val sv = sheetsVersion
         val mv = mediaLayoutVersion
         layoutMisses.clear(); layoutThread = Thread.currentThread()
         val fv = fontSet.loadVersion.get()
         val scoped = scopedSheets()
-        val t = try { Pipeline.layout(doc, layoutWidth, layoutHeight, measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
+        val t = try { Pipeline.layout(doc, env.vw, env.vh, measurer, this, env, sheets, useEmbedded = false, styleCache, layoutStats, scoped) } finally { layoutThread = null }
         tree = t; treeSheetsVersion = sv; treeFontsVersion = fv; treeMediaVersion = mv
         layoutDocVersion = v
-        dirty = false
+        clearDirty(viewportAtStart)
         frames.layoutChildren(t)
         return t
     }
@@ -766,11 +793,19 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
      * back to the screen, with the same size) whose last tree is still what a layout would give keeps it: no second full layout.
      */
     fun ensureLayout(): RenderTree {
-        if (tree != null && dirty && treeStillCurrent()) dirty = false
-        if (dirty || tree == null) return layout()
-        val t = tree!!
+        if (tree != null && dirty) synchronized(monitor) {
+            val viewportAtStart = viewport
+            if (treeStillCurrentNow(viewportAtStart)) clearDirty(viewportAtStart)
+        }
+        if (dirty) return layout()
+        val t = tree ?: return layout()
         if (frames.needsLayout()) synchronized(monitor) { frames.layoutChildren(t) }   // only a frame changed: it is laid out again, this page is not
         return t
+    }
+
+    /** Finishing a layout must not discard a resize that arrived while it was running. */
+    private fun clearDirty(viewportAtStart: Viewport) = synchronized(viewportLock) {
+        dirty = viewport !== viewportAtStart
     }
     /** A frame of this page (or one nested in it) changed: the host redraws and its next layout pass lays the frame out again. */
     internal fun frameInvalidated() { dirty = true; onInvalidate?.invoke() }
@@ -792,10 +827,10 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
      * early then needs no second full layout at the end of its load.
      */
     fun treeStillCurrent(): Boolean = synchronized(monitor) { treeStillCurrentNow() }
-    private fun treeStillCurrentNow(): Boolean {
+    private fun treeStillCurrentNow(viewport: Viewport = this.viewport): Boolean {
         val t = tree ?: return false
         if (t.doc !== doc || layoutDocVersion != doc.renderVersion || treeSheetsVersion != sheetsVersion || treeFontsVersion != fontSet.loadVersion.get() || treeMediaVersion != mediaLayoutVersion) return false
-        val a = t.engine.env; val b = env()
+        val a = t.engine.env; val b = env(viewport)
         if (a.vw != b.vw || a.vh != b.vh || a.darkMode != b.darkMode || a.resolution != b.resolution || a.deviceW != b.deviceW || a.deviceH != b.deviceH || a.scripting != b.scripting) return false
         for ((u, g) in layoutMisses) {
             val i = images[u] as? ImageInfo ?: continue
@@ -815,12 +850,8 @@ class Page(val platform: Platform, val http: HttpClient, fetchThreads: Int = FET
     /** Paint a specific (possibly stale) tree without triggering layout - for UI threads. */
     fun paintTree(t: RenderTree, g: Gfx, opts: PaintOptions) { Painter(t, measurer, paintHost, opts).paint(fontGfx(g)) }
     /** The node under (x, y) in [t]; a point inside an iframe gives a node of the frame's document ([intoFrames]; false stops at the `<iframe>` element). */
-    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? {
-        val n = HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames)
-        // a tap on a media control: the tab reads which one (see Tab.activate)
-        HitTest.lastMedia?.let { m -> if (m.element === n) lastControlHit = m }
-        return n
-    }
+    fun hitTestTree(t: RenderTree, x: Double, y: Double, opts: PaintOptions, full: Boolean = false, intoFrames: Boolean = true): Node? =
+        HitTest.at(t, { Painter(t, measurer, paintHost, opts).also { it.cullMargin = 0.0 } }, x, y, full, intoFrames) { lastControlHit = it }
     /** The media control the last hit test found under the point: the click that follows acts on it once. */
     @Volatile var lastControlHit: app.palladium.engine.media.MediaHit? = null
 

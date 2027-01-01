@@ -84,7 +84,7 @@ class FunctionCode(
     @JvmField var srcEnd = -1
     /** The function's source text (`Function.prototype.toString`), cut from the script's shared text when asked. */
     val source: String get() = if (srcStart >= 0 && script != null) script!!.substring(srcStart, srcEnd) else sourceText
-    /** Inline caches of this code's property sites. Entries are immutable and hold only shapes (per-realm, no pages' objects), so compiled code shared between pages stays safe; see [PropIC]. */
+    /** Inline caches of this code's property sites. Entries in shared code do not retain a realm's shapes. */
     @JvmField var ics: Array<PropIC?> = NO_ICS
     var isClassConstructor = false
     private var ctorState = 0

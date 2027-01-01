@@ -1,5 +1,7 @@
 package app.palladium.engine.media
 
+internal const val PLAYBACK_PREFETCH_BYTES = 16L * 1024 * 1024
+
 /*
  * What the engine and the platform say to each other about audio and video (see NOTES-media.md).
  * The engine owns the element (state, events, promises, networking, MSE buffers, demuxing of fragmented MP4 and WebM);

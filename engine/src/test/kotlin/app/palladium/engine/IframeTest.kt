@@ -28,6 +28,7 @@ class IframeTest {
         override fun log(msg: String) { synchronized(logs) { logs.add(msg) } }
     }
     private val pages = ConcurrentHashMap<String, String>()
+    private val referers = ConcurrentHashMap<String, String>()
     private val headers = ConcurrentHashMap<String, Map<String, String>>()
     private lateinit var server: HttpServer
     private lateinit var other: HttpServer
@@ -40,6 +41,7 @@ class IframeTest {
     private fun serve(s: HttpServer) {
         s.executor = java.util.concurrent.Executors.newCachedThreadPool()
         s.createContext("/") { ex ->
+            referers[ex.requestURI.path] = ex.requestHeaders.getFirst("Referer").orEmpty()
             val b = (pages[ex.requestURI.path] ?: "<title>${ex.requestURI.path.removePrefix("/")}</title>").toByteArray()
             ex.responseHeaders.add("Content-Type", if (ex.requestURI.path.endsWith(".js")) "text/javascript" else "text/html")
             headers[ex.requestURI.path]?.forEach { (k, v) -> ex.responseHeaders.add(k, v) }
@@ -94,6 +96,22 @@ class IframeTest {
         assertEquals("SecurityError", r)
     }
 
+    @Test fun iframeReferrerPolicyAppliesToRequestAndDocument() {
+        pages["/embed"] = """<!doctype html><body>
+            <iframe src="$cross/default"></iframe>
+            <iframe src="$cross/private" referrerpolicy="no-referrer"></iframe>
+            <iframe src="/local" referrerpolicy="ORIGIN"></iframe>
+            <iframe src="/fallback" referrerpolicy="invalid"></iframe>"""
+        for (path in listOf("/default", "/private", "/local", "/fallback")) pages[path] = "<!doctype html><body><script>1</script>"
+        val p = open("/embed")
+        val expected = listOf("/default" to "$base/", "/private" to "", "/local" to "$base/", "/fallback" to "$base/embed")
+        for ((i, pair) in expected.withIndex()) {
+            val (path, ref) = pair
+            assertEquals(ref, referers[path], "request for $path")
+            assertEquals(ref, eval(frame(p, i), "out = document.referrer"), "document in $path")
+        }
+    }
+
     @Test fun postMessageRoundTripWithOriginAndSource() {
         pages["/main"] = "<!doctype html><body><iframe id=f src=\"$cross/child\"></iframe><script>var got = []; window.addEventListener('message', function (e) { got.push(e.data.reply + '|' + e.origin + '|' + (e.source === document.getElementById('f').contentWindow)); });</script>"
         pages["/child"] = "<!doctype html><body><script>window.addEventListener('message', function (e) { window.heard = e.data.q + '|' + e.origin + '|' + (e.source === window.parent); e.source.postMessage({reply: e.data.q * 2}, e.origin); });</script>"
@@ -102,6 +120,24 @@ class IframeTest {
         waitUntil { eval(p, "out = got.length") == "1" }
         assertEquals("42|$cross|true", eval(p, "out = got[0]"))
         assertEquals("21|$base|true", eval(frame(p), "out = window.heard"))
+    }
+
+    @Test fun postedMessagesUseTheReceivingRealmAndExposeTheFrameWindow() {
+        pages["/main"] = """<!doctype html><body><iframe src="$cross/child"></iframe><script>1</script>"""
+        pages["/child"] = """<!doctype html><body><script>
+            const Original = MessageEvent;
+            window.MessageEvent = function () { throw Error('should not be called'); };
+            window.addEventListener('message', function (e) {
+                window.result = [e instanceof Original, e.source === parent, this === window,
+                    e.target === window, e.currentTarget === window, e.composedPath()[0] === window].join(' ');
+                window.saved = e;
+            });
+        </script>"""
+        val p = open("/main")
+        eval(p, "frames[0].postMessage('hello', '*')")
+        waitUntil { eval(frame(p), "out = typeof window.result") == "string" }
+        assertEquals("true true true true true true", eval(frame(p), "out = window.result"))
+        assertEquals("true true", eval(frame(p), "out = [saved.currentTarget === null, saved.target === window].join(' ')"))
     }
 
     @Test fun postMessageTargetOriginMismatchIsDropped() {

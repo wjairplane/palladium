@@ -44,6 +44,16 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
     private fun listenersFor(o: JSObject): ArrayList<Listener> = listenersOf(o) ?: ArrayList<Listener>().also { l -> (o.privates ?: HashMap<PrivateKey, Prop>().also { o.privates = it })[listenersKey] = Prop(l, PW) }
     private val protos = HashMap<String, JSObject>()
 
+    // The global owns listeners. Script sees its browsing context's WindowProxy throughout dispatch.
+    internal var windowProxy: WindowProxy? = null
+    private fun exposed(o: JSObject): JSObject = if (o === r.global) windowProxy ?: o else o
+
+    /** Capture the prelude's prototype before page code can replace the constructor. */
+    internal fun registerMessageEvent() {
+        val ctor = r.global.get("MessageEvent", r.global) as? JSObject ?: return
+        protos["MessageEvent"] = ctor.get("prototype", ctor) as? JSObject ?: return
+    }
+
     fun create(type: String, bubbles: Boolean, cancelable: Boolean, kind: String = "Event", composed: Boolean = false): EventObj =
         EventObj(protos[kind] ?: protos.getValue("Event"), r.nowMillis()).also { it.type = type; it.bubbles = bubbles; it.cancelable = cancelable; it.composed = composed }
 
@@ -171,7 +181,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         r.isolate {
             when {
                 // an on<type> handler returning false cancels the event (onerror: returning true marks the error handled)
-                JS.isCallable(cb) -> { val v = r.call(cb, o, args); if (handler && ev.cancelable && v == (args === ev.handlerArgs)) ev.defaultPrevented = true }
+                JS.isCallable(cb) -> { val v = r.call(cb, exposed(o), args); if (handler && ev.cancelable && v == (args === ev.handlerArgs)) ev.defaultPrevented = true }
                 cb is JSObject -> { val h = cb.get("handleEvent", cb); if (JS.isCallable(h)) r.call(h, cb, args) }
             }
         }
@@ -270,9 +280,9 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         protos["Event"] = base
         fun ev(t: Any?) = t as? EventObj ?: throw typeError("Illegal invocation")
         getter(base, "type") { t, _, _ -> ev(t).type }
-        getter(base, "target") { t, _, _ -> ev(t).target }
-        getter(base, "srcElement") { t, _, _ -> ev(t).target }
-        getter(base, "currentTarget") { t, _, _ -> ev(t).currentTarget }
+        getter(base, "target") { t, _, _ -> (ev(t).target as? JSObject)?.let(::exposed) ?: JSNull }
+        getter(base, "srcElement") { t, _, _ -> (ev(t).target as? JSObject)?.let(::exposed) ?: JSNull }
+        getter(base, "currentTarget") { t, _, _ -> (ev(t).currentTarget as? JSObject)?.let(::exposed) ?: JSNull }
         getter(base, "bubbles") { t, _, _ -> ev(t).bubbles }
         getter(base, "cancelable") { t, _, _ -> ev(t).cancelable }
         getter(base, "defaultPrevented") { t, _, _ -> ev(t).defaultPrevented }
@@ -283,7 +293,7 @@ class EventHub(private val r: Realm, private val wrap: (Node?) -> Any?) {
         method(base, "stopPropagation", 0) { t, _, _ -> ev(t).stopped = true; Undefined }
         method(base, "stopImmediatePropagation", 0) { t, _, _ -> ev(t).let { it.stopped = true; it.stoppedNow = true }; Undefined }
         getter(base, "composed") { t, _, _ -> ev(t).composed }
-        method(base, "composedPath", 0) { t, _, _ -> newArray(composedPath(ev(t))) }
+        method(base, "composedPath", 0) { t, _, _ -> newArray(composedPath(ev(t)).map(::exposed)) }
 
         fun define(name: String, parent: JSObject) {
             val proto = if (name == "Event") base else JSObject(parent)

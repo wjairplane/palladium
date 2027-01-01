@@ -141,3 +141,24 @@ Android code is only compiled against `android.jar` in this environment (no emul
   FakeMediaPlatform: `specFilter`). Chromium 153 ignores `width`, `height`, `framerate`, `bitrate`, `channels`, `eotf`, `decode-to-texture`, `cryptoblockformat`, `experimental`, `tunnelmode` in isTypeSupported/canPlayType (all true
   with `width=99999`), so they are ignored here; sizes and rates are answered by `navigator.mediaCapabilities.decodingInfo` (`MediaSupport.decodingInfo`, `MediaPlatform.canDecodeSize` / `isHardwareDecoder`).
   MSE without `codecs` is false (as in Chromium).
+
+## YouTube playback controls, December 19
+
+Both Android steps open the same embed URL as a top-level document. Step 15 uses the plan's explicit test referrer and played on the S24 (a75c939). Step 18 has no referring page and showed Error 153, the expected negative control. These steps test playback and the player's response to a missing referrer. Neither exercises a nested browsing context.
+
+For real frames, IframeTest serves an embedding page and child documents on two local HTTP origins. The engine previously ignored the iframe's referrerpolicy attribute during src navigation. The request and child document now use the same policy captured when the navigation starts, falling back to the embedding document's policy for an absent or invalid attribute. This change does not alter either direct navigation above.
+
+## Progressive startup on the S24, December 21
+
+The MP4 opened at 03:08:14.166 and reported metadata 7.46 s later. WebM took 17.46 s to metadata
+and never displayed a frame before navigation. These measurements include network waits.
+
+HttpRangeSource now requests 256 KiB before returning to the extractor, down from 1 MiB on range-capable
+servers. Tail prefetch can start then. Read-ahead requests the remaining 768 KiB of the first MiB separately
+and subsequent blocks stay at 1 MiB. This adds one request for full playback of a longer file. The metadata
+preload budget is unchanged. HttpRangeSourceTest checks request order and byte integrity locally. Actual
+startup times and stalls still need measuring on the phone.
+
+## S24 preview 98fb4b3, December 22
+
+Both sample videos played. From play to first frame, MP4 took 4.60 s and WebM 8.65 s. Both started inside the original wait. Network conditions varied between runs. The YouTube playback step skipped the tap because the visible control failed the new hit check. The December 21 run hit a 72 by 72 div with a button action at the center. Count a skipped tap as untested playback.

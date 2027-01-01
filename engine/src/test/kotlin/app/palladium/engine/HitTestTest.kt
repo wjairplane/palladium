@@ -4,6 +4,7 @@ import app.palladium.engine.dom.*
 import app.palladium.engine.layout.*
 import app.palladium.engine.paint.*
 import kotlin.test.*
+import app.palladium.engine.selftest.findTapTarget
 
 /** What a tap lands on: the topmost visible box, as in a browser. */
 class HitTestTest {
@@ -11,6 +12,20 @@ class HitTestTest {
         val t = Pipeline.layoutHtml("<!doctype html><style>body{margin:0}</style>$html", 800.0)
         val node = HitTest.at(t, { Painter(t, t.layout.measurer, object : PaintHost {}, PaintOptions(0.0, 0.0, 800.0, 600.0)).also { it.cullMargin = 0.0 } }, x, y)
         return node as? Element
+    }
+
+    @Test fun selfTestTapsOnlyThePaintedControlOrItsDescendant() {
+        val t = Pipeline.layoutHtml("""<!doctype html><style>body{margin:0}button{position:absolute;top:0;left:0;width:80px;height:40px}
+            #theme{transform:translateX(120px)}</style><button id=covered>Hidden</button>
+            <button id=theme>Theme</button><button id=search>Search</button>""", 800.0)
+        fun painter() = Painter(t, t.layout.measurer, object : PaintHost {}, PaintOptions(0.0, 0.0, 800.0, 600.0))
+        fun target(id: String) = findTapTarget(t.doc.getElementById(id)!!, t, PaintOptions(), 0.5, 0.5, 40.0 to 20.0) { x, y ->
+            HitTest.at(t, ::painter, x, y)
+        }
+        assertNull(target("covered"))
+        val theme = assertNotNull(target("theme"))
+        assertTrue(theme.x >= 120.0)
+        assertTrue(t.doc.getElementById("theme")!!.flatContains(theme.node))
     }
 
     /** Wikipedia's main-menu mask: a fixed full-screen label that is hidden (visibility:hidden, opacity:0) until the menu opens. */

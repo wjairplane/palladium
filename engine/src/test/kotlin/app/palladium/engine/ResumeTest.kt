@@ -3,6 +3,9 @@ package app.palladium.engine
 import app.palladium.engine.layout.*
 import app.palladium.engine.net.HttpClient
 import app.palladium.engine.page.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 /** Coming back to the screen with nothing changed costs no resize event and no layout. */
@@ -43,6 +46,38 @@ class ResumeTest {
         assertFalse(p.dirty)
         p.deviceWidth = 500.0; p.dirty = true                         // a real change lays out again
         assertNotSame(t, p.ensureLayout())
+    }
+
+    @Test fun aLayoutFinishingDuringRotationDoesNotDropTheResize() {
+        val measuring = CountDownLatch(1)
+        val resumeLayout = CountDownLatch(1)
+        val slowPlatform = object : Platform by platform {
+            override val measurer = object : TextMeasurer by platform.measurer {
+                override fun width(text: String, font: FontSpec): Double {
+                    measuring.countDown()
+                    check(resumeLayout.await(5, TimeUnit.SECONDS))
+                    return platform.measurer.width(text, font)
+                }
+            }
+        }
+        val p = Page(slowPlatform, HttpClient())
+        val portraitLayout = FutureTask { p.ensureLayout() }
+        try {
+            p.loadHtml("<!doctype html><meta name=viewport content='width=device-width'><p>Rotate during layout</p>", "about:rotation")
+            Thread(portraitLayout, "rotation-test-layout").apply { isDaemon = true }.start()
+            assertTrue(measuring.await(5, TimeUnit.SECONDS))
+            p.updateViewport(800.0, 400.0)
+            resumeLayout.countDown()
+            assertEquals(400.0, portraitLayout.get(5, TimeUnit.SECONDS).engine.env.vw)
+            assertTrue(p.dirty)
+            val landscapeLayout = p.ensureLayout()
+            assertEquals(800.0, landscapeLayout.engine.env.vw)
+            assertEquals(400.0, landscapeLayout.engine.env.vh)
+            assertFalse(p.dirty)
+        } finally {
+            resumeLayout.countDown()
+            p.shutdown()
+        }
     }
 
     /** A checkbox toggled by a tap restyles the page (`:checked ~ x` opens Wikipedia's menu mask), and a style a script adds after the load applies. */

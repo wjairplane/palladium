@@ -10,6 +10,7 @@ import app.palladium.engine.layout.ReplacedBox
 import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Request
 import app.palladium.engine.net.Response
+import app.palladium.engine.net.RequestPolicy
 import app.palladium.engine.paint.Gfx
 import app.palladium.engine.paint.HitGfx
 import app.palladium.engine.paint.PaintOptions
@@ -232,7 +233,13 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
             srcdoc != null -> loadHtmlDocument(srcdoc, host.doc.url, inherit = true)
             src.isEmpty() || src.equals("about:blank", true) -> if (page != null) loadHtmlDocument(BLANK, "about:blank", inherit = true) else host.scriptRunner()?.postElementEvent(element, "load")   // the initial blank document is "loaded" at once
             src.startsWith("javascript:", true) -> {}
-            else -> navigate(UrlUtil.resolve(host.doc.url, src))
+            else -> {
+                // Snapshot the iframe's policy for this src navigation before the asynchronous fetch.
+                // A comma-separated list is valid in a response header, not an element attribute.
+                val attr = element.getAttribute("referrerpolicy")?.takeUnless { ',' in it }
+                val policy = RequestPolicy.parsePolicy(attr).ifEmpty { host.referrerPolicy }
+                navigate(UrlUtil.resolve(host.doc.url, src), policy = policy)
+            }
         }
     }
 
@@ -244,22 +251,22 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     }
 
     /** Load [url] into the frame (a link, a form, `location`, a `src` change); the document shown now stays until the new one is parsed. */
-    fun navigate(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null) {
+    fun navigate(url: String, method: String = "GET", body: ByteArray? = null, contentType: String? = null, policy: String = host.referrerPolicy) {
         if (blocked || closed) return
         if (url.startsWith("javascript:", true)) return
         val g = gen.incrementAndGet()
         loading = true
-        val ok = try { host.submitFetch { runLoad(g) { fetch(url, method, body, contentType) } }; true } catch (e: RejectedExecutionException) { false }
+        val ok = try { host.submitFetch { runLoad(g, policy) { fetch(url, method, body, contentType, policy) } }; true } catch (e: RejectedExecutionException) { false }
         if (!ok) { loading = false; host.frames.loadingChanged() }
     }
 
-    private fun fetch(url: String, method: String, body: ByteArray?, contentType: String?): Pair<Response?, Boolean> {
+    private fun fetch(url: String, method: String, body: ByteArray?, contentType: String?, policy: String): Pair<Response?, Boolean> {
         if (url.startsWith("data:", true)) return (dataResponse(url)?.let { it to false }) ?: (null to false)
         if (url.equals("about:blank", true)) return Response("about:blank", 200, mapOf("content-type" to listOf("text/html")), BLANK.toByteArray()) to true
         if (!(url.startsWith("http:", true) || url.startsWith("https:", true) || url.startsWith("file:", true))) return null to false
         val headers = HashMap<String, String>(); if (contentType != null) headers["Content-Type"] = contentType
         // a navigation of an iframe: Sec-Fetch-Dest: iframe, the embedder's URL as the initiator (what makes it cross-site for an ad), its policy for the Referer
-        return host.http.fetch(Request(url, method, headers, body, host.url, mode = "navigate", destination = "iframe", referrerPolicy = host.referrerPolicy, initiator = host.url)) to false
+        return host.http.fetch(Request(url, method, headers, body, host.url, mode = "navigate", destination = "iframe", referrerPolicy = policy, initiator = host.url)) to false
     }
 
     private fun dataResponse(url: String): Response? {
@@ -272,7 +279,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
     }
 
     /** Pool thread: fetch, parse and run one navigation. [get] gives the response and whether the document inherits the host's origin. */
-    private fun runLoad(g: Int, get: () -> Pair<Response?, Boolean>) {
+    private fun runLoad(g: Int, policy: String = host.referrerPolicy, get: () -> Pair<Response?, Boolean>) {
         var child: Page? = null
         try {
             val (resp, inherit) = get()
@@ -281,7 +288,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
             val renderable = resp.ok && (mt.isEmpty() || mt.contains("html") || mt.startsWith("text/") || mt.startsWith("image/") || mt.contains("xml") || mt == "application/json")
             if (!renderable || resp.header("content-disposition")?.lowercase()?.startsWith("attachment") == true) { host.platform.log("frames: ${resp.url.take(100)} is not shown in a frame (HTTP ${resp.status}, $mt)"); return }
             refusal(resp)?.let { host.platform.log("frames: ${resp.url.take(100)} refused to be framed ($it)"); return }
-            val c = newChild(resp.url, inherit)
+            val c = newChild(resp.url, inherit, policy)
             child = c; inFlight = c
             if (closed) { c.shutdown() }
             c.onParsed = { if (g == gen.get() && !closed) install(c) }
@@ -338,7 +345,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         host.frameInvalidated()
     }
 
-    private fun newChild(url: String, inherit: Boolean): Page {
+    private fun newChild(url: String, inherit: Boolean, policy: String = host.referrerPolicy): Page {
         val n = host.topPage.frameCount.get()
         val p = Page(FramePlatform(host.platform, "frame $n ${FrameSet.originOfUrl(url).removePrefix("https://")}".trimEnd()), host.http, FrameLimits.FETCH_THREADS)
         p.parentPage = host; p.frameContext = this; p.frameDepth = host.frameDepth + 1; p.monitor = host.monitor
@@ -349,7 +356,7 @@ class FrameContext(val host: Page, val element: Element) : WindowContext() {
         p.maxInsertedScripts = host.maxInsertedScripts; p.maxInsertedScriptBytes = host.maxInsertedScriptBytes
         p.devicePixelRatio = host.devicePixelRatio; p.darkMode = host.darkMode
         val (w, h) = sizeNow(); p.deviceWidth = w; p.deviceHeight = h
-        p.referrer = app.palladium.engine.net.RequestPolicy.referer(host.url, url, host.referrerPolicy) ?: ""
+        p.referrer = RequestPolicy.referer(host.url, url, policy) ?: ""
         p.profiling = false
         p.originOverride = when { opaqueOrigin -> "null"; inherit -> host.origin(); else -> null }
         p.thirdParty = (p.originOverride ?: FrameSet.originOfUrl(url)) != host.topPage.origin()

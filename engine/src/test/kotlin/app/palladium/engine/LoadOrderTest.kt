@@ -59,6 +59,36 @@ class LoadOrderTest {
     }
     private fun title(t: Tab) = t.page.doc.getElementsByTagName("title").firstOrNull()?.textContent ?: ""
 
+    @Test fun rotationWhileWaitingForAResponseReachesTheIncomingPage() {
+        val requested = CountDownLatch(1)
+        val respond = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val tab = Tab(platform, HttpClient(), object : TabListener {
+            override fun onLoadFinished(tab: Tab) { finished.countDown() }
+        })
+        try {
+            tab.javascriptEnabled = true
+            tab.updateViewport(411.0, 785.0)
+            tab.load("about:rotation", localHtml = {
+                requested.countDown()
+                check(respond.await(5, TimeUnit.SECONDS))
+                """<!doctype html><meta name=viewport content="width=device-width">
+                    <title></title><script>document.title = innerWidth + 'x' + innerHeight</script><p>text</p>"""
+            })
+            assertTrue(requested.await(5, TimeUnit.SECONDS))
+            tab.updateViewport(785.0, 411.0)
+            respond.countDown()
+            assertTrue(finished.await(5, TimeUnit.SECONDS), "load finished; log=$logs")
+            assertEquals("785x411", title(tab), "the first script also reads the rotated viewport")
+            val env = assertNotNull(tab.page.tree).engine.env
+            assertEquals(785.0, env.vw)
+            assertEquals(411.0, env.vh)
+        } finally {
+            respond.countDown()
+            tab.close()
+        }
+    }
+
     @Test fun shownAfterHeadScriptsAndBeforeBodyScripts() {
         val base = server { ex ->
             when (ex.requestURI.path) {

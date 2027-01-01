@@ -250,3 +250,43 @@ The late frame stops: a frame whose document was still being fetched, parsed and
 * `FrameContext.markClosed()` shuts down the document that is still loading (`inFlight`) at once, so all frames stop when the navigation starts.
 * Tests: `PageLeaveTest` (a page with 8 frames and a nested pair: exactly one explicit collection (`Memory.explicitGcs`) and every frame's `scripts: stopped (navigating away)`; a frame blocked on a script that never answers is stopped within 3 s of the navigation), `MemoryWatchTest` (70% floor), `PageRetireTest` (cooldown off).
 Not verified on ART.
+
+## 2026-12-20 — CSS allocation and peak heap measurement
+
+The S24 run of a75c939 recorded 16 style passes during the NYT load. The memory guard later saw 492 of 512 MB in use. The report showed 398 MB because it sampled step boundaries. Plan 2026-12-20a also samples during each step and includes guard readings in the observed maximum. The end column remains separate. Samples can miss short spikes.
+
+StyleEngine reuses immutable cascade matches for up to 4,096 declarations per engine, compares primitive sort keys, and resolves keywords in the expansion map. Each element still resolves variables and inheritance independently. CascadeReuseTest covers ordering and inheritance.
+
+A synthetic Temurin 17 run measured current-thread allocation with ThreadMXBean across 16 style passes on 1,000 articles (5,004 elements, 53 rules, parsing excluded). With shared styles the last warm round fell from 24.88 to 22.45 MiB. With distinct inline left margins per article it fell from 605.99 to 463.50 MiB. The color checksum was unchanged. These numbers measure cumulative allocation. Compare guard events, GC time and screenshots on NYT and BBC after NYT on the same phone before drawing conclusions about Android memory pressure.
+
+## 2026-12-20 — Offline article list v1
+
+Phone self-test step 19 loads an in-memory document at `about:selftest-memory`. No request handler, disk file or network listener is installed. The plan supplies the document for that one navigation. Entering the address or reloading it uses the ordinary blank about page.
+
+The fixture renders 600 article cards with mixed classes and inline margins. Four alternating compact and regular layouts must produce repeatable heights before the title and status strip read `Memory v1: 600 articles, 4 passes`. The initial and final paints may add layout work. Treat a missing marker as incomplete, even if the navigation succeeded.
+
+Compare the same device, viewport, settings and fixture version across runs. Record peak sampled heap, end heap, cache drops, load time, and allocation and GC metrics where the profiler emits them. Heap readings include the whole process and the prior page's retirement. The peak can miss short spikes. This isolates repeatable DOM and CSS work from live ads and network variability. Keep step 4 for actual NYT behavior.
+
+### First S24 offline baseline, 2026-12-22
+
+Build 98fb4b3 completed v1 at 411 CSS px. Both screenshots and the title confirmed 600 articles and four passes. The log showed 250 ms overall with 105 ms in four forced layouts, 97 MB observed peak and 88 MB at the end. No load profile was emitted for this fast step. Use these figures as a single-run baseline only.
+
+## 2026-12-29 — BBC layout allocation and page release
+
+On the S24, the first BBC visit ended at 208 MB on 34262c0 and 205 MB on 66af113. BBC after NYT ended at 227 and 380 MB respectively. The NYT visits differed substantially. Script time was 130 versus 2,336 ms and observed peak heap was 233 versus 394 MB. Later heap readings cover the whole process, including other tabs if present, and depend on when ART collects. The readings warrant follow-up after navigation. They cannot identify a retaining path.
+
+A desktop trial compared those same engine builds on an offline BBC capture at 411 × 785 CSS px and a device pixel ratio of 3.5. Each build ran in a separate HotSpot JVM with a 256 MiB heap and Serial GC. The harness used the same HTTP client across eight visits, forced six layouts and paints per visit, retired each Page, waited for script detachment, released the Page, and measured after forced GC. The offline article fixture ran in the same harness as a control. Numbers below are medians from rounds 4–8.
+
+| Fixture and measurement | 34262c0 | 66af113 |
+|---|---:|---:|
+| BBC active heap after GC | 13.82 MiB | 13.82 MiB |
+| BBC heap after release and GC | 11.16 MiB | 10.35 MiB |
+| BBC allocation per layout and paint | 6.92 MiB | 7.81 MiB |
+| Offline fixture heap after release and GC | 14.54 MiB | 14.22 MiB |
+| Offline fixture allocation per layout and paint | 11.43 MiB | 11.47 MiB |
+
+Every weak reference to a released top-level Page or RenderTree cleared by the first measurement after its release. Both BBC runs repeatedly returned to about 8 MiB. The additional 0.89 MiB of main-thread allocation per warm BBC layout and paint did not show up as a larger live heap in this trial. The static BBC capture had no scripts or live ads. The harness exercised the engine's Page lifecycle directly. Android tab ownership, live-site workload and ART collection behavior remain unverified by this trial.
+
+Shared compiled JavaScript held earlier realms' shape trees through property caches even after the Page and Realm became collectable. The site now compares independent shape identities and gets the existing transition from the receiver's live shape when adding a property. The engine's pressure relief already clears the compiled script cache. A regression keeps the compiled script cached and checks that the old shape tree can still be collected.
+
+A delayed meta refresh is cancelled when a new document load begins or the tab closes. The timer checks the page ID and navigation generation before dispatching. Media hit testing returns the control hit directly to its caller so the last hit cannot hold a document through a process-wide field. The Android self-test keeps weak references to prior Pages, Documents, and existing window realms at step boundaries.

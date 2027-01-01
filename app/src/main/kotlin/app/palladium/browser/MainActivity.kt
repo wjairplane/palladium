@@ -38,6 +38,7 @@ import app.palladium.engine.layout.UrlUtil
 import app.palladium.engine.net.Cookie
 import app.palladium.engine.net.CookieJar
 import app.palladium.engine.net.HttpClient
+import app.palladium.engine.net.NetworkTrace
 import app.palladium.engine.page.Profiler
 import app.palladium.engine.selftest.SelfTestPlan
 import app.palladium.engine.selftest.SelfTestReport
@@ -136,9 +137,18 @@ class MainActivity : Activity(), TabListener {
         val t = current ?: return
         if (t.private) { toast("The self-test can't run in a private tab"); return }
         val plan = SelfTestPlan.parse(SelfTestFiles.readPlan(this))
-        val problem = plan.fallbackReason?.let { "\n\nPlan problem: $it. The built-in baseline will run." } ?: ""
+        val note = plan.buildNote.substringBefore("EARLIER NOTES OF THIS PLAN:").trim()
+        val message = buildString {
+            append("Plan: ${plan.name}")
+            if (plan.version.isNotEmpty()) append(" (version ${plan.version})")
+            if (BuildConfig.BUILD_NUMBER.isNotEmpty()) append("\nBuild #${BuildConfig.BUILD_NUMBER}")
+            append("\n${plan.steps.size} steps")
+            if (note.isNotEmpty()) append("\n\n$note")
+            append("\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.")
+            plan.fallbackReason?.let { append("\n\nPlan problem: $it. The built-in baseline will run.") }
+        }
         AlertDialog.Builder(this).setTitle("Run the self-test?")
-            .setMessage("Plan: ${plan.name}\n${plan.buildNote}\n\nRuns about ${plan.estimatedMinutes} minutes; turns JavaScript on for the run; don't switch apps.$problem")
+            .setMessage(message)
             .setPositiveButton("Start") { _, _ -> runSelfTest(t, plan, false) }
             .setNegativeButton("Cancel", null).show()
     }
@@ -155,11 +165,11 @@ class MainActivity : Activity(), TabListener {
         // the request headers Google's servers get from us (cookie names only, never values), in the step logs
         http.trace = { u, l ->
             val host = u.substringAfter("://").substringBefore('/')
-            if (host.contains("google")) platform.log("net: $l")
+            if (host.contains("google")) platform.log("net: " + NetworkTrace.bounded(l))
             // YouTube: the player, its media requests and their answers (the request line without headers)
-            else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + (if (u.contains("/youtubei/") && !l.startsWith("  ")) l.take(1800) else l.substringBefore(" | ").take(300)))
+            else if (host.contains("youtube.com") || host.contains("googlevideo.com")) platform.log("net: " + (if (u.contains("/youtubei/") && !l.startsWith("  ")) NetworkTrace.bounded(l, 1800) else NetworkTrace.bounded(l.substringBefore(" | "), 300)))
             // Cloudflare's challenge (self-test step "Cloudflare challenge"): every request and answer (method, URL, status, Location, cookie names only; the trace never holds cookie values)
-            else if (host == "www.w3.org" || host == "challenges.cloudflare.com") platform.log("net: " + l.take(700))
+            else if (host == "www.w3.org" || host == "challenges.cloudflare.com") platform.log("net: " + NetworkTrace.bounded(l, 700))
             // a page's own error reporter (Google's /httpservice/retry/jserror) telling its server about a script error in our engine: say it plainly
             if (u.contains("/jserror") && !l.startsWith("  ->")) platform.log("page reported a script error to its server: " + selfTestReport(u))
         }
@@ -462,13 +472,9 @@ class MainActivity : Activity(), TabListener {
 
     private fun onViewportChanged() {
         val w = pageView.deviceCssWidth(); val h = pageView.deviceCssHeight()
-        for (t in tabs) {
-            val dw = if (store.desktopMode) 1024.0 else w
-            // the same size again (the view measured after coming back to the screen) changes nothing: no resize event, no layout
-            val changed = Math.abs(t.page.deviceWidth - dw) > 0.01 || Math.abs(t.page.deviceHeight - h) > 0.01
-            t.deviceWidth = dw; t.deviceHeight = h; t.page.deviceWidth = dw; t.page.deviceHeight = h
-            if (changed) t.page.dirty = true
-        }
+        if (w <= 0 || h <= 0) return
+        val dw = if (store.desktopMode) 1024.0 else w
+        for (t in tabs) t.updateViewport(dw, h)
         pageView.requestLayoutAsync(); pageView.invalidate()
     }
 
@@ -495,8 +501,9 @@ class MainActivity : Activity(), TabListener {
         t.searchTemplate = store.searchEngine
         t.darkMode = store.darkMode
         t.javascriptEnabled = store.javascript
-        t.deviceWidth = if (store.desktopMode) 1024.0 else (pageView.deviceCssWidth().takeIf { it > 0 } ?: (resources.displayMetrics.widthPixels / dp).toDouble())
-        t.deviceHeight = pageView.deviceCssHeight().takeIf { it > 0 } ?: (resources.displayMetrics.heightPixels / dp).toDouble()
+        val w = pageView.deviceCssWidth().takeIf { it > 0 } ?: resources.displayMetrics.widthPixels / dp.toDouble()
+        val h = pageView.deviceCssHeight().takeIf { it > 0 } ?: resources.displayMetrics.heightPixels / dp.toDouble()
+        t.updateViewport(if (store.desktopMode) 1024.0 else w, h)
         t.devicePixelRatio = resources.displayMetrics.density.toDouble()
         if (store.desktopMode) http.userAgent = DESKTOP_UA
         t.visible = false
@@ -510,6 +517,7 @@ class MainActivity : Activity(), TabListener {
 
     internal fun selectTab(t: Tab) {
         captureThumb(current)
+        if (current !== t) closeFindQuiet()
         current = t
         applyVisibility()
         pageView.tab = t
@@ -540,7 +548,7 @@ class MainActivity : Activity(), TabListener {
     /** Page pictures for the tab switcher: taken when a tab is left and when the switcher opens. */
     internal val thumbs = HashMap<Tab, Bitmap>()
     internal fun captureThumb(t: Tab?) {
-        if (t == null || t !== current) return
+        if (t == null || t !== current || t !in tabs) return
         val v: View = if (t.url == "about:home") (if (t.private) privateHomeView else newTabView) else pageView
         // a start page that was just rebuilt has not been laid out yet: keep the picture taken before
         if (v.width <= 0 || v.height <= 0 || (v !== pageView && (v.visibility != View.VISIBLE || v.isLayoutRequested || (v as? android.view.ViewGroup)?.getChildAt(0)?.isLayoutRequested == true))) return
@@ -637,9 +645,19 @@ class MainActivity : Activity(), TabListener {
     // ------------------------------------------------------------------ find in page
     private var findMatches: List<Highlight> = emptyList()
     private var findIndex = 0
-    internal fun openFind() { findBar.visibility = View.VISIBLE; findText.requestFocus(); (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findText, 0) }
-    private fun closeFind() { findBar.visibility = View.GONE; hideKeyboard(findText); pageView.highlights = emptyList(); pageView.invalidate() }
+    internal fun openFind() {
+        findBar.visibility = View.VISIBLE
+        find(findText.text.toString())
+        findText.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(findText, 0)
+    }
+    private fun closeFind() {
+        findBar.visibility = View.GONE; hideKeyboard(findText)
+        findMatches = emptyList(); findIndex = 0
+        pageView.highlights = emptyList(); pageView.invalidate()
+    }
     private fun find(q: String) {
+        if (findBar.visibility != View.VISIBLE) return
         val t = current ?: return
         val out = ArrayList<Highlight>()
         if (q.length >= 1) {
@@ -878,7 +896,6 @@ class MainActivity : Activity(), TabListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        onViewportChanged()
         val night = Colors.isNight(this)
         if (night != lastNight) {   // the system switched between light and dark: open screens are closed and the chrome is coloured again
             lastNight = night

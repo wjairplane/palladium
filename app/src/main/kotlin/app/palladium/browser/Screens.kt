@@ -14,6 +14,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import app.palladium.engine.page.Profiler
 
+private val appVersionLabel = buildString {
+    append("Version ${BuildConfig.VERSION_NAME}")
+    if (BuildConfig.BUILD_NUMBER.isNotEmpty()) append(" · Build #${BuildConfig.BUILD_NUMBER}")
+    append(" · Apache 2.0")
+}
+
 /** A full-screen page on the grouped background: a back arrow, a title (and an optional text action) over a scrolling column. */
 class Scaffold(val a: MainActivity, val p: Palette, title: String, action: Pair<String, () -> Unit>? = null) {
     val ui = a.ui
@@ -127,7 +133,7 @@ object SettingsScreen {
 
         s.groupLabel("About")
         val about = s.card()
-        s.navRow(about, "Palladium", "Version ${BuildConfig.VERSION_NAME} · Apache 2.0") { AboutScreen.show(a) }
+        s.navRow(about, "Palladium", appVersionLabel) { AboutScreen.show(a) }
         s.navRow(about, "Source code on GitHub", null) { a.popScreen(); a.newTab(GITHUB_URL) }
 
         if (BuildConfig.DEV_TOOLS) {
@@ -181,7 +187,7 @@ object AboutScreen {
         slot.addView(android.widget.ImageView(a).apply { setImageResource(R.drawable.about_cell); contentDescription = "Palladium, element 46"; scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         col.addView(slot, LinearLayout.LayoutParams(ui.dp(160), ui.dp(160)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(8); bottomMargin = ui.dp(8) })
         col.addView(ui.text("Palladium", 26f, 700, p.ink).apply { gravity = Gravity.CENTER; letterSpacing = -0.01f }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        col.addView(ui.text("Version ${BuildConfig.VERSION_NAME} · Apache 2.0", 14f, 400, p.muted).apply { gravity = Gravity.CENTER; setPadding(0, ui.dp(6), 0, ui.dp(20)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        col.addView(ui.text(appVersionLabel, 14f, 400, p.muted).apply { gravity = Gravity.CENTER; setPadding(0, ui.dp(6), 0, ui.dp(20)) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val card = s.card()
         card.setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16))
         card.addView(ui.text("A web browser with its own engine written from scratch: HTML parser, CSS cascade, layout (block, inline, float, flex, grid, table), painting and SVG. No Chromium, Gecko, WebKit or Android WebView.", 15f, 400, p.ink).apply { setLineSpacing(0f, 1.25f) })

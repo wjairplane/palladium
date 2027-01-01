@@ -60,7 +60,7 @@ class CookieJar {
         val eq = nv.indexOf('='); if (eq <= 0) return
         val name = nv.substring(0, eq).trim(); val value = nv.substring(eq + 1).trim()
         if (name.isEmpty() || name.length + value.length > 4096 || (name + value).any { it == '\u0000' || it == '\r' || it == '\n' }) return
-        var domain = host; var hostOnly = true; var path = (u.path ?: "/").let { p -> if (!p.startsWith("/") || p.count { it == '/' } <= 1) "/" else p.substringBeforeLast('/') }
+        var domain = host; var hostOnly = true; var path = (u.rawPath ?: "/").let { p -> if (!p.startsWith("/") || p.count { it == '/' } <= 1) "/" else p.substringBeforeLast('/') }
         var pathAttr = false
         var maxAge: Long? = null; var expiresAttr: Long? = null
         var secure = false; var httpOnly = false; var sameSite = "lax"
@@ -115,16 +115,20 @@ class CookieJar {
     /** The names of the cookies [header] would send (diagnostics: values are never logged). */
     @Synchronized fun names(url: String, site: Site = Site.SAME): List<String> = matching(url, false, site).map { it.name }
 
+    /** RFC 6265 §5.1.4 compares the serialized path. An escaped slash is data, and repeated slashes are significant. */
+    private fun pathMatches(path: String, scope: String) = path == scope ||
+        (path.startsWith(scope) && (scope.endsWith('/') || path.getOrNull(scope.length) == '/'))
+
     private fun matching(url: String, fromScript: Boolean, site: Site): List<Cookie> {
         val u = try { URI(url) } catch (e: Exception) { return emptyList() }
         val host = u.host?.lowercase() ?: return emptyList()
-        val path = u.path?.ifEmpty { "/" } ?: "/"
+        val path = u.rawPath?.ifEmpty { "/" } ?: "/"
         val secure = secureContext(u, host)
         val now = System.currentTimeMillis()
         cookies.removeAll { it.expires != null && it.expires!! <= now }
         return cookies.filter { c ->
             (if (c.hostOnly) host == c.domain else host == c.domain || host.endsWith("." + c.domain)) &&
-                (path == c.path || path.startsWith(c.path.trimEnd('/') + "/") || c.path == "/") && (!c.secure || secure) && (!fromScript || !c.httpOnly) &&
+                pathMatches(path, c.path) && (!c.secure || secure) && (!fromScript || !c.httpOnly) &&
                 when (c.sameSite) { "none" -> true; "strict" -> site == Site.SAME; else -> site != Site.CROSS }
         }.sortedByDescending { it.path.length }
     }
@@ -260,7 +264,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
             val hdrs = requestHeaders(req, url, method, redirects > 0 && method != req.method, stale?.takeIf { redirects == 0 },
                 if (req.credentials) cookies.header(url, site = site) else null)
             for ((k, v) in hdrs) conn.setRequestProperty(k, v)
-            trace?.let { t -> t(url, describe(method, url, hdrs, if (req.credentials) cookies.names(url, site) else emptyList())) }
+            trace?.let { t -> t(url, NetworkTrace.request(method, url, hdrs)) }
             networkRequests.incrementAndGet()
             try {
                 // a POST/PUT/PATCH without a body still says `Content-Length: 0`, as browsers do: without it servers answer 411 (Google's `gen_204` beacons did, which its own error reporter then reports)
@@ -269,7 +273,7 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
                 val headers = conn.headerFields.filterKeys { it != null }
                 headers.entries.filter { it.key.equals("accept-ch", true) || it.key.equals("critical-ch", true) }.flatMap { it.value }.flatMap { it.split(',') }.map { it.trim().lowercase() }.filter { it.startsWith("sec-ch-") }.toSet()
                     .takeIf { it.isNotEmpty() }?.let { hintsAsked[RequestPolicy.origin(url)] = it }
-                trace?.let { t -> t(url, "  -> $status" + (conn.getHeaderField("Location")?.let { " Location: $it" } ?: "") + " set-cookie: " + headers.entries.filter { it.key.equals("set-cookie", true) }.flatMap { it.value }.joinToString(", ") { it.substringBefore('=') }) }
+                trace?.let { t -> t(url, NetworkTrace.response(status, conn.getHeaderField("Location"), headers)) }
                 if (req.credentials) headers.entries.filter { it.key.equals("set-cookie", true) }.forEach { e -> e.value.forEach { cookies.set(url, it) } }
                 if (status in REDIRECTS && redirects < 20) {
                     val loc = conn.getHeaderField("Location")
@@ -360,9 +364,6 @@ class HttpClient(val cookies: CookieJar = CookieJar()) {
         if (stale != null) { stale.etag?.let { put("If-None-Match", it) }; stale.lastModified?.let { put("If-Modified-Since", it) } }
         return h
     }
-
-    private fun describe(method: String, url: String, h: Map<String, String>, cookieNames: List<String>): String =
-        "$method $url | " + h.entries.joinToString(" | ") { (k, v) -> "$k: " + (if (k.equals("cookie", true)) cookieNames.joinToString(", ", "[", "]") else v) }
 
     fun clearCache() = cache.clear()
 

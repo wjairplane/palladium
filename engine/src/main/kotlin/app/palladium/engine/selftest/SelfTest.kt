@@ -20,6 +20,8 @@ interface SelfTestHost {
     // The actions of a plan. Each returns a short note for the report.
     fun reload(): String
     fun back(): String
+    /** Current top-level URL, or null when unavailable. */
+    fun currentUrl(): String? = null
     /** The tab hidden (true) or shown again, the way the app's onPause and onResume do it. */
     fun setHidden(hidden: Boolean): String
     fun scrollBy(px: Int): String
@@ -27,8 +29,10 @@ interface SelfTestHost {
     fun scrollToFraction(fraction: Double): String
     /** Tap the first element matching one of [selectors] (tried in order) the way a finger would. */
     fun tapSelector(selectors: List<String>): String
-    /** Like [tapSelector], at [fx], [fy] (0..1) of the element's box instead of its centre (the play button of a media control is at the left end). */
+    /** Like [tapSelector], at [fx], [fy] (0..1) of the element's box instead of its centre. */
     fun tapSelectorAt(selectors: List<String>, fx: Double, fy: Double): String = tapSelector(selectors)
+    /** Tap a visible native Play control on the first matching media element, using the normal hit test. */
+    fun tapMediaPlay(selectors: List<String>): String = "skipped: this host cannot tap media controls"
     /** Type [text] into the first field matching one of [selectors] (focus and input events as a keyboard would cause, no editor shown). */
     fun typeText(selectors: List<String>, text: String): String = "skipped: this host cannot type"
     /** Press [key] ("Enter") in the focused field: the page's key handlers, then the default action (submit). */
@@ -37,6 +41,10 @@ interface SelfTestHost {
     fun scriptsLive(): String
     /** The tab's top-level URL and document title now (for the report's "final page" line); empty if the host can't say. */
     fun pageSummary(): String = ""
+    /** Optional view and page dimensions at the end of the step. */
+    fun viewportDiagnostics(): String = ""
+    /** Optional memory observations made at the end of the step, with a one-based [stepIndex]. */
+    fun stepMemoryDiagnostics(stepIndex: Int): String = ""
 }
 
 enum class SelfTestStop(val text: String) {
@@ -70,21 +78,57 @@ class SelfTestStepResult(val index: Int, val step: SelfTestStep, val startedWall
     var oomCount = 0
     var heapUsedMb = -1L
     var heapMaxMb = -1L
+    var peakHeapMb = -1L
+    internal var viewportDiagnostics = ""
+    internal var memoryDiagnostics = ""
     internal val oomNotes = ArrayList<String>()
 
     private fun message(l: String) = l.replace(TIME_PREFIX, "")
     val loadLine: String? get() = lines.lastOrNull { message(it).startsWith("load: ") && it.contains("total ") }
     val profileHeaders: List<String> get() = lines.filter { message(it).startsWith("profile: ") && it.contains(" samples every ") }
     val tapLines: List<String> get() = lines.filter { message(it).startsWith("tap:") }
-    /** The `scripts:` summary's error count, from the load's last such line. */
-    val scriptErrors: Int get() = lines.lastOrNull { message(it).startsWith("scripts: ") && it.contains(" found") }
-        ?.let { ERRORS.find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
+    var scriptErrors = 0
+        private set
+    var frameErrors = 0
+        private set
+
+    // A load summary repeats earlier errors, but omits later callbacks. Track each live
+    // document independently, including nested frame paths, even past the step log limit.
+    private class ErrorCount(var shown: Int = 0, var total: Int = 0)
+    private val documents = mutableMapOf<String, ErrorCount>()
+    internal fun countErrors(line: String) {
+        val m = message(line)
+        val path = FRAME_PATH.find(m)?.value.orEmpty()
+        val body = m.substring(path.length)
+        if (!isError(body) && !body.startsWith("scripts: ")) return
+        val doc = documents.getOrPut(path) { ErrorCount() }
+        val count = when {
+            body.startsWith("scripts: stopped") -> {
+                documents.remove(path)
+                doc.shown + (HIDDEN.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: 0)
+            }
+            body.startsWith("scripts: ") -> {
+                if (!body.contains(" found,")) return
+                ERRORS.find(body)?.groupValues?.get(1)?.toIntOrNull() ?: return
+            }
+            else -> ++doc.shown
+        }
+        if (count <= doc.total) return
+        scriptErrors += count - doc.total
+        if (path.isNotEmpty()) frameErrors += count - doc.total
+        doc.total = count
+    }
     val flagged: List<String> get() = lines.filter { isFlagged(message(it)) } + oomNotes
 
     companion object {
         val TIME_PREFIX = Regex("^\\d\\d:\\d\\d:\\d\\d\\.\\d{3} ")
         private val ERRORS = Regex("(\\d+) errors?")
+        private val FRAME_PATH = Regex("""^(?:\[frame \d+ [^\]]+\] )+""")
+        private val HIDDEN = Regex("""(\d+) more errors not shown""")
+        private fun isError(body: String) = body.startsWith("js error:") ||
+            body.startsWith("js unhandled rejection:") || body.startsWith("js: engine error in ")
         fun isFlagged(m: String): Boolean {
+            if (isError(m.replaceFirst(FRAME_PATH, ""))) return true
             val b = m.substringBefore(", url ")   // the page's URL on a load line is not a message
             return m.startsWith("memory:") || m.startsWith("watchdog:") || b.contains("script ran too long") ||
                 b.contains("paused while the page is hidden") || b.contains("out of memory", ignoreCase = true) || b.contains("OutOfMemory") ||
@@ -118,6 +162,7 @@ class SelfTestRunner(
     private var cur: SelfTestStepResult? = null
     private var timeline: SelfTestTimeline.Result? = null
     private var nextEvent = 0
+    private var urlBeforeTap: String? = null
     private var hidden = false
     private var stepStart = 0L
     private var waitStart = 0L
@@ -179,6 +224,9 @@ class SelfTestRunner(
             if (phase == Phase.DONE || phase == Phase.IDLE) return
             if (log.size < MAX_LOG_LINES) log.add(line) else logDropped++
             val c = cur ?: return
+            c.countErrors(line)
+            // The guard can collect and release caches between two ticks.
+            if ("memory: heap " in line) GUARD_HEAP.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let { observeHeap(c, it) }
             if (c.lines.size < MAX_STEP_LINES) c.lines.add(line) else c.linesDropped++
         }
     }
@@ -191,6 +239,8 @@ class SelfTestRunner(
     private fun tickLocked(): SelfTestOutcome? {
         val c = cur ?: return null
         val now = host.uptimeMs()
+        if (phase == Phase.DONE) return null
+        observeHeap(c, host.heapUsedMb())
         if (phase == Phase.LOADING && now - stepStart >= loadTimeoutMs) endLoad(LoadOutcome.TIMED_OUT, null)
         if (phase == Phase.WAITING) {
             val tl = timeline!!
@@ -206,6 +256,7 @@ class SelfTestRunner(
         val step = steps[i]
         val c = SelfTestStepResult(i + 1, step, host.wallClockMs())
         cur = c; results.add(c)
+        urlBeforeTap = null
         phase = Phase.LOADING; stepStart = host.uptimeMs(); timeline = null; nextEvent = 0
         host.saveReport(buildReport())   // before the load: a crash in it leaves the step named
         try { if (step.referrer != null) host.startLoadFrom(step.url, step.referrer) else host.startLoad(step.url) } catch (e: Throwable) { endLoad(LoadOutcome.FAILED, "could not start the load: $e") }
@@ -235,13 +286,33 @@ class SelfTestRunner(
 
     private fun perform(a: SelfTestAction): String = when (a.kind) {
         "reload" -> host.reload()
-        "back" -> host.back()
+        "back" -> {
+            val before = urlBeforeTap
+            urlBeforeTap = null
+            if (a.params["onlyIfNavigated"] != true) host.back()
+            else {
+                val now = host.currentUrl()
+                if (before.isNullOrEmpty() || now.isNullOrEmpty() || before == now) "skipped: no URL change confirmed after tap"
+                else host.back()
+            }
+        }
         "hide-and-show" -> { hidden = true; host.setHidden(true) + " (shown again after ${SelfTestTimeline.fmt(SelfTestTimeline.ms(a.num("seconds") ?: 5.0))} s)" }
         "scroll" -> {
             val f = a.num("fraction"); val px = a.num("px")
             if (f != null) host.scrollToFraction(f) else if (px != null) host.scrollBy(px.toInt()) else "skipped: scroll needs \"px\" or \"to\": \"bottom\""
         }
-        "tap-selector" -> { val sel = a.selectors(); if (sel.isEmpty()) "skipped: tap-selector needs a \"selector\"" else host.tapSelectorAt(sel, a.num("fx") ?: 0.5, a.num("fy") ?: 0.5) }
+        "tap-selector", "tap-media-play" -> {
+            val sel = a.selectors()
+            urlBeforeTap = null
+            if (sel.isEmpty()) "skipped: ${a.kind} needs a \"selector\""
+            else {
+                val before = host.currentUrl()
+                val note = if (a.kind == "tap-media-play") host.tapMediaPlay(sel)
+                else host.tapSelectorAt(sel, a.num("fx") ?: 0.5, a.num("fy") ?: 0.5)
+                urlBeforeTap = before
+                note
+            }
+        }
         "type" -> { val sel = a.selectors(); val text = a.str("text"); if (sel.isEmpty() || text == null) "skipped: type needs a \"selector\" and a \"text\"" else host.typeText(sel, text) }
         "key" -> host.pressKey(a.str("key") ?: "Enter")
         "wait" -> "waiting ${SelfTestTimeline.fmt(SelfTestTimeline.ms(a.num("seconds") ?: 1.0))} s"
@@ -259,12 +330,17 @@ class SelfTestRunner(
         val name = "%02d-%s-t%s.jpg".format(c.index, slug(c.step.label), SelfTestTimeline.fmt(atMs))
         val ok = try { host.screenshot(name) } catch (e: Throwable) { false }
         c.shots.add(if (ok) name else "$name (could not be taken)")
-        sampleHeap(c)
+        observeHeap(c, host.heapUsedMb())
+    }
+
+    private fun observeHeap(c: SelfTestStepResult, used: Long) {
+        c.peakHeapMb = maxOf(c.peakHeapMb, used)
+        maxHeapMb = maxOf(maxHeapMb, used)
     }
 
     private fun sampleHeap(c: SelfTestStepResult) {
         c.heapUsedMb = host.heapUsedMb(); c.heapMaxMb = host.heapMaxMb()
-        if (c.heapUsedMb > maxHeapMb) maxHeapMb = c.heapUsedMb
+        observeHeap(c, c.heapUsedMb)
     }
 
     private fun completeStep(c: SelfTestStepResult): SelfTestOutcome? {
@@ -272,6 +348,8 @@ class SelfTestRunner(
         sampleHeap(c)
         showAgain(c)
         safe { host.pageSummary() }.takeIf { it.isNotEmpty() }?.let { c.actions.add("final page: $it") }
+        c.viewportDiagnostics = safe { host.viewportDiagnostics() }
+        c.memoryDiagnostics = try { host.stepMemoryDiagnostics(c.index) } catch (e: Throwable) { "unavailable" }
         c.completed = true
         if (c.index < steps.size) { startStep(c.index); return null }
         phase = Phase.DONE
@@ -313,6 +391,7 @@ class SelfTestRunner(
     private fun buildReport(): String = SelfTestReport.build(statusLine(), startedWall, header(), steps, results, maxHeapMb, log, logDropped)
 
     companion object {
+        private val GUARD_HEAP = Regex("""^(?:\d\d:\d\d:\d\d\.\d{3} )?(?:\[frame \d+ [^\]]+\] )*memory: heap (\d+)/\d+ MB\b""")
         const val MAX_LOG_LINES = 6000
         const val MAX_STEP_LINES = 1500
         fun slug(s: String) = s.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "page" }
@@ -351,19 +430,20 @@ object SelfTestReport {
         for (m in header) sb.append(m).append('\n')
         sb.append("\nSUMMARY\n")
         val rows = ArrayList<List<String>>()
-        rows.add(listOf("#", "step", "load", "total ms", "scripts ms", "JS err", "GCs", "heap MB end", "low MB", "flags"))
+        rows.add(listOf("#", "step", "load", "total ms", "scripts ms", "JS err", "GCs", "heap MB end", "low MB", "flags", "incl. frame JS", "peak MB"))
         for (i in steps.indices) {
             val r = results.getOrNull(i)
-            if (r == null) { rows.add(listOf("${i + 1}", steps[i].label, "not run", "-", "-", "-", "-", "-", "-", "-")); continue }
+            if (r == null) { rows.add(listOf("${i + 1}", steps[i].label, "not run", "-", "-", "-", "-", "-", "-", "-", "-", "-")); continue }
             val ll = r.loadLine; val ph = r.profileHeaders.firstOrNull()
             val gc = ph?.let { GCS.find(it) }
             rows.add(listOf("${i + 1}", steps[i].label, loadText(r), num(ll, TOTAL), num(ll, SCRIPTS), if (r.lines.isEmpty() && r.load == LoadOutcome.NOT_FINISHED) "-" else "${r.scriptErrors}",
-                gc?.let { "${it.groupValues[1]}/${it.groupValues[2]}ms" } ?: "-", if (r.heapUsedMb >= 0) "${r.heapUsedMb}/${r.heapMaxMb}" else "-", num(ll, LOW), "${r.flagged.size}"))
+                gc?.let { "${it.groupValues[1]}/${it.groupValues[2]}ms" } ?: "-", if (r.heapUsedMb >= 0) "${r.heapUsedMb}/${r.heapMaxMb}" else "-", num(ll, LOW), "${r.flagged.size}", "${r.frameErrors}", if (r.peakHeapMb >= 0) "${r.peakHeapMb}" else "-"))
         }
         val w = rows[0].indices.map { c -> rows.maxOf { it[c].length } }
         for (row in rows) sb.append(row.indices.joinToString("  ") { row[it].padEnd(w[it]) }.trimEnd()).append('\n')
         val loaded = results.count { it.load == LoadOutcome.LOADED }
         sb.append("${loaded}/${steps.size} steps loaded, ${results.sumOf { it.scriptErrors }} script errors, max heap used $maxHeapMb MB, ${results.sumOf { it.flagged.size }} flagged lines\n")
+        sb.append("Script errors in frames (included above): ${results.sumOf { it.frameErrors }}\n")
         sb.append("\nSTEPS\n")
         for (i in steps.indices) {
             val s = steps[i]; val r = results.getOrNull(i)
@@ -375,8 +455,11 @@ object SelfTestReport {
             if (r.completed) sb.append("waited: ${SelfTestTimeline.fmt(r.waitedMs)} s after the load\n")
             else if (r.load != LoadOutcome.NOT_FINISHED) sb.append("waited: ${SelfTestTimeline.fmt(r.waitedMs)} s, then the step was cut short\n")
             for (a in r.actions) sb.append("action: ").append(a).append('\n')
+            if (r.viewportDiagnostics.isNotEmpty()) sb.append("viewport: ").append(r.viewportDiagnostics).append('\n')
             if (r.heapUsedMb >= 0) sb.append("java heap at the end of the wait: used ${r.heapUsedMb} of max ${r.heapMaxMb} MB\n")
-            sb.append("script errors: ${r.scriptErrors}\n")
+            if (r.peakHeapMb >= 0) sb.append("highest observed java heap: ${r.peakHeapMb} MB\n")
+            if (r.memoryDiagnostics.isNotEmpty()) sb.append("memory diagnostics: ").append(r.memoryDiagnostics).append('\n')
+            sb.append("script errors: ${r.scriptErrors} (including ${r.frameErrors} in frames)\n")
             if (r.oomCount > 0) sb.append("out-of-memory reports from the engine: ${r.oomCount}\n")
             if (r.shots.isNotEmpty()) sb.append("screenshots: ${r.shots.joinToString(", ")}\n")
             if (!r.completed) sb.append("(this step did not complete)\n")

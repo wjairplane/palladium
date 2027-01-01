@@ -20,9 +20,7 @@ private class GItem(val box: Box) {
     val style get() = box.style
 }
 
-private class Axis(
-    val template: GridTemplate?, val auto: List<Track>,
-)
+private class GridPlacement(val items: List<GItem>, val columns: List<Track>, val rows: List<Track>)
 
 private fun expand(template: GridTemplate?, avail: Double?, gap: Double, u: UnitCtx, autoTracks: List<Track>): Pair<MutableList<Track>, MutableList<MutableList<String>>> {
     val tracks = ArrayList<Track>(); val names = ArrayList<MutableList<String>>()
@@ -53,29 +51,24 @@ private fun expand(template: GridTemplate?, avail: Double?, gap: Double, u: Unit
     return tracks to names
 }
 
-private fun toG(t: Track, pct: Double): GTrack {
-    fun minOf(x: Track): Pair<Double, String?> = when (x) {
-        is Track.Fixed -> x.len.resolve(pct) to null
-        is Track.Kw -> 0.0 to x.name
-        is Track.FitContent -> 0.0 to "auto"
-        is Track.Fr -> 0.0 to "auto"
-        else -> 0.0 to "auto"
+private fun toG(t: Track, pct: Double?): GTrack {
+    fun sizingFunction(track: Track): Track = when {
+        pct == null && track is Track.Fixed && track.len.hasPct -> Track.Kw("auto")
+        pct == null && track is Track.FitContent && track.len.hasPct -> Track.Kw("max-content")
+        else -> track
     }
-    val g: GTrack
-    when (t) {
-        is Track.MinMax -> { g = GTrack(t.min, t.max) }
-        else -> g = GTrack(t, t)
-    }
+    val g = if (t is Track.MinMax) GTrack(sizingFunction(t.min), sizingFunction(t.max))
+        else sizingFunction(t).let { GTrack(it, it) }
     // min sizing function
     when (val m = g.min) {
-        is Track.Fixed -> { g.base = m.len.resolve(pct) }
+        is Track.Fixed -> { g.base = m.len.resolve(pct ?: 0.0) }
         is Track.Kw -> { if (m.name == "auto") g.autoMin = true else g.minContentMin = true }
         is Track.Fr -> g.autoMin = true
         is Track.FitContent -> { g.autoMin = true }
         else -> g.autoMin = true
     }
     when (val m = g.max) {
-        is Track.Fixed -> { g.limit = m.len.resolve(pct) }
+        is Track.Fixed -> { g.limit = m.len.resolve(pct ?: 0.0) }
         is Track.Fr -> { g.isFr = true; g.fr = m.fr; g.limit = Double.POSITIVE_INFINITY }
         is Track.Kw -> { g.limit = Double.POSITIVE_INFINITY; if (m.name == "auto") g.autoMax = true else if (m.name == "max-content") g.maxContentMax = true else g.minContentMax = true }
         is Track.FitContent -> { g.limit = Double.POSITIVE_INFINITY; g.fitContent = m.len; g.autoMax = true }
@@ -85,38 +78,9 @@ private fun toG(t: Track, pct: Double): GTrack {
     return g
 }
 
-internal fun LayoutEngine.gridIntrinsic(box: BlockBox, min: Boolean): Double {
-    val s = box.style
-    val items = box.children.filter { !it.isOutOfFlow }
-    val u = UnitCtx(s.fontSize, 16.0, vw, vh)
-    val (cols, _) = expand(s.gridTemplateColumns, null, s.columnGap.resolve(0.0), u, s.gridAutoColumns)
-    val n = max(cols.size, 1)
-    val gap = s.columnGap.resolve(0.0)
-    var total = 0.0
-    if (cols.isNotEmpty()) {
-        // fixed tracks add their size; auto/fr use max item per column (approximate via placement order)
-        var sum = 0.0
-        for ((i, t) in cols.withIndex()) {
-            val g = toG(t, 0.0)
-            var contrib = 0.0
-            if (g.max is Track.Fixed && !g.isFr) contrib = g.limit
-            else {
-                var idx = i
-                while (idx < items.size) { contrib = max(contrib, if (min) outerMin(items[idx]) else outerMax(items[idx])); idx += n }
-            }
-            sum += contrib
-        }
-        total = sum + gap * (cols.size - 1)
-    } else {
-        total = items.maxOfOrNull { if (min) outerMin(it) else outerMax(it) } ?: 0.0
-    }
-    return total
-}
-
-internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedContentH: Double?): Double {
+private fun LayoutEngine.placeGridItems(box: BlockBox, contentW: Double?, fixedContentH: Double?, colGap: Double, rowGap: Double): GridPlacement {
     val s = box.style
     val u = UnitCtx(s.fontSize, 16.0, vw, vh)
-    val colGap = s.columnGap.resolve(contentW); val rowGap = s.rowGap.resolve(fixedContentH ?: 0.0)
 
     // ---- tracks
     var (colTracks, colNames) = expand(s.gridTemplateColumns, contentW, colGap, u, s.gridAutoColumns)
@@ -140,9 +104,7 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
     // ---- collect items
     val items = ArrayList<GItem>()
     for (c in box.children) {
-        if (c.isOutOfFlow) { registerAbs(box, c, 0.0, 0.0); continue }
-        resolveBox(c, contentW)
-        items.add(GItem(c))
+        if (!c.isOutOfFlow) items.add(GItem(c))
     }
     items.sortWith(compareBy { it.box.style.order })
 
@@ -190,7 +152,6 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
             else -> Triple(-1, -1 + span, false).let { Triple(-1, span, false) }
         }
     }
-    val cols0 = max(colTracks.size, 1)
     for (it in items) {
         val st = it.style
         val (cs, ce, cd) = resolveAxis(st.gridColumnStart, st.gridColumnEnd, colNames, colTracks.size, false)
@@ -275,6 +236,80 @@ internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedConte
     while (colTracks.size < maxCol) { colTracks.add(s.gridAutoColumns[ai % s.gridAutoColumns.size]); ai++ }
     ai = 0
     while (rowTracks.size < maxRow) { rowTracks.add(s.gridAutoRows[ai % s.gridAutoRows.size]); ai++ }
+    return GridPlacement(items, colTracks, rowTracks)
+}
+
+internal fun LayoutEngine.gridIntrinsic(box: BlockBox, min: Boolean): Double {
+    val gap = max(0.0, box.style.columnGap.resolve(0.0))
+    val placement = placeGridItems(box, null, null, gap, 0.0)
+    val tracks = placement.columns.map { toG(it, null) }
+    val sizes = DoubleArray(tracks.size) {
+        val track = tracks[it]
+        if (!min && track.limit.isFinite()) track.limit else track.base
+    }
+    val spanningFlexible = ArrayList<GItem>()
+    for (item in placement.items.sortedBy { it.colSpan }) {
+        val span = item.colStart until item.colEnd
+        val hasFlexibleTrack = span.any { tracks[it].isFr }
+        if (!min && hasFlexibleTrack) spanningFlexible.add(item)
+        val intrinsic = span.filter { i ->
+            val track = tracks[i]
+            (!hasFlexibleTrack || track.isFr) &&
+                (track.autoMin || track.minContentMin || !min && (track.autoMax || track.maxContentMax || track.minContentMax))
+        }
+        if (intrinsic.isEmpty()) continue
+        val useMax = intrinsic.any {
+            val track = tracks[it]
+            (track.min as? Track.Kw)?.name == "max-content" ||
+                !min && !hasFlexibleTrack && (track.autoMax || track.maxContentMax)
+        }
+        val minContribution = outerMin(item.box)
+        val contribution = if (useMax) outerMax(item.box) else minContribution
+        val gaps = gap * (item.colSpan - 1)
+        // A spanning item first uses the space already occupied by tracks and gutters.
+        val covered = gaps + span.sumOf { sizes[it] }
+        val extra = max(0.0, contribution - covered)
+        val factors = intrinsic.sumOf { tracks[it].fr }
+        for (i in intrinsic) {
+            val track = tracks[i]
+            val share = track.fr / max(1.0, factors) + max(0.0, 1.0 - factors) / intrinsic.size
+            val grown = sizes[i] + extra * share
+            val fitLimit = track.fitContent
+            sizes[i] = if (useMax && fitLimit != null) {
+                // Fit-content caps max-content growth, with room for the intrinsic minimum.
+                val minimum = sizes[i] + max(0.0, minContribution - covered) * share
+                max(minimum, min(grown, fitLimit.resolve(0.0)))
+            } else grown
+        }
+    }
+    if (!min) {
+        var fraction = tracks.indices.maxOfOrNull { i ->
+            if (tracks[i].isFr) sizes[i] / max(1.0, tracks[i].fr) else 0.0
+        } ?: 0.0
+        for (item in spanningFlexible) {
+            val span = item.colStart until item.colEnd
+            val fixed = span.sumOf { if (tracks[it].isFr) 0.0 else sizes[it] }
+            val factors = span.sumOf { tracks[it].fr }
+            val space = outerMax(item.box) - gap * (item.colSpan - 1) - fixed
+            fraction = max(fraction, space / max(1.0, factors))
+        }
+        for (i in tracks.indices) if (tracks[i].isFr) sizes[i] = max(sizes[i], fraction * tracks[i].fr)
+    }
+    return sizes.sum() + gap * max(0, sizes.size - 1)
+}
+
+internal fun LayoutEngine.layoutGrid(box: BlockBox, contentW: Double, fixedContentH: Double?): Double {
+    val s = box.style
+    val colGap = s.columnGap.resolve(contentW)
+    val rowGap = s.rowGap.resolve(fixedContentH ?: 0.0)
+    val placement = placeGridItems(box, contentW, fixedContentH, colGap, rowGap)
+    val items = placement.items
+    val colTracks = placement.columns
+    val rowTracks = placement.rows
+    for (c in box.children) {
+        if (c.isOutOfFlow) registerAbs(box, c, 0.0, 0.0)
+        else resolveBox(c, contentW)
+    }
     val nCols = colTracks.size; val nRows = rowTracks.size
     if (nCols == 0 || nRows == 0) return fixedContentH ?: 0.0
 

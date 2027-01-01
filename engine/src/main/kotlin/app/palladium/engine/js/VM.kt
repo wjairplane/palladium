@@ -135,6 +135,8 @@ class VM(val realm: Realm) {
     init { JsSampler.register(this) }
     private companion object {
         const val POOL_REGS = 72; const val POOL_DEPTH = 256
+        const val POOL_BUFFER_LIMIT = 256
+        const val POOL_SCRUB_INTERVAL_NS = 100_000_000L
         /** How many script-to-script calls may be open at once without a Java call each (their frames live on the heap, a few hundred bytes apiece): V8 reaches about 10,000 for a plain recursive function on its default stack, so a page tuned to it (a promise polyfill resolving synchronously through hundreds of `then`s) must not run out here first. Past it a call goes through [run] like a call from native code and the [MAX_RUN_DEPTH] limit takes over. */
         const val MAX_INLINE = 10400
     }
@@ -144,7 +146,11 @@ class VM(val realm: Realm) {
     private val MAX_RUN_DEPTH = 4000
     private var ticks = 0
     /** Cheap amortized interrupt/deadline check: called on backward jumps and calls, so no script can run long without one. */
-    private fun tick() { if ((++ticks and 0x3FF) == 0) realm.checkInterrupt() }
+    private fun tick() {
+        if ((++ticks and 0x3FF) != 0) return
+        if (poolsDirty && System.nanoTime() - lastPoolScrub >= POOL_SCRUB_INTERVAL_NS) scrubPools()
+        realm.checkInterrupt()
+    }
     private val scopeTemplates = java.util.IdentityHashMap<ScopeInfo, Array<Any?>>()
     var stepBudget: Long = Long.MAX_VALUE
     var interruptCheck: (() -> Boolean)? = null
@@ -190,12 +196,14 @@ class VM(val realm: Realm) {
      * returns normally (not after a throw, and never a generator's, an async function's or a constructor's: those live on).
      */
     private val freeFrames = arrayOfNulls<Frame>(POOL_REGS); private val freeCount = IntArray(POOL_REGS)
+    private var poolsDirty = false
+    private var lastPoolScrub = System.nanoTime()
     private fun release(f: Frame) {
         val n = f.regs.size
-        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > 256) return
-        // registers must read undefined again; the operand stack above sp is never read, so its stale entries (kept only until the frame is reused) are not cleared
+        if (!f.pooled || freeCount[n] >= POOL_DEPTH || f.stack.size > POOL_BUFFER_LIMIT) return
+        // Registers must read undefined again. Inactive operand and argument slots are cleared in batches.
         java.util.Arrays.fill(f.regs, Undefined)
-        // the argument buffer keeps its stale entries too (every call overwrites the first argc of them): [scrubPools] clears them when a task ends
+        if (f.argBuf.size > POOL_BUFFER_LIMIT) f.argBuf = NO_ARGS
         f.sp = 0; f.args = NO_ARGS; f.argc = 0; f.thisVal = Undefined; f.scope = null; f.caller = null; f.fn = null
         // rarely set: test before writing
         if (f.newTarget !== Undefined) f.newTarget = Undefined
@@ -208,14 +216,17 @@ class VM(val realm: Realm) {
         if (f.isConstruct) f.isConstruct = false
         if (f.scopeDepth != 0) f.scopeDepth = 0
         f.next = freeFrames[n]; freeFrames[n] = f; freeCount[n]++
+        poolsDirty = true
     }
     /**
-     * Clears the stale operand-stack entries of the pooled frames. [release] leaves them (they are never read before the frame is reused), but
-     * a pooled frame can wait a long time, and what it still points to (React's reconciler leaves fibers there) keeps whole detached trees alive.
-     * The page's script runner calls this when a task ends.
+     * Inactive frames can keep large objects alive through stale operands or arguments. Sweep the pool at interrupt checkpoints
+     * during long tasks and when a task ends. Active frames and the buffers they still use are outside the pool.
      */
     fun scrubPools() {
+        if (!poolsDirty) return
         for (n in freeFrames.indices) { var f = freeFrames[n]; while (f != null) { java.util.Arrays.fill(f.stack, null); java.util.Arrays.fill(f.argBuf, null); f = f.next } }
+        poolsDirty = false
+        lastPoolScrub = System.nanoTime()
     }
     private fun takeFrame(fn: Closure): Frame {
         val n = fn.code.nRegs
@@ -481,8 +492,8 @@ class VM(val realm: Realm) {
                 Op.JUMP_NOT_UNDEF -> { val t = code[pc++]; if (f.stack[f.sp - 1] !== Undefined) pc = t }
                 Op.JUMP_NULLISH -> { val t = code[pc++]; if (JS.isNullish(f.stack[--f.sp])) pc = t }
 
-                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a + b else { f.pc = pc; Ops.add(a, b) } }
-                Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a - b else { f.pc = pc; Ops.arith(op, a, b) } }
+                Op.ADD -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) Dbl.arithmetic(a + b) else { f.pc = pc; Ops.add(a, b) } }
+                Op.SUB -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) Dbl.arithmetic(a - b) else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.MUL -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a * b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.DIV -> { val b = f.stack[--f.sp]; val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double && b is Double) a / b else { f.pc = pc; Ops.arith(op, a, b) } }
                 Op.SEQ -> { val b = f.stack[--f.sp]; f.stack[f.sp - 1] = JS.strictEquals(f.stack[f.sp - 1], b) }
@@ -499,8 +510,8 @@ class VM(val realm: Realm) {
                 Op.POS -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumber(a) } }
                 Op.NOT -> f.stack[f.sp - 1] = !JS.toBoolean(f.stack[f.sp - 1])
                 Op.TYPEOF -> f.stack[f.sp - 1] = JS.typeOf(f.stack[f.sp - 1])
-                Op.INC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a + 1 else { f.pc = pc; unarySlow(Op.INC, a) } }
-                Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) a - 1 else { f.pc = pc; unarySlow(Op.DEC, a) } }
+                Op.INC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) Dbl.arithmetic(a + 1) else { f.pc = pc; unarySlow(Op.INC, a) } }
+                Op.DEC -> { val a = f.stack[f.sp - 1]; f.stack[f.sp - 1] = if (a is Double) Dbl.arithmetic(a - 1) else { f.pc = pc; unarySlow(Op.DEC, a) } }
                 Op.TO_NUMERIC -> { val a = f.stack[f.sp - 1]; if (a !is Double) { f.pc = pc; f.stack[f.sp - 1] = JS.toNumeric(a) } }
 
                 Op.OBJECT -> f.push(JSObject(realm.objectProto, realm.emptyShape))
@@ -674,8 +685,8 @@ class VM(val realm: Realm) {
             Op.SHL_I -> Dbl.of(JS.toInt32(a) shl (i and 31))
             Op.SHR_I -> Dbl.of(JS.toInt32(a) shr (i and 31))
             Op.USHR_I -> { val r = (JS.toInt32(a).toLong() and 0xFFFFFFFFL) ushr (i and 31); if (r <= 1023L) Dbl.of(r.toInt()) else r.toDouble() }
-            Op.ADD_I -> a + i
-            Op.SUB_I -> a - i
+            Op.ADD_I -> Dbl.arithmetic(a + i)
+            Op.SUB_I -> Dbl.arithmetic(a - i)
             else -> Ops.arith(Op.MOD, a, Dbl.of(i))
         } else when (op) {
             Op.BAND_I -> Ops.arith(Op.BAND, a, Dbl.of(i)); Op.BOR_I -> Ops.arith(Op.BOR, a, Dbl.of(i)); Op.BXOR_I -> Ops.arith(Op.BXOR, a, Dbl.of(i))
@@ -992,9 +1003,9 @@ class VM(val realm: Realm) {
         var h = start
         val d = e.depth
         if (d > 0) {
-            h = h.proto ?: return MISS; if (h.shape !== e.h1) return MISS
-            if (d > 1) { h = h.proto ?: return MISS; if (h.shape !== e.h2) return MISS
-                if (d > 2) { h = h.proto ?: return MISS; if (h.shape !== e.h3) return MISS } }
+            h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h1) return MISS
+            if (d > 1) { h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h2) return MISS
+                if (d > 2) { h = h.proto ?: return MISS; if (h.shape.cacheIdentity !== e.h3) return MISS } }
         }
         val i = e.idx
         if (i < 0) return if (h.proto == null) Undefined else MISS
@@ -1006,9 +1017,9 @@ class VM(val realm: Realm) {
 
     fun getPropIC(o: Any?, key: Any, code: FunctionCode, ici: Int): Any? {
         val start: JSObject = when (o) { is JSObject -> o; is String -> realm.stringProto; is Double -> realm.numberProto; else -> return getProp(o, key) }
-        val s = start.shape
+        val id = start.shape.cacheIdentity
         var e = code.ics[ici]
-        while (e != null) { if (e.shape === s) { val v = icGetHit(start, e, o); if (v !== MISS) { if (OP_PROFILE) OpProfile.props[0]++; return v } }; e = e.next }
+        while (e != null) { if (e.shape === id) { val v = icGetHit(start, e, o); if (v !== MISS) { if (OP_PROFILE) OpProfile.props[0]++; return v } }; e = e.next }
         if (OP_PROFILE) { OpProfile.props[3]++; if (start.shape === Shape.DICT) { OpProfile.props[1]++; OpProfile.natives.merge("DICT " + start.javaClass.simpleName + " n=" + (if (start.propCount > 64) ">64" else if (start.propCount > 20) ">20" else "<=20") + " key=" + key, 1L, Long::plus) } else if (o !is JSObject) OpProfile.props[2]++ else if (code.ics[ici] != null) OpProfile.props[7]++ }
         val v = if (o is JSObject) o.get(key, o) else getProp(o, key)
         if (Shape.ENABLED) icFillGet(start, key, code, ici)
@@ -1025,10 +1036,10 @@ class VM(val realm: Realm) {
             if (sh === Shape.DICT) return
             val idx = sh.indexOf(key)
             if (idx >= 0) {
-                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, null, sh.flags[idx].toInt() and 8 != 0); return
+                code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, idx, depth, h1, h2, h3, sh.flags[idx].toInt() and 8 != 0); return
             }
             val nx = h.proto
-            if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3, null); return }
+            if (nx == null) { code.ics[ici] = PropIC.chain(code.ics[ici], start.shape, -1, depth, h1, h2, h3); return }
             if (++depth > 3) return
             h = nx
             when (depth) { 1 -> h1 = h.shape; 2 -> h2 = h.shape; else -> h3 = h.shape }
@@ -1038,12 +1049,13 @@ class VM(val realm: Realm) {
     fun setPropIC(o: Any?, key: Any, v: Any?, strict: Boolean, code: FunctionCode, ici: Int) {
         if (o is JSObject) {
             val s = o.shape
+            val id = s.cacheIdentity
             var e = code.ics[ici]
             while (e != null) {
-                if (e.shape === s) {
-                    val ns = e.newShape
-                    if (ns == null) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
-                    else if (o.extensible && icChainAbsent(o, e)) {
+                if (e.shape === id) {
+                    if (e.idx >= 0) { if (OP_PROFILE) OpProfile.props[4]++; o.slots[e.idx] = v; return }
+                    val ns = s.defaultTransition(key)
+                    if (ns != null && o.extensible && icChainAbsent(o, e)) {
                         val n = s.count
                         if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
                         if (OP_PROFILE) OpProfile.props[5]++; o.slots[n] = v; o.shape = ns; return
@@ -1064,9 +1076,9 @@ class VM(val realm: Realm) {
         var h: JSObject = o
         val d = e.depth
         if (d > 0) {
-            h = h.proto ?: return false; if (h.shape !== e.h1) return false
-            if (d > 1) { h = h.proto ?: return false; if (h.shape !== e.h2) return false
-                if (d > 2) { h = h.proto ?: return false; if (h.shape !== e.h3) return false } }
+            h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h1) return false
+            if (d > 1) { h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h2) return false
+                if (d > 2) { h = h.proto ?: return false; if (h.shape.cacheIdentity !== e.h3) return false } }
         }
         return h.proto == null
     }
@@ -1077,11 +1089,11 @@ class VM(val realm: Realm) {
         val sh = o.shape
         if (sh === before) {   // an overwrite: the name was an own writable data property
             val idx = sh.indexOf(key)
-            if (idx >= 0 && sh.flags[idx].toInt() and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null, null)
+            if (idx >= 0 && sh.flags[idx].toInt() and (PW or 8) == PW) code.ics[ici] = PropIC.chain(code.ics[ici], sh, idx, 0, null, null, null)
             return
         }
         // an addition: one new slot, and nothing on the chain has the name (so no setter, no read-only property)
-        if (sh === Shape.DICT || sh.count != before.count + 1 || sh.keys[before.count] != key || sh.flags[before.count].toInt() != PWEC) return
+        if (sh.parent !== before || sh.keys[before.count] != key || sh.flags[before.count].toInt() != PWEC) return
         var h: JSObject = o; var depth = 0
         var h1: Shape? = null; var h2: Shape? = null; var h3: Shape? = null
         while (true) {
@@ -1092,25 +1104,27 @@ class VM(val realm: Realm) {
             if (hs === Shape.DICT || hs.indexOf(key) >= 0) return
             when (depth) { 1 -> h1 = hs; 2 -> h2 = hs; else -> h3 = hs }
         }
-        code.ics[ici] = PropIC.chain(code.ics[ici], before, -1, depth, h1, h2, h3, sh)
+        code.ics[ici] = PropIC.chain(code.ics[ici], before, -1, depth, h1, h2, h3)
     }
 
     /** DEFINE_PROP of an object literal: the same literal makes objects of one shape, so adding the name is a cached transition. */
     private fun defineIC(o: JSObject, key: Any, v: Any?, code: FunctionCode, ici: Int) {
         val s = o.shape
+        val id = s.cacheIdentity
         var e = code.ics[ici]
         while (e != null) {
-            if (e.shape === s) {
+            val ns = if (e.shape === id) s.defaultTransition(key) else null
+            if (ns != null) {
                 val n = s.count
                 if (n == o.slots.size) o.slots = o.slots.copyOf(if (n < 4) 4 else n * 2)
-                o.slots[n] = v; o.shape = e.newShape!!; return
+                o.slots[n] = v; o.shape = ns; return
             }
             e = e.next
         }
         o.defineOwnProperty(key, Desc(v, writable = true, enumerable = true, configurable = true))
         val sh = o.shape
-        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && s !== Shape.DICT && sh !== Shape.DICT && sh.count == s.count + 1 && sh.keys[s.count] == key && o.extensible && sh.flags[s.count].toInt() == PWEC)
-            code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null, sh)
+        if (Shape.ENABLED && key is String && !Shape.isIndexName(key) && sh.parent === s && sh.keys[s.count] == key && o.extensible && sh.flags[s.count].toInt() == PWEC)
+            code.ics[ici] = PropIC.chain(code.ics[ici], s, -1, 0, null, null, null)
     }
 
     // ---- property access

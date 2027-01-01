@@ -131,8 +131,9 @@ class PageRetireTest {
             val before = Memory.collections
             t.load("$base/b")
             waitFor(what = "B served") { served["/b"] != null }
-            waitFor(5000, "A's realm freed by a collection the engine asked for (no System.gc from the test)") { realm.get() == null }
-            assertTrue(Memory.collections > before, "retire asked for a collection")
+            waitFor(5000, "A's realm freed and the engine's collection recorded (no System.gc from the test)") {
+                realm.get() == null && Memory.collections > before
+            }
             assertTrue(t.loading, "B's own script was still running")
             waitFor(what = "B loaded") { loaded.get() == 2 }
             assertFalse(logs.any { it.contains("caches dropped") }, "the guard had nothing to relieve")

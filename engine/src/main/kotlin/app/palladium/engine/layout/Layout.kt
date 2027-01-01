@@ -81,7 +81,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
     private fun establishesBfc(b: BlockBox): Boolean {
         val s = b.style
         return b.parent == null || b.isFloat || b.isOutOfFlow || b.inlineLevel || s.clipsOverflow || b.kind != Kind.BLOCK && b.kind != Kind.FLOW_ROOT && b.kind != Kind.TABLE_ROW && b.kind != Kind.TABLE_ROW_GROUP ||
-            b.kind == Kind.FLOW_ROOT || s.display == "flow-root" || (b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } || s.contain.contains("layout") || s.contain.contains("paint") || s.contain == "strict" || s.contain == "content" ||
+            b.kind == Kind.FLOW_ROOT || b.isFlowButton || s.display == "flow-root" || (b.parent as? BlockBox)?.kind.let { it == Kind.FLEX || it == Kind.GRID } || s.contain.contains("layout") || s.contain.contains("paint") || s.contain == "strict" || s.contain == "content" ||
             (b.element != null && b.element?.parent === b.element?.document) || s.columnCount != null || s.columnWidth !is Len.Auto
     }
 
@@ -154,7 +154,8 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
 
     /** True if [layoutBlockNow] uses a forced height ([fixedH]) only for the box's own height, not for laying out its children (flex and grid boxes pass it on; a table ignores it). */
     private fun heightOnlyOwn(b: BlockBox) = when (b.kind) {
-        Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.RUBY -> true
+        Kind.BLOCK, Kind.FLOW_ROOT -> !b.isFlowButton
+        Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.RUBY -> true
         else -> false
     }
     /** What [layoutBlockNow] ends with when the content is already laid out: the border box takes the forced height (never below its padding and borders), or the height the content gave when none is forced. */
@@ -208,6 +209,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         nBlocks++
         blockHook?.invoke(box)
         val s = box.style
+        box.buttonContentOffset = 0.0
         resolveBox(box, cbW)
         when (box.kind) {
             Kind.TABLE -> {
@@ -227,29 +229,30 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val availForAuto = cbW - box.ml - box.mr
         val isReplacedLike = false
         val widthSpec = s.width
-        fun contentToBorder(c: Double) = if (s.borderBoxSizing) c else c + extraH
-        fun borderToContent(b: Double) = if (s.borderBoxSizing) b - 0.0 else b - extraH
-        if (fixedW != null) bw = fixedW
-        else if (widthSpec is Len.Auto || widthSpec is Len.Keyword) {
-            val kw = (widthSpec as? Len.Keyword)?.name
-            bw = when {
-                kw == "min-content" -> minContent(box) + extraH
-                kw == "max-content" -> maxContent(box) + extraH
-                kw == "fit-content" -> min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
-                shrink || (box.isFloat || box.inlineLevel || (box.isOutOfFlow)) && kw != "stretch" -> min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
-                else -> availForAuto
+        fun resolveWidth(size: Len): Double? = when (size) {
+            Len.Auto -> null
+            is Len.Keyword -> when (size.name) {
+                "min-content" -> minContent(box) + extraH
+                "max-content" -> maxContent(box) + extraH
+                "fit-content" -> max(minContent(box) + extraH, min(availForAuto, maxContent(box) + extraH))
+                else -> null
             }
-            if (!(box.autoML || box.autoMR) && !shrink && kw == null && !box.isFloat && !box.inlineLevel && !box.isOutOfFlow) bw = availForAuto
-        } else {
-            val cw = widthSpec.resolve(cbW)
-            bw = if (s.borderBoxSizing) cw else cw + extraH
+            else -> size.resolve(cbW) + if (s.borderBoxSizing) 0.0 else extraH
         }
-        // min/max
-        val maxW = s.maxWidth?.let { mw -> if (mw is Len.Keyword) null else mw.resolve(cbW).let { if (s.borderBoxSizing) it else it + extraH } }
-        val minW = s.minWidth.let { mw -> if (mw is Len.Auto || mw is Len.Keyword) 0.0 else mw.resolve(cbW).let { if (s.borderBoxSizing) it else it + extraH } }
-        if (fixedW == null) {
+        if (fixedW != null) bw = fixedW
+        else {
+            val shrinkToFit = shrink || (box.isFloat || box.inlineLevel || box.isOutOfFlow) &&
+                (widthSpec as? Len.Keyword)?.name != "stretch"
+            bw = resolveWidth(widthSpec) ?: if (shrinkToFit) {
+                min(max(minContent(box) + extraH, availForAuto), maxContent(box) + extraH)
+            } else availForAuto
+            val maxW = s.maxWidth?.let { resolveWidth(it) }
+            val minW = resolveWidth(s.minWidth) ?: 0.0
             if (maxW != null && bw > maxW) bw = maxW
             if (bw < minW) bw = minW
+            if (shrinkToFit || widthSpec is Len.Keyword || s.minWidth is Len.Keyword || s.maxWidth is Len.Keyword) {
+                resolveBox(box, cbW)
+            }
         }
         bw = max(bw, extraH)
         // auto margins / over-constrained
@@ -279,10 +282,13 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val explicitH: Double? = if (fixedH != null) borderToContentH(box, fixedH) else
             if (hSpec is Len.Auto || hSpec is Len.Keyword || (hSpec.hasPct && !percentHeightResolvable(box))) null
             else (hSpec.resolve(percentBaseHeight(box))).let { if (s.borderBoxSizing) it - (box.pt + box.pb + box.bt + box.bb) else it }
+        val vPad = box.pt + box.pb + box.bt + box.bb
+        val minH = s.minHeight.let { m -> if (m is Len.Auto || m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) 0.0 else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
+        val maxH = s.maxHeight?.let { m -> if (m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) null else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
         // ---- content
         var contentH = 0.0
         when (box.kind) {
-            Kind.FLEX -> contentH = layoutFlex(box, contentW, explicitH)
+            Kind.FLEX -> contentH = layoutFlex(box, contentW, explicitH, if (fixedH == null) minH else 0.0, if (fixedH == null) maxH else null)
             Kind.GRID -> contentH = layoutGrid(box, contentW, explicitH)
             Kind.TABLE_CELL, Kind.TABLE_CAPTION, Kind.BLOCK, Kind.FLOW_ROOT, Kind.TABLE_ROW, Kind.TABLE_ROW_GROUP, Kind.TABLE_COLUMN, Kind.RUBY, Kind.TABLE -> {
                 contentH = if (box.inlineContent) layoutInlineContent(box, contentW, myBfc, myBfcX, myBfcY, ownBfc)
@@ -299,14 +305,18 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         if (explicitH == null && s.aspectRatio != null && s.width !is Len.Auto) ch = max(ch, contentW / s.aspectRatio!!)
         else if (explicitH == null && s.aspectRatio != null && contentH == 0.0) ch = contentW / s.aspectRatio!!
         // min/max height
-        val vPad = box.pt + box.pb + box.bt + box.bb
-        val minH = s.minHeight.let { m -> if (m is Len.Auto || m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) 0.0 else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
-        val maxH = s.maxHeight?.let { m -> if (m is Len.Keyword || (m.hasPct && !percentHeightResolvable(box))) null else m.resolve(percentBaseHeight(box)).let { if (s.borderBoxSizing) it - vPad else it } }
         if (fixedH == null) { if (maxH != null && ch > maxH) ch = maxH; if (ch < minH) ch = minH }
         ch = max(0.0, ch)
         bh = ch + vPad
         box.h = bh
-        box.scrollH = contentH + vPad
+        if (box.isFlowButton) {
+            // Flow buttons center their contents within the content box. Insets on positioned
+            // descendants still resolve against their normal containing block.
+            box.buttonContentOffset = max(0.0, ch - max(contentH, myBfc.bottom())) / 2
+            box.baselineOffset = box.baselineOffset?.plus(box.buttonContentOffset)
+            box.lastBaselineOffset = box.lastBaselineOffset?.plus(box.buttonContentOffset)
+        }
+        box.scrollH = contentH + vPad + box.buttonContentOffset
         box.scrollW = max(contentW, box.scrollW)
 
         // ---- positioned descendants whose containing block is this box
@@ -649,8 +659,10 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
             ReplacedKind.INPUT -> { val sz = controlSize(r); iw = sz.first; ih = sz.second }
             ReplacedKind.TEXTAREA -> {
                 val e = r.element!!
-                val cols = e.getAttribute("cols")?.toIntOrNull() ?: 20; val rows = e.getAttribute("rows")?.toIntOrNull() ?: 2
-                val f = fontOf(s); iw = cols * measurer.width("0", f) + 8; ih = rows * s.lineHeightPx + 6
+                val cols = e.getAttribute("cols")?.toIntOrNull()?.takeIf { it > 0 } ?: 20
+                val rows = e.getAttribute("rows")?.toIntOrNull()?.takeIf { it > 0 } ?: 2
+                iw = cols * measurer.width("0", fontOf(s)) + 8
+                ih = rows * s.lineHeightPx
             }
             ReplacedKind.SELECT -> {
                 val e = r.element!!; val f = fontOf(s)
@@ -668,7 +680,7 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val wSpec = s.width; val hSpec = s.height
         var w: Double? = if (wSpec is Len.Auto || wSpec is Len.Keyword) null else wSpec.resolve(cbW).let { if (s.borderBoxSizing) it - extraH else it }
         var h: Double? = if (hSpec is Len.Auto || hSpec is Len.Keyword || hSpec.hasPct && !percentHeightResolvable(r)) null else hSpec.resolve(percentBaseHeight(r)).let { if (s.borderBoxSizing) it - extraV else it }
-        val ratio = s.aspectRatio ?: (if (iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
+        val ratio = s.aspectRatio ?: (if (r.kind != ReplacedKind.TEXTAREA && iw != null && ih != null && ih > 0 && iw > 0) iw / ih else null)
         if (w == null && h == null && r.ratioOnly && cbW > 0.0 && s.aspectRatio == null && !inShrinkToFit(r)) {
             // viewBox only: the ratio is known, the size is not: as wide as the containing block, as in browsers
             w = max(0.0, cbW - r.ml - r.mr - extraH)
@@ -688,11 +700,11 @@ class LayoutEngine(val measurer: TextMeasurer, val res: Resources, var vw: Doubl
         val minW = s.minWidth.let { if (it is Len.Auto || it is Len.Keyword || (it.hasPct && cbW <= 0.0)) 0.0 else it.resolve(cbW).let { v -> if (s.borderBoxSizing) v - extraH else v } }
         val maxH = s.maxHeight?.let { if (it is Len.Keyword || it.hasPct) null else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
         val minH = s.minHeight.let { if (it is Len.Auto || it is Len.Keyword || it.hasPct) 0.0 else it.resolve(0.0).let { v -> if (s.borderBoxSizing) v - extraV else v } }
-        val autoBoth = (wSpec is Len.Auto) && (hSpec is Len.Auto)
-        if (maxW != null && ww > maxW) { val k = maxW / ww; ww = maxW; if (hSpec is Len.Auto || autoBoth) hh *= k }
-        if (maxH != null && hh > maxH) { val k = maxH / hh; hh = maxH; if (wSpec is Len.Auto) ww *= k }
-        if (ww < minW) { val k = minW / max(ww, 0.0001); ww = minW; if (hSpec is Len.Auto) hh *= k }
-        if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (wSpec is Len.Auto) ww *= k }
+        val scaleOtherDimension = r.kind != ReplacedKind.TEXTAREA || ratio != null
+        if (maxW != null && ww > maxW) { val k = maxW / ww; ww = maxW; if (scaleOtherDimension && hSpec is Len.Auto) hh *= k }
+        if (maxH != null && hh > maxH) { val k = maxH / hh; hh = maxH; if (scaleOtherDimension && wSpec is Len.Auto) ww *= k }
+        if (ww < minW) { val k = minW / max(ww, 0.0001); ww = minW; if (scaleOtherDimension && hSpec is Len.Auto) hh *= k }
+        if (hh < minH) { val k = minH / max(hh, 0.0001); hh = minH; if (scaleOtherDimension && wSpec is Len.Auto) ww *= k }
         // auto-width replaced in a narrower container (block-level images with max-width:100% done by CSS)
         r.w = ww + extraH; r.h = hh + extraV
         // `position: relative` on an image (reCAPTCHA's challenge tiles are one big image shifted by percentages inside a clipping box)

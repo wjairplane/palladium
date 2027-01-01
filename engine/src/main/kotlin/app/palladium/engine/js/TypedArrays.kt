@@ -55,8 +55,8 @@ class JSTypedArray(proto: JSObject?, val kind: TAKind, val buffer: JSArrayBuffer
     fun read(i: Int): Any? {
         val bb = buffer.bb; val p = byteOffset + i * kind.size
         return when (kind) {
-            TAKind.Int8 -> bb.get(p).toDouble()
-            TAKind.Uint8, TAKind.Uint8Clamped -> (bb.get(p).toInt() and 0xFF).toDouble()
+            TAKind.Int8 -> Dbl.of(bb.get(p).toInt())
+            TAKind.Uint8, TAKind.Uint8Clamped -> Dbl.of(bb.get(p).toInt() and 0xFF)
             TAKind.Int16 -> bb.getShort(p).toDouble()
             TAKind.Uint16 -> (bb.getShort(p).toInt() and 0xFFFF).toDouble()
             TAKind.Int32 -> bb.getInt(p).toDouble()
@@ -208,6 +208,26 @@ object TypedArrays {
             if (len.toLong() * kind.size > Int.MAX_VALUE - 8) throw rangeError("Invalid typed array length: $len")
             return JSTypedArray(proto, kind, JSArrayBuffer(abProto, ByteArray(len * kind.size)), 0, len)
         }
+        // Both views have been validated and contain the same kind of numeric values (Number or BigInt).
+        // Avoid a temporary List and one box per element, especially for multi-megabyte media buffers.
+        fun copyElements(src: JSTypedArray, dst: JSTypedArray, offset: Int) {
+            val n = src.length
+            if (n == 0) return
+            val start = dst.byteOffset + offset * dst.kind.size
+            val end = src.byteOffset + n * src.kind.size
+            if (src.kind == dst.kind) {
+                // copyInto handles overlap and preserves floating-point bit patterns.
+                src.buffer.data.copyInto(dst.buffer.data, start, src.byteOffset, end)
+                return
+            }
+            // Conversion can change element widths. Snapshot only overlapping source bytes before writing.
+            val input = if (src.buffer.data === dst.buffer.data && start < end && src.byteOffset < start + n * dst.kind.size) {
+                val tmp = allocate(src.kind, protos.getValue(src.kind), n)
+                src.buffer.data.copyInto(tmp.buffer.data, 0, src.byteOffset, end)
+                tmp
+            } else src
+            for (i in 0 until n) dst.write(offset + i, input.read(i))
+        }
         fun fromList(kind: TAKind, proto: JSObject, items: List<Any?>): JSTypedArray {
             val ta = allocate(kind, proto, items.size)
             for ((i, v) in items.withIndex()) ta.setIndexed(i, v)
@@ -337,12 +357,18 @@ object TypedArrays {
         method(taProto, "reverse", 0) { t, _, _ -> val ta = validTA(t); val v = vals(ta).reversed(); for ((i, x) in v.withIndex()) ta.write(i, x); ta }
         method(taProto, "set", 1) { t, a, _ ->
             val ta = thisTA(t); val off = JS.toIntegerOrInfinity(a.arg(1)); if (off < 0) throw rangeError("offset is out of bounds")
-            if (ta.buffer.detached) throw typeError("Cannot perform %TypedArray%.prototype.set on a detached ArrayBuffer")
+            validTA(ta)
             val src = a.arg(0)
-            val items: List<Any?> = if (src is JSTypedArray) { if (src.kind.isBig != ta.kind.isBig) throw typeError("Cannot mix BigInt and other types, use explicit conversions"); vals(src) }
-                else { val o = JS.toObject(src); val n = lengthOf(o).toInt(); List(n) { o.get(it.toString(), o) } }
-            if (off + items.size > ta.length) throw rangeError("offset is out of bounds")
-            for ((i, v) in items.withIndex()) ta.setIndexed(off.toInt() + i, v)
+            if (src is JSTypedArray) {
+                validTA(src)
+                if (off + src.length > ta.length) throw rangeError("offset is out of bounds")
+                if (src.kind.isBig != ta.kind.isBig) throw typeError("Cannot mix BigInt and other types, use explicit conversions")
+                copyElements(src, ta, off.toInt())
+            } else {
+                val o = JS.toObject(src); val n = lengthOf(o)
+                if (off + n > ta.length) throw rangeError("offset is out of bounds")
+                for (i in 0 until n.toInt()) ta.setIndexed(off.toInt() + i, o.get(i.toString(), o))
+            }
             Undefined
         }
         method(taProto, "slice", 2) { t, a, _ ->
@@ -421,9 +447,9 @@ object TypedArrays {
                         JSTypedArray(pr, kind, first, off.toInt(), count.toInt())
                     }
                     first is JSTypedArray -> {
-                        if (first.buffer.detached) throw typeError("Cannot perform Construct on a detached ArrayBuffer")
+                        validTA(first)
                         if (first.kind.isBig != kind.isBig) throw typeError("Cannot mix BigInt and other types, use explicit conversions")
-                        fromList(kind, pr, vals(first))
+                        allocate(kind, pr, first.length).also { copyElements(first, it, 0) }
                     }
                     else -> {
                         val iterM = vm.getMethod(first, symIterator)
@@ -587,7 +613,7 @@ object TypedArrays {
                 if (idx + size > dv.byteLength) throw rangeError("Offset is outside the bounds of the DataView")
                 val bb = ByteBuffer.wrap(dv.buffer.data).order(if (le) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN); val p = dv.byteOffset + idx.toInt()
                 when (kind) {
-                    TAKind.Int8 -> bb.get(p).toDouble(); TAKind.Uint8 -> (bb.get(p).toInt() and 0xFF).toDouble()
+                    TAKind.Int8 -> Dbl.of(bb.get(p).toInt()); TAKind.Uint8 -> Dbl.of(bb.get(p).toInt() and 0xFF)
                     TAKind.Int16 -> bb.getShort(p).toDouble(); TAKind.Uint16 -> (bb.getShort(p).toInt() and 0xFFFF).toDouble()
                     TAKind.Int32 -> bb.getInt(p).toDouble(); TAKind.Uint32 -> (bb.getInt(p).toLong() and 0xFFFFFFFFL).toDouble()
                     TAKind.Float16 -> Half.toDouble(bb.getShort(p).toInt() and 0xFFFF)

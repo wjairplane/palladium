@@ -405,5 +405,10 @@ object ShortestDigits {
 object Dbl {
     private const val LO = -128; private const val HI = 1023
     private val table = Array<Any>(HI - LO + 1) { (it + LO).toDouble() }
+    /** Reuse boxes for small exact arithmetic results. The sign of -0 is observable in JS. */
+    @JvmStatic fun arithmetic(d: Double): Any {
+        val i = d.toInt()
+        return if (i in LO..HI && i.toDouble() == d && (i != 0 || d.toRawBits() == 0L)) table[i - LO] else d
+    }
     @JvmStatic fun of(i: Int): Any = if (i in LO..HI) table[i - LO] else i.toDouble()
 }

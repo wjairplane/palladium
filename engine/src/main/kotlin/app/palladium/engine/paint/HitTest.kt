@@ -2,6 +2,8 @@ package app.palladium.engine.paint
 
 import app.palladium.engine.dom.*
 import app.palladium.engine.layout.*
+import app.palladium.engine.media.MediaControlTarget
+import app.palladium.engine.media.MediaHit
 
 /** A Gfx that draws nothing and records the topmost hit target at a point. */
 class HitGfx(private val px: Double, private val py: Double) : Gfx {
@@ -67,11 +69,8 @@ class HitGfx(private val px: Double, private val py: Double) : Gfx {
 }
 
 object HitTest {
-    /** The media control the last [at] call found under the point (null if it did not hit one): the tap that follows reads it. */
-    @Volatile var lastMedia: app.palladium.engine.media.MediaHit? = null
-
     /** Returns the topmost DOM node at document-viewport point (x,y) (viewport coords, scroll applied by painter options). */
-    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false, intoFrames: Boolean = true): Node? {
+    fun at(tree: RenderTree, painterFactory: () -> Painter, x: Double, y: Double, full: Boolean = false, intoFrames: Boolean = true, onMedia: ((MediaHit) -> Unit)? = null): Node? {
         val g = HitGfx(x, y)
         g.intoFrames = intoFrames
         g.pointerNone = { e -> tree.styles[e]?.pointerEvents == "none" }
@@ -87,12 +86,13 @@ object HitTest {
         // [full]: really paint into the hit Gfx (the slow way, for comparing against the fast path in tests and the HitCompare harness)
         painterFactory().also { if (!full) { it.hitOnly = true; it.hitX = x; it.hitY = y } }.paint(g)
         val h = g.hit
-        if (h is app.palladium.engine.media.MediaControlTarget) {
-            val f = if (h.seekW > 0) ((g.hitLocalX - h.seekX) / h.seekW).coerceIn(0.0, 1.0) else 0.0
-            lastMedia = app.palladium.engine.media.MediaHit(h.element, h.kind, f)
+        if (h is MediaControlTarget) {
+            if (onMedia != null) {
+                val f = if (h.seekW > 0) ((g.hitLocalX - h.seekX) / h.seekW).coerceIn(0.0, 1.0) else 0.0
+                onMedia(MediaHit(h.element, h.kind, f))
+            }
             return h.element
         }
-        lastMedia = null
         return h as? Node
     }
 }

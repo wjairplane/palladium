@@ -5,6 +5,17 @@ import app.palladium.engine.dom.*
 import app.palladium.engine.layout.*
 import kotlin.math.*
 
+/** The intrinsic viewport of an SVG image with fixed root dimensions. */
+internal fun svgFixedSize(svg: Element): Pair<Double, Double>? {
+    val units = UnitCtx(16.0, 16.0, 0.0, 0.0)
+    fun dimension(name: String): Double? {
+        val value = svg.getAttribute(name) ?: return null
+        val len = LenParser.parse(value, units, allowNumberAsPx = true) as? Len.Abs ?: return null
+        return len.px.takeIf { len.pct == 0.0 && it > 0.0 && it.isFinite() }
+    }
+    return (dimension("width") ?: return null) to (dimension("height") ?: return null)
+}
+
 /** Renders an <svg> element subtree with its own (SVG-specific) styling rules. */
 class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost, private val baseUrl: String, private val styles: Map<Element, ComputedStyle>? = null) {
     private class St(
@@ -18,7 +29,7 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
     private var vbW = 0.0; private var vbH = 0.0
     private var depth = 0
 
-    fun paint(g: Gfx, svg: Element, x: Double, y: Double, w: Double, h: Double) {
+    fun paint(g: Gfx, svg: Element, x: Double, y: Double, w: Double, h: Double, imageViewport: Pair<Double, Double>? = null) {
         root = svg
         g.save()
         g.translate(x, y)
@@ -36,6 +47,11 @@ class SvgPainter(private val measurer: TextMeasurer, private val host: PaintHost
                 val tx = (w - vb[2] * k) * ax; val ty = (h - vb[3] * k) * ay
                 g.concat(k, 0.0, 0.0, k, tx - vb[0] * k, ty - vb[1] * k)
             }
+        } else if (imageViewport != null) {
+            // An external image without a viewBox scales its intrinsic viewport to the concrete image size.
+            vbW = imageViewport.first
+            vbH = imageViewport.second
+            g.concat(w / vbW, 0.0, 0.0, h / vbH, 0.0, 0.0)
         } else { vbW = w; vbH = h }
         val st = St()
         styles?.get(svg)?.let { st.color = it.color; st.fontSize = it.fontSize; st.fontFamily = it.fontFamily }

@@ -104,7 +104,7 @@ class MediaManager(private val page: Page, override val platform: MediaPlatform)
                     if (ct.startsWith("text/") || ct.contains("html") || ct == "application/json" || text.startsWith("<!doctype") || text.startsWith("<html") || text.startsWith("<?xml")) {
                         src.close(); done(OpenResult(null, "the server sent ${ct.ifEmpty { "text" }} (a page), not media")); return@submitFetch
                     }
-                    src.prefetch(0, if (preloadMetadataOnly) 1L shl 20 else 16L shl 20)
+                    src.prefetch(0, if (preloadMetadataOnly) HttpRangeSource.BLOCK else PLAYBACK_PREFETCH_BYTES)
                     val mime = src.contentType.substringBefore(';').trim().lowercase().ifEmpty { guessMime(url) }
                     done(OpenResult(PlayerSource.Progressive(src, mime)))
                 } catch (e: Exception) { done(OpenResult(null, "${e.javaClass.simpleName}: ${e.message}")) }

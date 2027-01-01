@@ -172,12 +172,8 @@ object PresentationalHints {
         if (e.isHtml("center")) {}
         if (e.hasAttribute("hidden") && !e.isHtml("input")) {}
         e.getAttribute("dir")?.lowercase()?.let { if (it == "rtl" || it == "ltr") d("direction", it) }
-        if (e.isHtml("input", "textarea")) {
-            e.getAttribute("size")?.toIntOrNull()?.let { if (e.isHtml("input") && (e.getAttribute("type") ?: "text") in setOf("text", "search", "tel", "url", "email", "password", "")) d("width", "${(it * 7.6 + 6).toInt()}px") }
-            if (e.isHtml("textarea")) {
-                e.getAttribute("cols")?.toIntOrNull()?.let { d("width", "${(it * 7.6 + 8).toInt()}px") }
-                e.getAttribute("rows")?.toIntOrNull()?.let { d("height", "${(it * 15 + 6)}px") }
-            }
+        if (e.isHtml("input")) {
+            e.getAttribute("size")?.toIntOrNull()?.let { if ((e.getAttribute("type") ?: "text") in setOf("text", "search", "tel", "url", "email", "password", "")) d("width", "${(it * 7.6 + 6).toInt()}px") }
         }
         return out
     }
